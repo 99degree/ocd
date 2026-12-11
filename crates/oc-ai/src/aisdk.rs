@@ -99,7 +99,7 @@ pub fn provider_option_key(package: &str, provider_id: &str) -> String {
         "@ai-sdk/amazon-bedrock" => "bedrock".into(),
         "@ai-sdk/amazon-bedrock/mantle" => "openai".into(),
         "@ai-sdk/azure" => "azure".into(),
-        "@jerome-benoit/sap-ai-provider-v2" => "sap-ai".into(),
+        "@jerome-benoit/sap-ai-provider-v2" | "@jerome-benoit/sap-ai-provider" => "sap-ai".into(),
         "@ai-sdk/openai-compatible" => provider_id.split('.').next().unwrap_or_default().to_string(),
         "@openrouter/ai-sdk-provider" => "openrouter".into(),
         "ai-gateway-provider" => "openaiCompatible".into(),
@@ -172,7 +172,14 @@ pub fn language_model(info: &ModelInfo, bridge: Arc<dyn AiSdkBridge>) -> Languag
     // The route literal's defaults are used as given (no header normalization).
     route.defaults = ModelDefaults { generation: None, provider_options: settings, http };
     route.stream = Some(Arc::new(AiSdkStream { bridge, info: serde_json::to_value(info).unwrap_or(Value::Null) }));
-    LanguageModel { id: model_id, provider: provider_id, route: Arc::new(route), defaults: None, compatibility: info.compatibility.clone() }
+    LanguageModel {
+        id: model_id,
+        provider: provider_id,
+        route: Arc::new(route),
+        defaults: None,
+        compatibility: info.compatibility.clone(),
+        freeform: info.capabilities.freeform.clone().unwrap_or_default(),
+    }
 }
 
 /// The bridge and runtime info behind an AI SDK route, for the eager load at resolution.
@@ -331,7 +338,10 @@ fn tool_message(input: &Message) -> Result<(Vec<Value>, Vec<Value>), AIError> {
         let mut kept = vec![];
         for item in items {
             match item {
-                ToolContent::File { uri, mime, name } if mime.starts_with("image/") || mime == "application/pdf" => {
+                // 2.4.6 (#68388): audio and video go out as media too.
+                ToolContent::File { uri, mime, name }
+                    if ["image/", "audio/", "video/"].iter().any(|p| mime.starts_with(p)) || mime == "application/pdf" =>
+                {
                     let lifted = tool_file_media(uri, mime, name.as_deref());
                     let mut file = Object::new();
                     file.insert("type".into(), json!("file"));
@@ -538,12 +548,17 @@ struct AiSdkStream {
 }
 
 impl PreparedStream for AiSdkStream {
-    fn stream(&self, _request: LLMRequest, body: Value, hook: Option<Arc<dyn HttpHook>>, cancel: CancellationToken) -> LLMStream {
+    fn stream(&self, request: LLMRequest, body: Value, hook: Option<Arc<dyn HttpHook>>, cancel: CancellationToken) -> LLMStream {
         let bridge = self.bridge.clone();
         let info = self.info.clone();
+        // 2.4.5 runs the AI SDK through the route client, so its terminal-event rule applies: a stream that ends
+        // before `finish` fails as an incomplete (retryable) stream. The step starts with the first event the SDK
+        // streams, as on the other routes, so a call that fails before any (a 400, say) never starts one.
+        let label = crate::protocols::route_label(&request);
         let stream = async_stream::stream! {
             let mut state = StreamState::default();
-            yield Ok(LLMEvent::StepStart { index: state.step });
+            let mut terminal = false;
+            let mut step_started = false;
             let call = StreamCall { model: info, options: body, hook, cancel: cancel.clone() };
             let started = tokio::select! {
                 _ = cancel.cancelled() => {
@@ -568,7 +583,12 @@ impl PreparedStream for AiSdkStream {
                     next = parts.next() => next,
                 };
                 match next {
-                    None => break,
+                    None => {
+                        if !terminal {
+                            yield Err(AIError::incomplete_stream(&label, "The provider response ended unexpectedly."));
+                        }
+                        break;
+                    }
                     Some(Err(error)) => {
                         yield Err(bridge_error(error, TransportOperation::Read));
                         return;
@@ -576,6 +596,11 @@ impl PreparedStream for AiSdkStream {
                     Some(Ok(part)) => match state.events(&part) {
                         Ok(events) => {
                             for event in events {
+                                if !step_started {
+                                    step_started = true;
+                                    yield Ok(LLMEvent::StepStart { index: state.step });
+                                }
+                                terminal |= matches!(event, LLMEvent::Finish { .. });
                                 yield Ok(event);
                             }
                         }
@@ -923,6 +948,9 @@ mod tests {
         assert!(bridge_of(&model).is_some());
         assert_eq!(provider_option_key("@ai-sdk/openai-compatible", "acme.chat"), "acme");
         assert_eq!(provider_option_key("file:///x.js", "fx"), "fx");
+        // 2.4.5 (#67848): both SAP AI Core package names.
+        assert_eq!(provider_option_key("@jerome-benoit/sap-ai-provider-v2", "sap-ai-core"), "sap-ai");
+        assert_eq!(provider_option_key("@jerome-benoit/sap-ai-provider", "sap-ai-core"), "sap-ai");
     }
 
     #[test]
@@ -997,6 +1025,36 @@ mod tests {
         assert_eq!(body["providerOptions"], json!({ "fixture": { "custom": 1 } }));
     }
 
+    /// 2.4.6 (#68388): audio and video tool-result files go out as media, like images and PDFs.
+    #[test]
+    fn tool_result_audio_and_video_go_out_as_media() {
+        let message = Message::tool(ToolResultPart {
+            id: "c1".into(),
+            name: "read".into(),
+            namespace: None,
+            result: ToolResultValue::Content(vec![
+                ToolContent::Text { text: "Audio read successfully".into() },
+                ToolContent::File { uri: "data:audio/mpeg;base64,AAAA".into(), mime: "audio/mpeg".into(), name: Some("a.mp3".into()) },
+                ToolContent::File { uri: "data:video/mp4;base64,BBBB".into(), mime: "video/mp4".into(), name: None },
+                ToolContent::File { uri: "data:application/zip;base64,CCCC".into(), mime: "application/zip".into(), name: None },
+            ]),
+            provider_executed: None,
+            cache: None,
+            metadata: None,
+            provider_metadata: None,
+        });
+        let (content, media) = tool_message(&message).unwrap();
+        assert_eq!(
+            media,
+            vec![
+                json!({ "type": "file", "mediaType": "audio/mpeg", "data": "AAAA", "filename": "a.mp3" }),
+                json!({ "type": "file", "mediaType": "video/mp4", "data": "BBBB" }),
+            ]
+        );
+        assert_eq!(content.len(), 1, "{content:?}");
+        assert!(!content[0].to_string().contains("audio/mpeg"), "{content:?}");
+    }
+
     #[test]
     fn stream_parts() {
         let mut state = StreamState::default();
@@ -1051,5 +1109,45 @@ mod tests {
         assert_eq!(net.tag(), "Transport");
         let retryable = error_from_shape(&json!({ "kind": "api", "message": "conn", "url": "http://x", "isRetryable": true }), TransportOperation::Read);
         assert_eq!(retryable.tag(), "Transport");
+    }
+
+    struct Parts(Vec<Value>);
+    impl AiSdkBridge for Parts {
+        fn load(&self, _model: Value) -> BoxFuture<'static, Result<(), Option<String>>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stream(&self, _call: StreamCall) -> BoxFuture<'static, Result<PartStream, BridgeError>> {
+            let parts: Vec<Result<Value, BridgeError>> = self.0.iter().cloned().map(Ok).collect();
+            Box::pin(async move { Ok(Box::pin(futures::stream::iter(parts)) as PartStream) })
+        }
+    }
+
+    /// 2.4.5's route client applies its terminal-event rule to the AI SDK too: a stream cut before `finish` fails
+    /// as a retryable incomplete stream instead of ending quietly.
+    #[tokio::test]
+    async fn a_stream_cut_before_finish_is_incomplete() {
+        use futures::StreamExt;
+        let text = [
+            json!({ "type": "text-start", "id": "t" }),
+            json!({ "type": "text-delta", "id": "t", "delta": "partial" }),
+        ];
+        let finish = json!({ "type": "finish", "finishReason": { "unified": "stop", "raw": "stop" },
+                              "usage": { "inputTokens": { "total": 1 }, "outputTokens": { "total": 1 } } });
+        for (parts, complete) in [(text.to_vec(), false), ([&text[..], &[finish]].concat(), true)] {
+            let model = language_model(&info("aisdk:my-provider"), Arc::new(NoBridge));
+            let request = LLMRequest::new(model);
+            let stream = AiSdkStream { bridge: Arc::new(Parts(parts)), info: json!({}) };
+            let events: Vec<_> = stream.stream(request, json!({}), None, CancellationToken::new()).collect().await;
+            let last = events.last().unwrap();
+            if complete {
+                assert!(matches!(last, Ok(LLMEvent::Finish { .. })), "{last:?}");
+                assert!(events.iter().all(|e| e.is_ok()));
+            } else {
+                let error = last.as_ref().unwrap_err();
+                assert!(error.is_retryable(), "{error:?}");
+                assert_eq!(error.message, "The provider response ended unexpectedly.");
+                assert!(events[..events.len() - 1].iter().all(|e| e.is_ok()));
+            }
+        }
     }
 }

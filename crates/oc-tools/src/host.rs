@@ -118,6 +118,47 @@ pub struct SkillInfo {
     pub content: String,
     /// The in-memory files of a `skill://` skill besides `SKILL.md` (`Skill.files`), by path from its root.
     pub files: Vec<(String, String)>,
+    /// The MCP server a skill comes from (`Skill.Origin`, `mcp_skills`). Its content and files load on demand through
+    /// [`ToolHost::skill_instructions`] and [`ToolHost::skill_file`]; `files` then holds only their paths.
+    pub origin: Option<SkillOrigin>,
+}
+
+/// `Skill.Origin`: the MCP server a skill comes from, and its version, which changes whenever any of its files does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillOrigin {
+    pub server: String,
+    pub version: String,
+}
+
+impl SkillInfo {
+    /// `Skill.approval`: what the `skill` permission is checked against, the ID plus `<id>@<version>` for a skill that
+    /// has a version, and what approving saves, the exact version, so a changed skill is asked about again.
+    pub fn approval(&self) -> (Vec<String>, Vec<String>) {
+        match &self.origin {
+            Some(origin) => {
+                let versioned = format!("{}@{}", self.id, origin.version);
+                (vec![self.id.clone(), versioned.clone()], vec![versioned])
+            }
+            None => (vec![self.id.clone()], vec![self.id.clone()]),
+        }
+    }
+
+    /// `Skill.instructions` for a loaded body: led by where the skill came from when that isn't this machine.
+    pub fn introduce(&self, body: String) -> String {
+        match &self.origin {
+            Some(origin) => format!("This skill comes from MCP server \"{}\", not from this machine.\n\n{body}", origin.server),
+            None => body,
+        }
+    }
+}
+
+/// Why one of a skill's files couldn't be read (`Skill.read`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SkillFileError {
+    /// Not one of the skill's files.
+    NotFound,
+    /// It loads on demand and failed to load (`Skill.LoadError`'s message).
+    Load(String),
 }
 
 /// Session summary for subagent/opencode tools.
@@ -349,6 +390,19 @@ pub fn unsupported(what: &str) -> String {
 /// Core services a tool may call.
 #[async_trait]
 pub trait ToolHost: Send + Sync {
+    // ---------------------------------------------------------------- environments
+    /// The paired machines and the session's working directory, while the `machines` flag is on and the session is on
+    /// this server's own Location (2.4.5 `Environments`, `Environment.CurrentWorkingDirectory`). `None` keeps every path
+    /// on this server, exactly as with the flag off.
+    fn environments(&self) -> Option<crate::environment::Environments> {
+        None
+    }
+
+    /// `Session.setCwd`: stores (or with `None` clears) the session's working directory (`cd`).
+    async fn set_cwd(&self, _session_id: &str, _cwd: Option<crate::environment::Place>) -> Result<(), String> {
+        Err(unsupported("session cwd"))
+    }
+
     // ---------------------------------------------------------------- permissions & forms
     async fn ask_permission(&self, request: PermissionRequest) -> Result<(), PermissionError>;
 
@@ -383,6 +437,12 @@ pub trait ToolHost: Send + Sync {
         Ok(())
     }
 
+    /// Instruction files already read from another environment (`machines` on), by the path the model writes for each
+    /// (`gpu:/work/AGENTS.md`): injected like [`ToolHost::load_instructions`], skipping those already in history.
+    async fn load_instruction_files(&self, _session_id: &str, _files: Vec<(String, String)>) -> Result<(), String> {
+        Ok(())
+    }
+
     // ---------------------------------------------------------------- skills
     async fn get_skill(&self, _id: &str) -> Result<Option<SkillInfo>, String> {
         Err(unsupported("skills"))
@@ -390,6 +450,25 @@ pub trait ToolHost: Send + Sync {
 
     async fn list_skills(&self) -> Result<Vec<SkillInfo>, String> {
         Ok(Vec::new())
+    }
+
+    /// `Skill.resolve`: the skill with this ID, or the one a source finds for it, such as an MCP skill named by
+    /// `<server>:<SKILL.md uri>`. `Err` is why it couldn't load.
+    async fn resolve_skill(&self, id: &str) -> Result<Option<SkillInfo>, String> {
+        self.get_skill(id).await
+    }
+
+    /// `Skill.instructions`: the body as the model is given it. `Err` is why it couldn't load.
+    async fn skill_instructions(&self, skill: &SkillInfo) -> Result<String, String> {
+        Ok(skill.introduce(skill.content.clone()))
+    }
+
+    /// `Skill.read`: one file of an in-memory skill by its path from the skill's folder; `SKILL.md` is the body.
+    async fn skill_file(&self, skill: &SkillInfo, file: &str) -> Result<Vec<u8>, SkillFileError> {
+        if file == "SKILL.md" {
+            return Ok(skill.content.clone().into_bytes());
+        }
+        skill.files.iter().find(|(path, _)| path == file).map(|(_, text)| text.clone().into_bytes()).ok_or(SkillFileError::NotFound)
     }
 
     // ---------------------------------------------------------------- sessions / agents / models
@@ -437,6 +516,16 @@ pub trait ToolHost: Send + Sync {
         Ok(())
     }
 
+    /// `session.tool.durable` (2.4.5): saves on a running direct call what a restarted server needs to know about
+    /// it (`state.data`). Only `full_codemode` saves anything.
+    async fn tool_durable(&self, _session_id: &str, _message_id: &str, _call_id: &str, _data: Value) {}
+
+    /// Whether the calls run inside an automation's code (`context.automation`): a shell command there gets no job
+    /// and a timeout stops it (2.4.3, #65626).
+    fn automation(&self) -> bool {
+        false
+    }
+
     /// Session environment variables (`SessionEnvironment.get`); `None` → process env.
     async fn session_environment(&self, _session_id: &str) -> Option<HashMap<String, String>> {
         None
@@ -465,11 +554,18 @@ pub trait ToolHost: Send + Sync {
         Err(unsupported("image generation"))
     }
 
+    /// `Generate.decisions` at the session's location: a `Generate.DecisionRequest` JSON body in (text and JSON parts),
+    /// the `Generate.DecisionResult` JSON out; a failure is the generate error's message.
+    async fn generate_decisions(&self, _request: Value) -> Result<Value, String> {
+        Err(unsupported("decisions"))
+    }
+
     // ---------------------------------------------------------------- jobs
     /// `VideoGeneration.start` at the session's location: submits a `Generate.VideoRequest`-shaped request whose media
     /// are `{type: "bytes", data, mediaType}` or `{type: "url", url, mediaType?}`, and returns the video job's ID once
-    /// the provider accepted it.
-    async fn video_start(&self, _session_id: &str, _request: Value) -> Result<String, String> {
+    /// the provider accepted it. Its videos are labelled with the session and, when the tool saves to a file, that
+    /// file's name (2.4.5).
+    async fn video_start(&self, _session_id: &str, _request: Value, _name: Option<String>) -> Result<String, String> {
         Err("Video generation is not supported in this runtime".into())
     }
 
@@ -514,6 +610,17 @@ pub trait ToolHost: Send + Sync {
 
     async fn job_complete_background(&self, _notification_id: &str) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Whether the session is an open Code Mode worker (`CodeModeAgents.isOpenWorker`, 2.4.5).
+    fn open_worker(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    /// Whether a background command's notice in this session goes nowhere (2.4.5): the session is being torn down,
+    /// it was an open worker when the command started (`worker`) and no longer is, or it is a closed worker.
+    async fn notices_dropped(&self, _session_id: &str, _worker: bool) -> bool {
+        false
     }
 
     /// `SubagentJob.start(recovery)`.

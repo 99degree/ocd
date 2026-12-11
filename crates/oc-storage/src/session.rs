@@ -34,6 +34,43 @@ fn json<T: serde::de::DeserializeOwned>(s: Option<String>) -> Option<T> {
     s.and_then(|s| serde_json::from_str(&s).ok())
 }
 
+/// Where `machines` keeps a session's working directory (2.4.3 `SessionCwdStore`): inside `session_v2.metadata`, so it
+/// needs no migration. `Session.Info.metadata` never shows it, and a metadata update keeps it.
+pub const CWD_METADATA_KEY: &str = "$opencode_experimental_cwd";
+
+/// `Environment.Place` (`{absolute, environment: {id}}`, extra keys dropped), or `None` when the value isn't one.
+fn decode_place(value: &Value) -> Option<Value> {
+    let absolute = value.get("absolute")?.as_str()?;
+    let id = value.get("environment")?.get("id")?.as_str()?;
+    Some(serde_json::json!({ "absolute": absolute, "environment": { "id": id } }))
+}
+
+/// `SessionCwdStore.readStored`: the stored cwd and the metadata without its key (`None` once nothing else is left).
+pub fn read_stored_metadata(
+    metadata: Option<serde_json::Map<String, Value>>,
+) -> (Option<Value>, Option<serde_json::Map<String, Value>>) {
+    let Some(mut metadata) = metadata else { return (None, None) };
+    let Some(stored) = metadata.remove(CWD_METADATA_KEY) else { return (None, Some(metadata)) };
+    (decode_place(&stored), (!metadata.is_empty()).then_some(metadata))
+}
+
+/// `SessionCwdStore.writeStored`: `metadata` with `cwd` under the key (or without the key when `cwd` is `None`);
+/// `None` (SQL `NULL`) when that leaves nothing. Metadata that never had the key is kept as it is.
+pub fn write_stored_metadata(
+    metadata: Option<&serde_json::Map<String, Value>>,
+    cwd: Option<&Value>,
+) -> Option<serde_json::Map<String, Value>> {
+    if cwd.is_none() && !metadata.is_some_and(|m| m.contains_key(CWD_METADATA_KEY)) {
+        return metadata.cloned();
+    }
+    let mut next: serde_json::Map<String, Value> =
+        metadata.into_iter().flatten().filter(|(k, _)| *k != CWD_METADATA_KEY).map(|(k, v)| (k.clone(), v.clone())).collect();
+    if let Some(cwd) = cwd {
+        next.insert(CWD_METADATA_KEY.into(), cwd.clone());
+    }
+    (!next.is_empty()).then_some(next)
+}
+
 /// Decode a persisted revert, accepting the v1 shape (`files[].path` → `file`).
 fn decode_revert(raw: Option<String>) -> Option<Revert> {
     let mut v: Value = serde_json::from_str(&raw?).ok()?;
@@ -97,7 +134,7 @@ pub fn session_from_row(r: &Row) -> rusqlite::Result<SessionInfo> {
         title: r.get(2)?,
         location: LocationRef { directory: r.get(14)?, workspace_id: workspace.filter(|w| !w.is_empty()) },
         subpath: path.filter(|p| !p.is_empty()),
-        metadata: json(r.get(17)?),
+        metadata: read_stored_metadata(json(r.get(17)?)).1,
         permissions: json(r.get(18)?),
         revert: decode_revert(r.get(19)?),
     })
@@ -108,6 +145,35 @@ impl Database {
         self.with(|c| {
             c.query_row(&format!("SELECT {SESSION_COLUMNS} FROM session_v2 WHERE id = ?"), [id], session_from_row)
                 .optional()
+        })
+    }
+
+    /// `SessionCwdStore.read`: the working directory `machines` stored for a session (an `Environment.Place`).
+    pub fn session_cwd(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let raw: Option<Option<String>> =
+            self.with(|c| c.query_row("SELECT metadata FROM session_v2 WHERE id = ?", [id], |r| r.get(0)).optional())?;
+        Ok(read_stored_metadata(json(raw.flatten())).0)
+    }
+
+    /// `SessionCwdStore.write`: stores (or with `None` clears) a session's working directory, keeping the rest of its
+    /// metadata. Unchanged when it is already the same place; a missing session is left alone.
+    pub fn session_cwd_set(&self, id: &str, cwd: Option<&Value>) -> anyhow::Result<()> {
+        self.with(|c| {
+            let Some(raw) = c.query_row("SELECT metadata FROM session_v2 WHERE id = ?", [id], |r| r.get::<_, Option<String>>(0)).optional()? else {
+                return Ok(());
+            };
+            let metadata: Option<serde_json::Map<String, Value>> = json(raw);
+            let (existing, _) = read_stored_metadata(metadata.clone());
+            let same = |a: &Value, b: &Value| a.get("absolute") == b.get("absolute") && a["environment"].get("id") == b["environment"].get("id");
+            match (&existing, cwd) {
+                (None, None) => return Ok(()),
+                (Some(a), Some(b)) if same(a, b) => return Ok(()),
+                _ => {}
+            }
+            let next = write_stored_metadata(metadata.as_ref(), cwd.and_then(decode_place).as_ref());
+            let text = next.map(|m| Value::Object(m).to_string());
+            c.execute("UPDATE session_v2 SET metadata = ? WHERE id = ?", rusqlite::params![text, id])?;
+            Ok(())
         })
     }
 

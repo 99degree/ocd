@@ -57,8 +57,8 @@ responses always match `openapi.json` key order and shapes (a mismatch is a defe
   plugins either; `model.*`, `provider.list`, `websearch.query` and `experimental.generate.*` still wait up to 5 s.
 * **session**: `list` (directory/project+subpath/search/parentID/anchor paging), `create`, `get`,
   `remove`, `update` (title/metadata/permissions; empty title → `runner.generate_title`), `fork`,
-  `switchAgent`, `switchModel`, `move` (destination checks, move inbox item / direct move when the
-  source is gone), `prompt`, `command`, `experimental.session.skill`, `synthetic`, `compact` (both without
+  `switchAgent`, `switchModel`, `move` (destination checks; an idle session, or one whose source is
+  gone, moves at once and closes its model transport, while an active execution takes a move inbox item; 2.4.5), `prompt`, `command`, `experimental.session.skill`, `synthetic`, `compact` (both without
   booting the session's location since 2.2.7: their admission events carry no location, and the execution of a
   session whose directory is gone fails with `Directory not found: <dir>`),
   `experimental.session.wait`, `revert.stage/clear/commit`, `context`, `diff`, `inbox.list/cancel/
@@ -101,11 +101,24 @@ responses always match `openapi.json` key order and shapes (a mismatch is a defe
   `opencode.tool.automation` plugin are on. `generate.video.create` (on since 2.4.1) submits a job at the base
   configuration through `runner.videos` (`oc_core::video`, durable `kv` records) and answers `{id, status: "running"}`
   once the provider accepted it; `generate.video.get` answers the job (running, completed with its blobs, error with a
-  reason) or 404 `VideoNotFoundError`. Every server runs the video check loop (`runner.videos.run()` at start). `blob.get` reads `<data>/blobs/<id>` (`oc_core::blob::read`, `BlobStore.read`: 404
-  `BlobNotFoundError` when missing, the type sniffed from the first 64 bytes; 2.4.1 ids are `blob_<id>` and `Blob.Info`
-  has no `expiresAt`). Every server deletes blobs a week after they were written, at startup and hourly. The machine routes (2.4.1) answer as
-  with the `machines` flag off: `machine.list`/`add`/`remove` 403 `Machines are disabled; enable
+  reason) or 404 `VideoNotFoundError`. Every server runs the video check loop (`runner.videos.run()` at start); a
+  finished video is stored as a blob labelled with its session and file name. `automation.run` (2.4.5) runs an active
+  timer automation once now (`Automations::run_now`), leaving its schedule as it was; one that isn't active, or an
+  event watch, is 400 `{kind:"automation"}`. The machine routes answer as with the `machines` flag off:
+  `machine.list`/`add`/`remove`/`update` and `machine.file.ticket`/`list`/`read` 403 `Machines are disabled; enable
   experimental.machines` after decoding, `machine.link` an empty 404.
+* **blobs** (`blobs.rs`, 2.4.5 `handlers/blob.ts`, `oc_core::blob::Store`): `blob_v2` rows over one file per SHA-256
+  under `<data>/blobs/`. Create streams the body (a `sessionID` must name a session, 404 otherwise; a broken upload is
+  400 `The upload ended before its body was complete`; a store failure 503 `{service: "blob"}`); list pages newest
+  first (`InvalidCursorError` for a bad cursor); get, update (metadata at most 102400 bytes as JSON, else 400 with
+  `field: "metadata"`), remove (the file goes with the last row naming its hash) and content answer 404
+  `BlobNotFoundError`. Blobs are kept until deleted.
+* **2.4.3 routes**: `experimental.flag.get` answers the `ConfigFlag.ui` flags (`full_codemode`) as the location
+  resolves them. `experimental.skill.file` reads `SKILL.md` (the body without frontmatter) or one of a skill's
+  in-memory files; an unsafe path is `FileNotFoundError` with the path as requested. 2.4.5 reverted 2.4.3's
+  unarchive on the prompt, command, skill and shell routes (#67365), so input leaves an archived session archived; a shell
+  command that fails to start is `503 {service: "shell"}`. The 9 `experimental.push.*` and 5 `experimental.space.*`
+  routes still answer the default "not implemented" (500 `UnknownError`) until their batches.
 * **disabled features**: `plugin.gui` is always 404 `PluginNotFoundError`.
 * **artifacts** (`server/src/handlers/artifact.ts` over `oc_core::artifact`, `experimental.artifacts`): after
   param/body validation the location resolves from an explicit directory, else the session (404), else the stored
@@ -122,8 +135,10 @@ responses always match `openapi.json` key order and shapes (a mismatch is a defe
   `{kind:"integration_policy", message:"<statement message>: connecting <id> is not allowed"}` before any 404;
   `credential.create` checks it against the global config directory's location. Statements are every config
   statement of the location, whether or not `opencode.config.policy` runs.
-* **session delete** cancels the session's running jobs (`Jobs::cancel_session`) and deletes their `job` rows after
-  the session goes idle, before its transport closes and its children are removed.
+* **session delete** stops the session's execution as the user's stop, cancels its running jobs
+  (`Jobs::cancel_session`) and deletes their `job` rows after the session goes idle, before its transport closes and
+  its children are removed. A delete, or a move to another location, cancels the session's pending forms and rejects
+  its pending permission requests (2.4.5).
 * **media**: `experimental.media.get` serves `blob` rows some message still references
   (`oc_storage::stored::read_blob`); `media:` prompt attachments re-admit stored bytes. With
   `X-OpenCode-Capabilities: experimental-media-uri`, `session.message.list`, `session.message.get` and
@@ -173,7 +188,11 @@ responses always match `openapi.json` key order and shapes (a mismatch is a defe
   `InvalidCwd` → 400 `InvalidRequestError{message: "cwd is not a directory: <cwd>", kind: "invalid_cwd", field: "cwd"}`,
   `Unsupported` (a rename on a daemon without the feature) → 501 `PtyFeatureUnsupportedError{feature, message:
   "Terminal renaming will be available after OpenCode's terminal service restarts"}`.
-  `Engine::prepare_pty_handoff()` is the hook for the CLI's service stop/restart (spec 01 §7.5).
+  `Engine::prepare_pty_handoff()` is the hook for the CLI's service stop/restart (spec 01 §7.5). It goes through
+  `pty_handoff::Endpoint` (2.4.5, #68329): concurrent and repeated requests share one run cached for 120 s, a failure
+  clears it and the Code Mode handoff signal, and `persistentPty.shutdown` clears both first. The signal is the
+  App's `server_handoff` (`oc_core::handoff::ServerHandoff`), which the session runner reads with `full_codemode`: a
+  step interrupted during a handoff is left unsettled for the next server (S9).
 * **shell** (`ShellService`: the runner's, else `oc_core::services::default_services` whose sink
   publishes `shell.created/exited/deleted` to the bus): `shell.list` (running only), `shell.create`
   (cwd defaults to the location, shell from `select::resolve(Config, …)`, session environment from

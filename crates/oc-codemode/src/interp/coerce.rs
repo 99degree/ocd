@@ -17,6 +17,7 @@ pub fn coerce_to_string(value: &Value) -> JsStr {
         Value::Number(n) => JsStr::from(number::to_string(*n)),
         Value::String(s) => s.clone(),
         Value::Symbol(s) => JsStr::from(s.description()),
+        Value::BigInt(n) => JsStr::from(crate::bigint::to_decimal(n)),
         Value::Object(o) => obj_to_string(o),
         Value::Tool(_) => JsStr::from("[object Object]"),
     }
@@ -65,6 +66,12 @@ pub fn obj_to_string(o: &Obj) -> JsStr {
             let s: Vec<String> = b.to_vec().iter().map(|x| x.to_string()).collect();
             JsStr::from(s.join(","))
         }
+        // psychoscript 0.15.0 (2.4.6): a function converts to its source text, as V8 does; a built-in, host or bound
+        // function to `function name() { [native code] }`. A program's own `toString` on it is still ignored.
+        ObjKind::Function(_) => match super::current_rt() {
+            Some(rt) => super::globals::function_source(&rt, o),
+            None => JsStr::from(format!("[object {}]", o.tag())),
+        },
         _ => JsStr::from(format!("[object {}]", o.tag())),
     }
 }
@@ -80,8 +87,23 @@ pub fn error_text(name: &str, message: &str) -> String {
     format!("{name}: {message}")
 }
 
-/// ToNumber without consulting program-defined methods; tool references are not numbers.
-pub fn coerce_to_number(value: &Value) -> f64 {
+/// The failure of ToNumber on a BigInt (2.4.3).
+pub fn bigint_to_number() -> super::errors::Thrown {
+    type_error("Cannot convert a BigInt value to a number.")
+}
+
+/// ToNumber without consulting program-defined methods; tool references are not numbers, and a BigInt refuses.
+pub fn coerce_to_number(value: &Value) -> JsResult<f64> {
+    match value {
+        Value::BigInt(_) => Err(bigint_to_number()),
+        // psychoscript 0.11.0 says it itself, where 0.3.0 left the host engine's wording.
+        Value::Symbol(_) => Err(super::errors::type_error("Cannot convert a symbol to a number.")),
+        _ => Ok(coerce_to_number_lossy(value)),
+    }
+}
+
+/// ToNumber, reading a BigInt as NaN, for the few places that never see one.
+pub fn coerce_to_number_lossy(value: &Value) -> f64 {
     match value {
         Value::Undefined => f64::NAN,
         Value::Null => 0.0,
@@ -94,7 +116,7 @@ pub fn coerce_to_number(value: &Value) -> f64 {
         }
         Value::Number(n) => *n,
         Value::String(s) => number::string_to_number(s.units()),
-        Value::Symbol(_) => f64::NAN,
+        Value::Symbol(_) | Value::BigInt(_) => f64::NAN,
         Value::Object(o) => match o.kind() {
             ObjKind::Date(t) => t.get(),
             _ => number::string_to_number(obj_to_string(o).units()),
@@ -104,8 +126,8 @@ pub fn coerce_to_number(value: &Value) -> f64 {
 }
 
 /// ToIntegerOrInfinity: NaN is 0, fractions truncate.
-pub fn coerce_to_integer(value: &Value) -> f64 {
-    number::to_integer_or_infinity(coerce_to_number(value))
+pub fn coerce_to_integer(value: &Value) -> JsResult<f64> {
+    Ok(number::to_integer_or_infinity(coerce_to_number(value)?))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,6 +147,23 @@ pub async fn to_primitive(rt: &Rt, value: &Value, hint: Hint, site: Site) -> JsR
     let Value::Object(o) = value else { return Ok(value.clone()) };
     if o.is_opaque() {
         return Ok(value.clone());
+    }
+    // A `[Symbol.toPrimitive]` method comes first (2.4.3, psychoscript 0.3.0).
+    let exotic = get(o, &PropKey::Sym(crate::value::Sym::ToPrimitive))?;
+    if !exotic.is_nullish() {
+        if super::typeof_value(&exotic) != "function" {
+            return Err(type_error("Symbol.toPrimitive must be a function."));
+        }
+        let hint = match hint {
+            Hint::Number => "number",
+            Hint::String => "string",
+            Hint::Default => "default",
+        };
+        let result = super::eval::call_value(rt, &exotic, value.clone(), vec![Value::str(hint)], site).await?;
+        if !is_primitive(&result) {
+            return Err(type_error("Cannot convert object to primitive value."));
+        }
+        return Ok(result);
     }
     let as_string = hint == Hint::String || (hint == Hint::Default && matches!(o.kind(), ObjKind::Date(_)));
     let order = if as_string { ["toString", "valueOf"] } else { ["valueOf", "toString"] };
@@ -146,7 +185,7 @@ pub async fn to_primitive_string(rt: &Rt, value: &Value, site: Site) -> JsResult
 }
 
 pub async fn to_primitive_number(rt: &Rt, value: &Value, site: Site) -> JsResult<f64> {
-    Ok(coerce_to_number(&to_primitive(rt, value, Hint::Number, site).await?))
+    coerce_to_number(&to_primitive(rt, value, Hint::Number, site).await?)
 }
 
 /// Whether any argument needs program-defined conversion.

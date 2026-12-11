@@ -8,12 +8,14 @@
 pub mod app;
 pub mod auth;
 pub mod backend;
+mod browser_tunnel;
 pub mod context;
 pub mod cors;
 pub mod error;
 pub mod fsread;
 pub mod generated;
 mod handlers;
+mod machine_link;
 mod mcp_client;
 pub mod ids;
 pub mod location;

@@ -90,6 +90,8 @@ pub fn settings() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>, 
     v.push(("Input", "Large pastes", "prompt.paste", vec![json!("compact"), json!("full")], vec![], json!("compact")));
     let (a, b) = onoff();
     v.push(("Input", "Image previews", "prompt.image_preview", a, b, json!(false)));
+    let (a, b) = onoff();
+    v.push(("Input", "Shortcut hints", "prompt.hints", a, b, json!(true)));
     v.push(("Input", "Leader timeout", "leader.timeout", vec![], vec![], json!(2000)));
     let (a, b) = onoff();
     v.push(("Alerts", "Notifications", "attention.notifications", a, b, json!(false)));
@@ -137,6 +139,7 @@ pub fn setting_description(path: &str) -> &'static str {
         "prompt.editor" => "Whether your editor's selection is added to prompts",
         "prompt.paste" => "Whether large pastes are summarized or shown in full",
         "prompt.image_preview" => "Whether attached images are previewed in the prompt",
+        "prompt.hints" => "Whether agent and command shortcuts are shown under the prompt",
         "leader.timeout" => "How long the leader key waits for the next key",
         "attention.notifications" => "Whether to notify when a session needs attention",
         "attention.sound" => "Whether a sound plays when a session needs attention",
@@ -213,6 +216,7 @@ pub fn setting_keywords(path: &str) -> &'static str {
         "prompt.editor" => "file context prompt context editor selection",
         "prompt.paste" => "paste summary clipboard pasted content",
         "prompt.image_preview" => "attachments clipboard images prompt",
+        "prompt.hints" => "footer hints keybind hints tab agents ctrl+p commands prompt",
         "leader.timeout" => "leader key shortcut timeout",
         "attention.notifications" => "system notifications desktop notifications alerts",
         "attention.sound" => "audio sound effects alerts",
@@ -301,6 +305,9 @@ impl App {
         if in_session {
             v.push(cmd("session.rename", "Rename session", "Session").slash("rename").args());
             v.push(cmd("session.timeline", "Jump to message", "Session").slash("timeline"));
+            if self.find_available() {
+                v.push(cmd("session.find", "Find in session", "Session").slash("find"));
+            }
             v.push(cmd("session.fork", "Fork session", "Session").slash("fork"));
             v.push(cmd("session.compact", "Compact session", "Session").slash("compact"));
             v.push(cmd("session.undo", "Undo previous message", "Session").slash("undo"));
@@ -459,10 +466,12 @@ impl App {
                     return true;
                 }
                 let cur = self.current_agent().map(|a| a.id).unwrap_or_default();
-                let i = agents.iter().position(|a| a.id == cur).unwrap_or(0) as isize;
+                // A hidden current agent is not listed: moving starts from before the first (`findIndex` -1).
+                let i = agents.iter().position(|a| a.id == cur).map_or(-1, |p| p as isize);
                 let d = if id == "agent.cycle" { 1 } else { -1 };
                 let n = agents.len() as isize;
-                let next = agents[(((i + d) % n + n) % n) as usize].id.clone();
+                let next = i + d;
+                let next = agents[if next < 0 { n - 1 } else if next >= n { 0 } else { next } as usize].id.clone();
                 self.set_agent(&next);
             }
             "variant.cycle" => {
@@ -648,6 +657,12 @@ impl App {
                 }
             }
             "session.timeline" => self.open_timeline(),
+            "session.find" => {
+                if !self.find_available() {
+                    return false;
+                }
+                self.find_open();
+            }
             "session.fork" => self.open_fork(None),
             "session.compact" => {
                 let Some(s) = sid else { return false };
@@ -673,8 +688,7 @@ impl App {
                 if self.session().is_none_or(|x| x.revert.is_none()) {
                     return false;
                 }
-                let c = self.client.clone();
-                self.call(async move { c.revert_clear(&s).await }, |_, _| {});
+                self.redo(s);
             }
             "session.toggle.thinking" => {
                 let v = if self.config.thinking() == "show" { "hide" } else { "show" };
@@ -895,9 +909,12 @@ impl App {
                 if self.editor.is_empty() {
                     return false;
                 }
+                // The entry keeps shell mode; the composer goes back to normal (2.4.3).
                 self.stash.push(self.editor.info());
                 self.history.reset();
                 self.editor.clear();
+                self.composer_reset();
+                self.editor.shell = false;
             }
             "prompt.stash.pop" => match self.stash.pop() {
                 Some(p) => {
@@ -918,6 +935,7 @@ impl App {
                 }
                 self.history.reset();
                 self.editor.clear();
+                self.composer_reset();
                 self.autocomplete = None;
             }
             "prompt.submit" => {
@@ -1235,6 +1253,7 @@ impl App {
         s.threshold = 0.7;
         s.search_in_title = true;
         s.title_placeholder = Some("Search commands".into());
+        self.palette_session = Default::default();
         self.open_dialog(Dialog::select("palette", s, Size::Medium));
     }
 
@@ -1250,9 +1269,37 @@ impl App {
     }
 
     /// Open the model picker (`DialogModel`). Since 2.2.7 it has no usage action and does not reload the limits.
-    pub fn open_model_dialog(&mut self, provider: Option<String>) {
+    /// With `integration` (2.4.3, after connecting one) it lists only the models of that integration's providers,
+    /// such as OpenCode's workspace models and OpenCode Go, under the integration's name.
+    pub fn open_model_dialog(&mut self, integration: Option<String>) {
         let priority: Vec<String> = self.models.favorite.iter().map(|f| format!("{}/{}", f.provider_id, f.model_id)).collect();
-        self.model_dialog(provider, priority);
+        self.model_dialog(integration, priority);
+    }
+
+    /// The picker's models: not deprecated and, with an integration, of one of its providers.
+    fn picker_models(&self, integration: Option<&str>) -> Vec<ModelInfo> {
+        let providers = self.providers();
+        self.model_list()
+            .into_iter()
+            .filter(|m| m.status != "deprecated")
+            .filter(|m| {
+                integration.is_none_or(|i| {
+                    m.provider_id == i || providers.iter().any(|p| p.id == m.provider_id && p.integration_id.as_deref() == Some(i))
+                })
+            })
+            .collect()
+    }
+
+    /// The picker's title: the integration's name, else "Select model".
+    fn picker_title(&self, integration: Option<&str>) -> String {
+        let dir = self.location_dir();
+        integration
+            .and_then(|i| {
+                let list = self.store.locations.get(&dir).and_then(|l| l.integrations.clone()).unwrap_or_default();
+                list.iter().find(|x| x.get("id").and_then(Value::as_str) == Some(i)).and_then(|x| x.get("name")?.as_str().map(str::to_string))
+            })
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Select model".into())
     }
 
     /// `DialogModel` (legacy layout): Favorites and Recent sections while not searching, then every
@@ -1262,7 +1309,7 @@ impl App {
         if self.new_designs() {
             return self.model_dialog_nd(provider, priority);
         }
-        let models: Vec<ModelInfo> = self.model_list().into_iter().filter(|m| m.status != "deprecated" && provider.as_ref().is_none_or(|p| &m.provider_id == p)).collect();
+        let models: Vec<ModelInfo> = self.picker_models(provider.as_deref());
         let providers = self.providers();
         let pname = |id: &str| providers.iter().find(|p| p.id == id).map(|p| p.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| id.to_string());
         let connected = self.has_connected_provider();
@@ -1325,7 +1372,7 @@ impl App {
             o.disabled = sectioned.contains(&key(m));
             opts.push(o);
         }
-        let title = provider.as_ref().map(|p| pname(p)).unwrap_or_else(|| "Select model".into());
+        let title = self.picker_title(provider.as_deref());
         let mut s = Select::new(title, opts);
         s.flat = true;
         s.current = self.current_model().map(|m| format!("{}/{}", m.provider_id, m.id));
@@ -1347,7 +1394,7 @@ impl App {
         if !connected && provider.is_none() {
             return self.free_models_dialog(priority);
         }
-        let models: Vec<ModelInfo> = self.model_list().into_iter().filter(|m| m.status != "deprecated" && provider.as_ref().is_none_or(|p| &m.provider_id == p)).collect();
+        let models: Vec<ModelInfo> = self.picker_models(provider.as_deref());
         let providers = self.providers();
         let pname = |id: &str| providers.iter().find(|p| p.id == id).map(|p| p.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| id.to_string());
         let show_extra = connected && provider.is_none();
@@ -1404,7 +1451,7 @@ impl App {
             names.insert(key(m), json!(pname(&m.provider_id)));
             opts.push(o);
         }
-        let title = provider.as_ref().map(|p| pname(p)).unwrap_or_else(|| "Select model".into());
+        let title = self.picker_title(provider.as_deref());
         let mut s = Select::new(title, opts);
         s.flat = true;
         s.search_in_title = true;
@@ -1862,7 +1909,7 @@ pub fn btw_answer(app: &App, question: &str, answer: &str, copied: bool) -> Dial
     let st = crate::theme::SyntaxStyle::from_theme(&base);
     let label = |id: &str| app.session_link_label(id);
     let links = crate::ui::markdown::SessionLinks::new(&label);
-    let o = crate::ui::markdown::MdOpts { theme: &base, syntax: &st, conceal: true, fg: base.markdown.text, streaming: false, links: Some(&links) };
+    let o = crate::ui::markdown::MdOpts { theme: &base, syntax: &st, conceal: true, fg: base.markdown.text, streaming: false, links: Some(&links), blocks: crate::ui::markdown::Blocks::fences(app.builtin_active("opencode.latex"), app.builtin_active("opencode.merman")).on_screen(app.size.0 as usize) };
     let lines = crate::ui::markdown::render(answer, width, &o);
     let links = links.take();
     let question_line = question.split_whitespace().collect::<Vec<_>>().join(" ");

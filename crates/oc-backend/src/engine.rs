@@ -26,6 +26,8 @@ pub struct Engine {
     /// Persistent PTY service (built on first use, see [`Engine::persistent`]).
     persistent: tokio::sync::OnceCell<oc_persistent_pty::PersistentPty>,
     persistent_options: Mutex<Option<oc_persistent_pty::Options>>,
+    /// The persistent PTY handoff endpoint: one shared run cached for the ticket's lifetime (2.4.5).
+    pub pty_handoff: crate::pty_handoff::Endpoint<Option<oc_persistent_pty::handoff::Handoff>>,
     /// Well-known integration sources (`WellKnown.Service`) over the `kv` table.
     pub wellknown: Arc<oc_ai::credentials::wellknown::WellKnown>,
     /// Shell command service (the runner's, else one wired to the bus by `default_services`).
@@ -38,6 +40,10 @@ pub struct Engine {
     pub file_watch: Arc<crate::file_watch::FileWatch>,
     /// The automation service: the runner's, else one that reads every location as having automations off.
     pub automations: Arc<oc_core::automation::Automations>,
+    /// Experimental spaces (`SpaceStore`): their rows in the `space` table and the event streams that follow them.
+    pub spaces: crate::spaces::SpaceStore,
+    /// Push notifications for the mobile apps: the phones, the relay sender and the bus watcher.
+    pub push: Arc<oc_core::push::Push>,
 }
 
 /// `KvStore` over the `kv` table.
@@ -90,6 +96,9 @@ impl Engine {
             file_watch: Arc::new(crate::file_watch::FileWatch::new(app_ref.bus.clone())),
             persistent: tokio::sync::OnceCell::new(),
             persistent_options: Mutex::new(None),
+            pty_handoff: crate::pty_handoff::Endpoint::with_signal(app_ref.server_handoff.clone(), crate::pty_handoff::TTL),
+            spaces: crate::spaces::SpaceStore::new(app_ref.db.clone()),
+            push: oc_core::push::Push::for_app(&app_ref),
         });
         engine.install_projector();
         engine.install_reloads();
@@ -97,6 +106,7 @@ impl Engine {
         engine.install_credential_observer();
         engine.install_wellknown();
         engine.install_session_mover();
+        engine.push.watch(&engine.app);
         engine
     }
 
@@ -122,6 +132,9 @@ impl Engine {
             file_watch: Arc::new(crate::file_watch::FileWatch::new(app_ref.bus.clone())),
             persistent: tokio::sync::OnceCell::new(),
             persistent_options: Mutex::new(None),
+            pty_handoff: crate::pty_handoff::Endpoint::with_signal(app_ref.server_handoff.clone(), crate::pty_handoff::TTL),
+            spaces: crate::spaces::SpaceStore::new(app_ref.db.clone()),
+            push: oc_core::push::Push::for_app(&app_ref),
         });
         engine.install_projector();
         engine.install_reloads();
@@ -129,6 +142,7 @@ impl Engine {
         engine.install_credential_observer();
         engine.install_wellknown();
         engine.install_session_mover();
+        engine.push.watch(&engine.app);
         engine
     }
 
@@ -215,8 +229,9 @@ impl Engine {
 
     /// Restart handoff (`prepare_handoff` on the daemon owner connection) for the CLI's service
     /// stop/restart (spec 01 §7.5); also served by `POST /api/experimental/persistent-pty/handoff`.
+    /// Concurrent and repeated requests within the ticket's lifetime share one run (2.4.5, #68329).
     pub async fn prepare_pty_handoff(&self) -> Result<Option<oc_persistent_pty::handoff::Handoff>, oc_persistent_pty::Error> {
-        self.persistent().await.handoff().await
+        self.pty_handoff.handoff(|| async { self.persistent().await.handoff().await }).await
     }
 
     /// The shell command service.
@@ -315,6 +330,13 @@ impl Engine {
     }
 
     /// `Session.get` → 404 `SessionNotFoundError`.
+    /// `requireOpen` (2.4.5): a closed Code Mode worker, or one being torn down, refuses prompts, skills, shell
+    /// commands and compaction with a `409 ConflictError`.
+    pub fn require_open(&self, id: &str) -> Result<(), ApiError> {
+        let session = self.session(id)?;
+        oc_core::session::Sessions::require_open(&session).map_err(crate::sessions::session_error)
+    }
+
     pub fn session(&self, id: &str) -> Result<SessionInfo, ApiError> {
         match self.app.db.session_get(id) {
             Ok(Some(s)) => Ok(s),

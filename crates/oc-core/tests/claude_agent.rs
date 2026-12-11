@@ -110,6 +110,11 @@ impl Env {
         self.log().into_iter().filter(|e| e["event"] == "spawn").collect()
     }
 
+    /// Whether a stand-in process exited.
+    fn exited(&self) -> bool {
+        self.log().iter().any(|e| e["event"] == "exit")
+    }
+
     /// Messages the server wrote to `claude`.
     fn received(&self) -> Vec<Value> {
         self.log().into_iter().filter(|e| e["event"] == "in").map(|e| e["message"].clone()).collect()
@@ -401,6 +406,40 @@ async fn text_turns_continue_the_same_process() {
     registry.close().await;
 }
 
+/// plugin.test.ts (2.4.3): an idle subagent's process stops at once (`retire`), and the next request resumes its saved
+/// session in a new process.
+#[tokio::test]
+async fn a_retired_session_stops_its_process_and_resumes_on_the_next_request() {
+    if standin().is_none() {
+        return;
+    }
+    let env = Env::new(json!({ "turns": [[{ "text": "COPPER-OTTER" }], [{ "text": "LILAC-HERON" }]] }));
+    let ctx = context(&env, Arc::default(), Arc::default());
+    let registry = Registry::new();
+    // Unknown and running sessions are left alone.
+    registry.retire("ses_unknown");
+    let (first, parts) = request(Some("ses_r"), vec![user("Reply with a marker")], vec![]);
+    registry.run(&ctx, first, CancellationToken::new()).await.unwrap();
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    registry.retire("ses_r");
+    let stopped = async {
+        while !env.exited() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), stopped).await.expect("the process stops");
+    let prompt =
+        vec![user("Reply with a marker"), json!({ "role": "assistant", "content": [{ "type": "text", "text": "COPPER-OTTER" }] }), user("Another")];
+    let (second, parts) = request(Some("ses_r"), prompt, vec![]);
+    registry.run(&ctx, second, CancellationToken::new()).await.unwrap();
+    assert_eq!(text(&parts), "LILAC-HERON");
+    assert_eq!(env.spawns().len(), 2, "the next request starts a new process");
+    let spawns = env.spawns();
+    let argv: Vec<&str> = spawns[1]["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(argv.iter().any(|a| a.starts_with("--resume=")), "{argv:?}");
+    registry.close().await;
+}
+
 #[tokio::test]
 async fn tool_calls_park_the_turn_until_the_next_step() {
     if standin().is_none() {
@@ -629,7 +668,8 @@ fn rejected_windows_give_their_reset_date_and_allowed_ones_do_not_fail() {
     failed["is_error"] = json!(true);
     failed["result"] = json!("Weekly limit reached.");
     let parts = convert.convert(&failed);
-    assert!(parts[0]["error"]["message"].as_str().unwrap().contains("2026-10-24T00:00:00.000Z"));
+    let message = parts[0]["error"]["message"].as_str().unwrap();
+    assert!(message.contains(&local_time_of_day(1792800000.0)), "{message}");
     for status in ["allowed", "allowed_warning", "rejected"] {
         let mut ok = Converter::new(vec![]);
         let mut event = info.clone();
@@ -676,7 +716,10 @@ fn empty_successes_after_api_retries_report_the_terminal_status() {
 use oc_core::claude_agent::{accounts, config_dirs, websearch};
 
 const FIRST: &str = "Remember the marker COPPER-OTTER. Reply only with that marker.";
-const RESETS: &str = "2026-10-24T00:00:00.000Z";
+/// 2.4.5 (#67876): the reset time is shown in local time; upstream's tests look for `toLocaleTimeString()`.
+fn resets() -> String {
+    local_time_of_day(1792800000.0)
+}
 
 fn followup(text: &str) -> Vec<Value> {
     vec![user(FIRST), json!({ "role": "assistant", "content": [{ "type": "text", "text": "COPPER-OTTER" }] }), user(text)]
@@ -848,7 +891,7 @@ async fn when_every_account_refuses_the_chat_shows_one_error_and_keeps_its_accou
     result.unwrap();
     let errors = errors(&refused);
     assert_eq!(errors.len(), 1);
-    assert!(errors[0].contains(RESETS), "{}", errors[0]);
+    assert!(errors[0].contains(&resets()), "{}", errors[0]);
     assert_eq!(storage.get("accounts/session-a").await, Some(json!(dirs[0])));
     assert_eq!(storage.get("last-account").await, Some(json!(dirs[0])));
     // Like switching to a model that still has room: it starts on the chat's own account and works.
@@ -1141,4 +1184,9 @@ fn the_recorded_web_search_gives_claudes_summary_and_links() {
     assert!(found[0].content.as_deref().unwrap().contains("Node.js"));
     assert_eq!(found.len(), 13);
     assert!(found[1..].iter().all(|r| r.content.is_none()));
+}
+
+/// `new Date(seconds * 1000).toLocaleTimeString()` as the interpreter's `Intl` formats it.
+fn local_time_of_day(seconds: f64) -> String {
+    oc_codemode::stdlib::date_format::format(seconds * 1000.0, "toLocaleTimeString", &[], &[]).unwrap()
 }

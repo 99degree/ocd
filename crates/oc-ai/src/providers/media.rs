@@ -176,6 +176,9 @@ fn openai_compatible(model_id: &str, s: &mut Settings) -> Result<ImageModel> {
     let body = s.body();
     let headers = s.headers();
     let provider = s.string("provider").unwrap_or_else(|| "openai-compatible".into());
+    if base.as_deref().is_none_or(str::is_empty) {
+        return Err(super::compatible_needs_base_url(&provider));
+    }
     let deployment = Deployment::new(bearer(api_key, &[]), base, headers, body);
     // Many compatible hosts default to hosted URLs. GPT Image models always return bytes and reject the field; a
     // proxy serving one under another name can drop the default with `response_format: null`.
@@ -259,7 +262,7 @@ fn google(model_id: &str, s: &mut Settings) -> Result<ImageModel> {
     let base = s.string("baseURL");
     let headers = s.headers();
     let body = s.body();
-    let credential = Credential::optional(api_key, "apiKey").or_else(Credential::env("GOOGLE_GENERATIVE_AI_API_KEY"));
+    let credential = super::google_credential(api_key);
     let deployment = Deployment::new(auth::header("x-goog-api-key", credential), base, headers, body);
     Ok(image::google::model(model_id, &deployment, Some(take_rest(s))))
 }
@@ -397,7 +400,7 @@ pub fn video_model(package: &str, model_id: &str, settings: &Object) -> Option<R
         }
         "google/videos" => {
             let deployment = video_deployment(&mut s, |key| {
-                auth::header("x-goog-api-key", Credential::optional(key, "apiKey").or_else(Credential::env("GOOGLE_GENERATIVE_AI_API_KEY")))
+                auth::header("x-goog-api-key", super::google_credential(key))
             });
             video::google::model(model_id, &deployment, Some(take_rest(&mut s)))
         }
@@ -478,7 +481,7 @@ fn google_decision(model_id: &str, s: &mut Settings) -> Result<DecisionModel> {
     let base = s.string("baseURL");
     let headers = s.headers();
     let body = s.body();
-    let credential = Credential::optional(api_key, "apiKey").or_else(Credential::env("GOOGLE_GENERATIVE_AI_API_KEY"));
+    let credential = super::google_credential(api_key);
     let route = google_decisions::route()
         .with_base_url(base)
         .with_auth(auth::header("x-goog-api-key", credential))
@@ -531,6 +534,9 @@ fn openai_compatible_decision(model_id: &str, s: &mut Settings) -> Result<Decisi
     let headers = s.headers();
     let body = s.body();
     let provider = s.string("provider").unwrap_or_else(|| "openai-compatible".into());
+    if base.as_deref().is_none_or(str::is_empty) {
+        return Err(super::compatible_needs_base_url(&provider));
+    }
     let route = system_one::route()
         .with_provider(&provider, None)
         .with_base_url(base)

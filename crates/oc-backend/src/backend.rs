@@ -18,6 +18,41 @@ use crate::sessions::{active_map, session_error};
 use crate::store;
 use crate::util::{conv, defect, defect_chain, from_json};
 
+/// A space named more than once in one sync, subscribe or unsubscribe.
+fn repeated<'a>(spaces: impl Iterator<Item = &'a String>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    spaces.into_iter().any(|space| !seen.insert(space))
+}
+
+fn repeated_space() -> ApiError {
+    ApiError::invalid_request("Each space may appear only once").with_field("spaces")
+}
+
+fn stream_not_found() -> ApiError {
+    ApiError::invalid_request("No open event stream has this ID").with_kind("stream_not_found").with_field("stream")
+}
+
+/// `PushList` errors as the push routes answer them: `400 InvalidRequestError` with the reason, or
+/// `404 PushDeviceNotFoundError`.
+fn push_error(error: oc_core::push::list::ListError) -> ApiError {
+    use oc_core::push::list::ListError;
+    let message = error.to_string();
+    match error {
+        ListError::Invalid(reason) => ApiError::invalid_request(reason),
+        ListError::NotFound(id) => ApiError::typed(PushDeviceNotFoundErrorEncoded { tag: LitPushDeviceNotFoundError, device_id: id, message }),
+    }
+}
+
+impl Engine {
+    /// A subagent's notifications follow its top-level session's bell, so a bell on the subagent would do nothing.
+    fn reject_subagent_bell(&self, session_id: &str) -> Result<(), ApiError> {
+        if self.app.sessions.get(session_id).ok().is_some_and(|session| session.parent_id.is_some()) {
+            return Err(ApiError::invalid_request("Set the bell on the top-level session, not on a subagent"));
+        }
+        Ok(())
+    }
+}
+
 /// Not available until oc-core grows the service (documented in README).
 fn unavailable(service: &str) -> ApiError {
     ApiError::service_unavailable(format!("{service} is not available in this server yet"), Some(service.to_string()))
@@ -202,6 +237,7 @@ impl Backend for Engine {
 
     async fn session_shell(&self, _ctx: &RequestContext, req: SessionShellRequest) -> Result<(), ApiError> {
         self.session_scope(&req.session_id).await?;
+        self.require_open(&req.session_id)?;
         let Some(runner) = &self.runner else {
             return Err(ApiError::defect("session shell requires the session runner"));
         };
@@ -210,7 +246,11 @@ impl Backend for Engine {
             .await
             .map_err(|e| match self.session(&req.session_id) {
                 Err(nf) => nf,
-                Ok(_) => defect_chain(e),
+                Ok(_) => match e.downcast_ref::<oc_core::shell_cmd::ShellStartError>() {
+                    // `Session.ShellStartError` → `503 {service: "shell"}` (2.4.3).
+                    Some(start) => ApiError::service_unavailable(start.message.clone(), Some("shell".into())),
+                    None => defect_chain(e),
+                },
             })
     }
 
@@ -529,7 +569,14 @@ impl Backend for Engine {
     async fn model_default(&self, ctx: &RequestContext, _req: ModelDefaultRequest) -> Result<Option<ModelInfo>, ApiError> {
         let loc = self.locations.get(&ctx.location.directory).await?;
         let catalog = self.catalog(&loc).await?;
-        catalog.default_model().map(conv).transpose()
+        // Without a configured default, the model of the newest unarchived top-level session, across projects (#68099).
+        let configured = oc_config::fold::model(&loc.location.entries).map(|m| oc_schema::types::ModelRef {
+            id: m.model.clone(),
+            provider_id: m.provider_id.clone(),
+            variant: m.variant.clone(),
+        });
+        let recent = oc_core::models::recent_model(&self.app.db);
+        oc_core::models::default_model(&catalog, configured.as_ref(), recent.as_ref()).map(conv).transpose()
     }
 
     async fn experimental_generate_text(&self, _ctx: &RequestContext, req: ExperimentalGenerateTextRequest) -> Result<GenerateTextResponse, ApiError> {
@@ -626,9 +673,10 @@ impl Backend for Engine {
         let body = req.body;
         let input = oc_core::artifact::CreateInput {
             title: body.title,
-            files: oc_core::artifact::js_entries(body.files),
+            files: oc_core::artifact::text_files(oc_core::artifact::js_entries(body.files)),
             entry: body.entry,
             provider: body.provider.map(|p| oc_tools::util::js::trim(&p).to_string()),
+            visibility: body.visibility.map(|v| v.as_str().to_string()),
             session_id: body.session_id,
         };
         let info = oc_core::artifact::Service::new(&self.app, &loc.location).create(input).await.map_err(artifact_error)?;
@@ -654,7 +702,7 @@ impl Backend for Engine {
         let body = req.body;
         let input = oc_core::artifact::UpdateInput {
             title: body.title,
-            files: oc_core::artifact::js_entries(body.files),
+            files: oc_core::artifact::text_files(oc_core::artifact::js_entries(body.files)),
             entry: body.entry,
             session_id: body.session_id,
         };
@@ -730,6 +778,10 @@ impl Backend for Engine {
         self.automation_resume(&req.automation_id).await
     }
 
+    async fn experimental_automation_run(&self, _ctx: &RequestContext, req: ExperimentalAutomationRunRequest) -> Result<AutomationInfo, ApiError> {
+        self.automation_run(&req.automation_id).await
+    }
+
     async fn experimental_automation_delete(&self, _ctx: &RequestContext, req: ExperimentalAutomationDeleteRequest) -> Result<(), ApiError> {
         self.automation_delete(&req.automation_id).await
     }
@@ -748,7 +800,7 @@ impl Backend for Engine {
         let Some(runner) = &self.runner else { return Err(unavailable("generate")) };
         let body = serde_json::to_value(&req.body).map_err(|e| defect(e.to_string()))?;
         let input = oc_core::generate::VideoInput::from_request(&body).map_err(generate_error)?;
-        match runner.videos.start(input, None).await {
+        match runner.videos.start(input, None, oc_core::video::Label::default()).await {
             Ok(id) => from_json(json!({ "data": { "id": id, "status": "running" } })),
             Err(e) => Err(generate_error(e)),
         }
@@ -770,28 +822,93 @@ impl Backend for Engine {
         }
     }
 
-    async fn experimental_blob_get(&self, _ctx: &RequestContext, req: ExperimentalBlobGetRequest) -> Result<oc_server::BlobFile, ApiError> {
-        self.blob_read(&req.id).await
+    async fn experimental_blob_list(&self, _ctx: &RequestContext, req: ExperimentalBlobListRequest) -> Result<BlobListResponse, ApiError> {
+        self.blob_list(req).await
     }
 
-    // ---- machines (2.4.1 `handlers/machine.ts`; not ported, answered as with the `machines` flag off) ----
+    async fn experimental_blob_create(&self, _ctx: &RequestContext, req: oc_server::BlobCreateRequest) -> Result<BlobInfo, ApiError> {
+        self.blob_create(req).await
+    }
 
-    async fn experimental_machine_link(&self, _ctx: &RequestContext, _req: ExperimentalMachineLinkRequest) -> Result<bool, ApiError> {
-        // Without the flag (or for anything but a WebSocket upgrade) the link answers like an unknown route: an
-        // empty 404, after the server's auth.
-        Err(ApiError::Empty(axum::http::StatusCode::NOT_FOUND))
+    async fn experimental_blob_get(&self, _ctx: &RequestContext, req: ExperimentalBlobGetRequest) -> Result<BlobInfo, ApiError> {
+        self.blob_get(&req.blob_id).await
+    }
+
+    async fn experimental_blob_update(&self, _ctx: &RequestContext, req: ExperimentalBlobUpdateRequest) -> Result<BlobInfo, ApiError> {
+        self.blob_update(&req.blob_id, req.body).await
+    }
+
+    async fn experimental_blob_remove(&self, _ctx: &RequestContext, req: ExperimentalBlobRemoveRequest) -> Result<(), ApiError> {
+        self.blob_remove(&req.blob_id).await
+    }
+
+    async fn experimental_blob_content(
+        &self,
+        _ctx: &RequestContext,
+        req: ExperimentalBlobContentRequest,
+    ) -> Result<oc_server::BlobContent, ApiError> {
+        self.blob_content(&req.blob_id).await
+    }
+
+    // ---- machines (2.4.5 `handlers/machine.ts`, behind the `machines` flag; see `machines.rs`) ----
+
+    async fn experimental_machine_link(
+        &self,
+        _ctx: &RequestContext,
+        _req: oc_server::backend::MachineLinkRequest,
+    ) -> Result<oc_server::backend::MachineLinkAttachment, ApiError> {
+        // Without the flag the link answers like an unknown route: an empty 404, after the server's auth.
+        self.machine_link().await
+    }
+
+    async fn machines_enabled(&self) -> bool {
+        self.machines_on().await
+    }
+
+    async fn remote_access_denied(&self) -> Option<String> {
+        self.remote_access_denied_message().await
     }
 
     async fn experimental_machine_list(&self, _ctx: &RequestContext, _req: ExperimentalMachineListRequest) -> Result<Vec<MachineInfo>, ApiError> {
-        Err(ApiError::forbidden(crate::automations::MACHINES_DISABLED))
+        from_json(Value::Array(self.machine_list().await?))
     }
 
-    async fn experimental_machine_add(&self, _ctx: &RequestContext, _req: ExperimentalMachineAddRequest) -> Result<MachineInvite, ApiError> {
-        Err(ApiError::forbidden(crate::automations::MACHINES_DISABLED))
+    async fn experimental_machine_add(&self, _ctx: &RequestContext, req: ExperimentalMachineAddRequest) -> Result<MachineInvite, ApiError> {
+        let reach: Vec<String> = req.body.reach.iter().map(|r| r.url.clone()).collect();
+        from_json(self.machine_add(&req.body.name, &reach, req.body.replace).await?)
     }
 
-    async fn experimental_machine_remove(&self, _ctx: &RequestContext, _req: ExperimentalMachineRemoveRequest) -> Result<(), ApiError> {
-        Err(ApiError::forbidden(crate::automations::MACHINES_DISABLED))
+    async fn experimental_machine_remove(&self, _ctx: &RequestContext, req: ExperimentalMachineRemoveRequest) -> Result<(), ApiError> {
+        self.machine_remove(&req.name).await
+    }
+
+    async fn experimental_machine_update(&self, _ctx: &RequestContext, req: ExperimentalMachineUpdateRequest) -> Result<MachineUpdateResult, ApiError> {
+        let mode = req.body.mode.map(|m| m.as_str());
+        from_json(self.machine_update(&req.name, req.body.version.as_deref(), mode).await?)
+    }
+
+    async fn experimental_machine_file_ticket(
+        &self,
+        _ctx: &RequestContext,
+        req: ExperimentalMachineFileTicketRequest,
+    ) -> Result<MachineFileTicket, ApiError> {
+        Ok(MachineFileTicket { url: self.machine_file_ticket(&req.path).await?, expires: None })
+    }
+
+    async fn experimental_machine_file_read(
+        &self,
+        _ctx: &RequestContext,
+        req: ExperimentalMachineFileReadRequest,
+    ) -> Result<oc_server::FsFile, ApiError> {
+        self.machine_file_read(&req.path).await
+    }
+
+    async fn experimental_machine_file_list(
+        &self,
+        _ctx: &RequestContext,
+        req: ExperimentalMachineFileListRequest,
+    ) -> Result<Vec<MachineFileEntry>, ApiError> {
+        from_json(serde_json::Value::Array(self.machine_file_list(&req.path).await?))
     }
 
     async fn plugin_gui(&self, ctx: &RequestContext, req: PluginGuiRequest) -> Result<PluginGuiBundle, ApiError> {
@@ -849,6 +966,10 @@ impl Backend for Engine {
             Ok(s) => self.session_api(&s),
             Err(oc_core::transfer::ImportError::Conflict(id)) => {
                 Err(ApiError::conflict(format!("Session already exists: {id}"), Some(id)))
+            }
+            // Only the message IDs conflict; the session row was never created.
+            Err(oc_core::transfer::ImportError::MessageConflict(id)) => {
+                Err(ApiError::conflict(format!("Session messages already exist: {id}"), Some(id)))
             }
             Err(oc_core::transfer::ImportError::Session(e)) => Err(crate::sessions::session_error(e)),
             Err(oc_core::transfer::ImportError::Other(e)) => Err(defect_chain(e)),
@@ -1215,7 +1336,10 @@ impl Backend for Engine {
             source: b.source.map(conv).transpose()?,
             agent: b.agent,
         };
-        let (id, effect) = self.app.permissions.ask(input).await;
+        let (id, effect) = self.app.permissions.ask(input).await.map_err(|e| {
+            let message = e.to_string();
+            ApiError::conflict(message, Some(e.request_id))
+        })?;
         Ok(SessionPermissionCreateData { id, effect: conv(effect)? })
     }
 
@@ -1322,6 +1446,31 @@ impl Backend for Engine {
         skills.iter().map(|s| from_json(crate::catalog::skill_json(s))).collect()
     }
 
+    /// `experimental.skill.file` (2.4.3 `handlers/skill.ts`): `SKILL.md` is the body without frontmatter; any other path
+    /// is one of the skill's in-memory files. An unsafe path is not found before the skill is looked up.
+    async fn experimental_skill_file(&self, ctx: &RequestContext, req: oc_server::SkillFileRequest) -> Result<oc_server::SkillFile, ApiError> {
+        let loc = self.locations.get(&ctx.location.directory).await?;
+        if !oc_core::skill_discovery::is_safe_relative_path(&req.file) {
+            return Err(ApiError::file_not_found(req.raw));
+        }
+        let skills = self.skills(&loc).await;
+        let skill = skills.iter().find(|s| s.id == req.skill_id).ok_or_else(|| ApiError::skill_not_found(&req.skill_id))?;
+        let data = match oc_core::mcp_skills::read(&loc.key, skill, &req.file).await {
+            Ok(data) => data,
+            Err(oc_core::mcp_skills::ReadError::NotFound) => return Err(ApiError::skill_not_found(&req.skill_id)),
+            Err(oc_core::mcp_skills::ReadError::FileNotFound) => return Err(ApiError::file_not_found(&req.file)),
+            Err(oc_core::mcp_skills::ReadError::Load(error)) => return Err(ApiError::skill_load(&req.skill_id, error.to_string())),
+        };
+        Ok(oc_server::SkillFile { data: data.into() })
+    }
+
+    /// `experimental.flag.get` (2.4.3 `handlers/flag.ts`): the `ConfigFlag.ui` flags as the location resolves them.
+    async fn experimental_flag_get(&self, ctx: &RequestContext, _req: ExperimentalFlagGetRequest) -> Result<indexmap::IndexMap<String, bool>, ApiError> {
+        let loc = self.locations.get(&ctx.location.directory).await?;
+        let entries = &loc.location.entries;
+        Ok(oc_config::flag::UI.iter().map(|key| (key.to_string(), oc_config::flag::enabled(entries, key))).collect())
+    }
+
     async fn reference_list(&self, ctx: &RequestContext, _req: ReferenceListRequest) -> Result<Vec<ReferenceInfo>, ApiError> {
         let loc = self.locations.get(&ctx.location.directory).await?;
         self.app.plugins.references(&loc.location, &self.app.global).await.iter().map(|r| from_json(r.to_json())).collect()
@@ -1356,6 +1505,7 @@ impl Backend for Engine {
             return match self.app.plugins.browsers.call(&loc.key, &at, &req.method, input, Some(&oc_server::validate::schema_issue)).await {
                 Ok(Value::Null) => from_json(json!({})),
                 Ok(output) => from_json(json!({ "output": output })),
+                Err(f) if f.kind == "rpc.internal" => Err(ApiError::rpc_internal(f.kind, f.message)),
                 Err(f) => Err(ApiError::rpc(f.kind, f.message, f.data)),
             };
         }
@@ -1371,9 +1521,47 @@ impl Backend for Engine {
         }
     }
 
+    // ---- browser stream tunnel -----------------------------------------------------------------
+
+    async fn browser_tunnel_consume(
+        &self,
+        ctx: &RequestContext,
+        req: oc_server::BrowserTunnelRequest,
+    ) -> Option<oc_server::BrowserTunnelUpgrade> {
+        // `LocationServiceMap.canonical(requestRef(request))`: the ticket must have been issued at this placement.
+        let key = oc_core::location::canonical_directory(&ctx.location.directory);
+        let at = oc_schema::types::LocationRef { directory: key.clone(), workspace_id: ctx.location.workspace_id.clone() };
+        let gateway = self.app.plugins.browsers.gateway();
+        let binding = gateway.consume(&req.ticket, &at, &req.session_id, &req.connection_id, req.protocol)?;
+        let mut events = self.app.bus.subscribe();
+        let shutdown = futures::FutureExt::boxed(async move {
+            loop {
+                match events.recv().await {
+                    Ok(e) if e.kind == "location.shutdown" && e.location.as_ref().is_some_and(|l| l.directory == key) => return,
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => futures::future::pending::<()>().await,
+                }
+            }
+        });
+        let on_upgrade = binding.on_upgrade;
+        Some(oc_server::BrowserTunnelUpgrade {
+            on_upgrade: Box::new(move |connection| on_upgrade(crate::browser_tunnel::adapt(connection))),
+            shutdown: Some(shutdown),
+        })
+    }
+
+    fn browser_tunnel_reserve_port(&self, port: u16, reserved: bool) {
+        let gateway = self.app.plugins.browsers.gateway();
+        if reserved {
+            gateway.add_reserved_local_port(port);
+        } else {
+            gateway.remove_reserved_local_port(port);
+        }
+    }
+
     // ---- events -------------------------------------------------------------------------------
 
-    async fn event_subscribe(&self, _ctx: &RequestContext, _req: EventSubscribeRequest) -> Result<EventSubscription, ApiError> {
+    async fn event_subscribe(&self, _ctx: &RequestContext, req: EventSubscribeRequest) -> Result<EventSubscription, ApiError> {
         let rx = self.app.bus.subscribe();
         let stream = futures::stream::unfold(rx, |mut rx| async move {
             match rx.recv().await {
@@ -1382,7 +1570,111 @@ impl Backend for Engine {
                 Err(_) => None,
             }
         });
-        Ok(EventSubscription::Stream(stream.boxed()))
+        // 2.4.3: every stream is attached to the space store (`SpaceStore.extension`), so `experimental.space.subscribe`
+        // can send it space changes.
+        let (own, alive) = self.spaces.attach(&req.stream);
+        let own = futures::stream::unfold(own, |mut rx| async move { rx.recv().await.map(|event| (event, rx)) });
+        Ok(EventSubscription::Extended { bus: Box::new(EventSubscription::Stream(stream.boxed())), own: own.boxed(), alive: Box::new(alive) })
+    }
+
+    // ---- experimental spaces (2.4.3 `handlers/space.ts`) --------------------------------------
+
+    async fn experimental_space_write(&self, _ctx: &RequestContext, req: ExperimentalSpaceWriteRequest) -> Result<ExperimentalSpaceWriteResponse, ApiError> {
+        let changes = req.body.changes;
+        let bytes: usize = changes.iter().map(|change| change.value.as_ref().map_or(0, String::len)).sum();
+        if bytes > crate::spaces::MAX_VALUE_BYTES {
+            return Err(ApiError::invalid_request("Values exceed 1 MiB of UTF-8 in total").with_field("changes"));
+        }
+        let changes: Vec<oc_storage::space::Change> = changes
+            .into_iter()
+            .map(|change| oc_storage::space::Change { space: change.space, key: change.key, value: change.value })
+            .collect();
+        let heads = self.spaces.write(&changes).map_err(defect_chain)?;
+        Ok(ExperimentalSpaceWriteResponse {
+            spaces: heads
+                .into_iter()
+                .map(|head| ExperimentalSpaceWriteResponseSpacesItem { space: head.space, revision: head.revision, cursor: head.cursor })
+                .collect(),
+        })
+    }
+
+    async fn experimental_space_sync(&self, _ctx: &RequestContext, req: ExperimentalSpaceSyncRequest) -> Result<ExperimentalSpaceSyncResponse, ApiError> {
+        let spaces: Vec<(String, Option<String>)> = req.body.spaces.into_iter().map(|item| (item.space, item.cursor)).collect();
+        if repeated(spaces.iter().map(|(space, _)| space)) {
+            return Err(repeated_space());
+        }
+        Ok(ExperimentalSpaceSyncResponse { pages: self.spaces.sync(&spaces).map_err(defect_chain)? })
+    }
+
+    async fn experimental_space_subscribe(&self, _ctx: &RequestContext, req: ExperimentalSpaceSubscribeRequest) -> Result<(), ApiError> {
+        let spaces: Vec<(String, String)> = req.body.spaces.into_iter().map(|item| (item.space, item.cursor)).collect();
+        if repeated(spaces.iter().map(|(space, _)| space)) {
+            return Err(repeated_space());
+        }
+        if !self.spaces.subscribe(&req.body.stream, &spaces).map_err(defect_chain)? {
+            return Err(stream_not_found());
+        }
+        Ok(())
+    }
+
+    async fn experimental_space_unsubscribe(&self, _ctx: &RequestContext, req: ExperimentalSpaceUnsubscribeRequest) -> Result<(), ApiError> {
+        if repeated(req.body.spaces.iter()) {
+            return Err(repeated_space());
+        }
+        if !self.spaces.unsubscribe(&req.body.stream, &req.body.spaces) {
+            return Err(stream_not_found());
+        }
+        Ok(())
+    }
+
+    async fn experimental_space_reset(&self, _ctx: &RequestContext, _req: ExperimentalSpaceResetRequest) -> Result<(), ApiError> {
+        self.spaces.reset_epoch().map_err(defect_chain)
+    }
+
+    // ---- experimental push (2.4.3 `handlers/push.ts`) ----------------------------------------
+
+    async fn experimental_push_get(&self, _ctx: &RequestContext, _req: ExperimentalPushGetRequest) -> Result<PushInfo, ApiError> {
+        conv(self.push.list.info().map_err(defect_chain)?)
+    }
+
+    async fn experimental_push_device_register(&self, _ctx: &RequestContext, req: ExperimentalPushDeviceRegisterRequest) -> Result<PushRegistered, ApiError> {
+        let input: oc_core::push::list::Register = conv(req.body)?;
+        let public_key = self.push.list.register(&req.device_id, &input).map_err(defect_chain)?.map_err(push_error)?;
+        Ok(PushRegistered { public_key })
+    }
+
+    async fn experimental_push_device_remove(&self, _ctx: &RequestContext, req: ExperimentalPushDeviceRemoveRequest) -> Result<(), ApiError> {
+        self.push.list.remove(&req.device_id).map_err(defect_chain)
+    }
+
+    async fn experimental_push_device_update(&self, _ctx: &RequestContext, req: ExperimentalPushDeviceUpdateRequest) -> Result<PushDevice, ApiError> {
+        let patch: oc_core::push::list::DevicePatch = conv(req.body)?;
+        conv(self.push.list.update(&req.device_id, &patch).map_err(defect_chain)?.map_err(push_error)?)
+    }
+
+    async fn experimental_push_device_session_set(&self, _ctx: &RequestContext, req: ExperimentalPushDeviceSessionSetRequest) -> Result<PushBell, ApiError> {
+        self.reject_subagent_bell(&req.session_id)?;
+        let bell: oc_core::push::list::Bell = conv(req.body)?;
+        conv(self.push.list.set_device_bell(&req.device_id, &req.session_id, &bell).map_err(defect_chain)?.map_err(push_error)?)
+    }
+
+    async fn experimental_push_device_session_remove(&self, _ctx: &RequestContext, req: ExperimentalPushDeviceSessionRemoveRequest) -> Result<(), ApiError> {
+        self.push.list.remove_device_bell(&req.device_id, &req.session_id).map_err(defect_chain)?.map_err(push_error)
+    }
+
+    async fn experimental_push_session_set(&self, _ctx: &RequestContext, req: ExperimentalPushSessionSetRequest) -> Result<PushBell, ApiError> {
+        self.reject_subagent_bell(&req.session_id)?;
+        let bell: oc_core::push::list::Bell = conv(req.body)?;
+        conv(self.push.list.set_session_bell(&req.session_id, &bell).map_err(defect_chain)?.map_err(push_error)?)
+    }
+
+    async fn experimental_push_session_remove(&self, _ctx: &RequestContext, req: ExperimentalPushSessionRemoveRequest) -> Result<(), ApiError> {
+        self.push.list.remove_session_bell(&req.session_id).map_err(defect_chain)
+    }
+
+    async fn experimental_push_settings_set(&self, _ctx: &RequestContext, req: ExperimentalPushSettingsSetRequest) -> Result<PushSettings, ApiError> {
+        let settings: oc_core::push::list::Settings = conv(req.body)?;
+        conv(self.push.list.set_settings(&settings).map_err(defect_chain)?.map_err(push_error)?)
     }
 
     // ---- pty / shell / persistent pty (TODO(core)) --------------------------------------------
@@ -1513,6 +1805,8 @@ impl Backend for Engine {
         _ctx: &RequestContext,
         _req: ExperimentalPersistentPtyShutdownRequest,
     ) -> Result<(), ApiError> {
+        // The client's fallback after a failed handoff: no cached ticket and no Code Mode handoff signal.
+        self.pty_handoff.shutdown().await;
         self.persistent().await.shutdown().await.map_err(persistent_error)
     }
 
@@ -1603,22 +1897,48 @@ impl Backend for Engine {
             .and_then(Value::as_str)
             .filter(|s| s.starts_with("ses"))
             .and_then(|s| self.app.environments.lock().get(s).cloned());
-        let mut env: std::collections::HashMap<String, String> = session_env.unwrap_or_else(|| std::env::vars().collect());
+        // A command that can't start answers 503 `{service: "shell"}` (2.4.5, #67211), hooks included.
+        let unavailable = |message: String| ApiError::service_unavailable(message, Some("shell".into()));
+        // `FileAccess.resolve({path: cwd, kind: "directory"})` (2.4.5, #68368): a relative cwd is the location's, and
+        // `~` is the home folder. With `machines` on, on this server's own Location, a cwd naming a machine
+        // (`gpu:/work`) runs the command there.
+        let cwd = b.cwd.filter(|c| !c.is_empty()).unwrap_or_else(|| loc.key.clone());
+        let machines_on = ctx.location.workspace_id.is_none() && oc_config::flag::enabled(&loc.location.entries, "machines");
+        let (cwd, machine) = if machines_on {
+            let envs = oc_tools::environment::Environments { machines: self.app.machines(), cwd: None };
+            let (place, machine) = oc_tools::file_access::locate_directory(&envs, &loc.location.directory, &self.app.global.home, &cwd)
+                .map_err(|failed| unavailable(failed.message))?;
+            (place.absolute, machine)
+        } else {
+            (oc_tools::file_access::resolve_path(&loc.location.directory, &cwd, &self.app.global.home).to_string_lossy().into_owned(), None)
+        };
+        // A machine's command runs under its worker's own environment and shell.
+        let mut env: std::collections::HashMap<String, String> = match &machine {
+            Some(_) => Default::default(),
+            None => session_env.unwrap_or_else(|| std::env::vars().collect()),
+        };
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("OPENCODE_TERMINAL".into(), "1".into());
         let mut invocation = oc_tools::host::ShellInvocation {
             command: b.command,
-            cwd: b.cwd.filter(|c| !c.is_empty()).unwrap_or_else(|| loc.key.clone()),
+            cwd,
             timeout: b.timeout.unwrap_or(0).max(0) as u64,
-            shell: oc_tools::shell::select::resolve(
-                oc_tools::shell::select::Priority::Config,
-                oc_config::fold::shell(&loc.location.entries),
-                Some(&self.app.global.bin),
-            ),
+            shell: match &machine {
+                Some(machine) => machine.shell(),
+                None => oc_tools::shell::select::resolve(
+                    oc_tools::shell::select::Priority::Config,
+                    oc_config::fold::shell(&loc.location.entries),
+                    Some(&self.app.global.bin),
+                ),
+            },
             env,
         };
-        self.app.plugins.shell_before(&loc.key, &mut invocation).await.map_err(ApiError::defect)?;
-        // Core errors become defects (500), like upstream's `Effect.orDie`.
+        self.app.plugins.shell_before(&loc.key, &mut invocation).await.map_err(unavailable)?;
+        if let Some(machine) = &machine {
+            let info = self.shell().spawn_remote(&invocation, metadata, loc.project_id(), machine).await.map_err(unavailable)?;
+            self.shell_owner.lock().insert(info.id.clone(), loc.key.clone());
+            return conv(info);
+        }
         let placement = oc_tools::shell::daemon::Placement {
             project_id: loc.project_id().to_string(),
             directory: loc.location.directory.to_string_lossy().into_owned(),
@@ -1626,7 +1946,7 @@ impl Backend for Engine {
             tool_call: None,
             waited: false,
         };
-        let info = self.shell().create(&invocation, metadata, &placement).await.map_err(ApiError::defect)?;
+        let info = self.shell().create(&invocation, metadata, &placement).await.map_err(|e| unavailable(e.to_string()))?;
         self.shell_owner.lock().insert(info.id.clone(), loc.key.clone());
         conv(info)
     }
@@ -1881,8 +2201,11 @@ impl Backend for Engine {
     async fn experimental_config_update(&self, ctx: &RequestContext, req: ExperimentalConfigUpdateRequest) -> Result<(), ApiError> {
         self.locations.get(&ctx.location.directory).await?;
         let dir = self.app.global.config.clone();
-        let shell = req.body.shell;
-        tokio::task::spawn_blocking(move || oc_config::load::update_shell(&dir, shell.as_deref()))
+        let patch = oc_config::load::Patch {
+            shell: req.body.shell,
+            title_model: req.body.agents.and_then(|a| a.title).and_then(|t| t.model),
+        };
+        tokio::task::spawn_blocking(move || oc_config::load::update(&dir, &patch))
             .await
             .map_err(defect)?
             .map_err(defect)?;
@@ -2153,6 +2476,15 @@ impl Engine {
         Ok(oc_config::policy::statements(&loc.location.entries))
     }
 
+    /// `RemoteAccess.make` (2.4.6, #68919): the `experimental.server.pair` statement denying remote access, if any.
+    /// Managed policy is server-wide, so it is read from the server's base config Location as loaded now.
+    pub async fn remote_access_denied_message(&self) -> Option<String> {
+        let directory = self.app.global.config.display().to_string();
+        let statements = self.statements(&directory).await.ok()?;
+        let policy = oc_config::policy::find(&statements, oc_config::schema::PolicyAction::ExperimentalServerPair, "*")?;
+        (policy.effect == oc_config::schema::PolicyEffect::Deny).then(|| format!("{}: remote access is turned off", policy.message))
+    }
+
     /// `requireConnectable`: `integration.connect` decides which integrations can be connected (MCP logins skip it).
     async fn require_connectable(
         &self,
@@ -2291,7 +2623,7 @@ fn artifact_error(error: oc_core::artifact::Error) -> ApiError {
         E::Provider { provider_id, .. } => ApiError::service_unavailable(message, Some(provider_id)),
         E::SessionNotFound(id) => ApiError::session_not_found(id),
         E::FileMissing { path, .. } => ApiError::file_not_found_message(path, message),
-        E::Defect(m) => defect(m),
+        E::Permission(_) | E::Defect(_) => defect(message),
     }
 }
 

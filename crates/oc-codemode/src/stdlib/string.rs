@@ -59,7 +59,7 @@ fn str_arg(name: &str, args: &[Value], index: usize) -> JsResult<JsStr> {
 }
 
 fn num_arg(name: &str, args: &[Value], index: usize) -> JsResult<f64> {
-    Ok(coerce_to_number(&require_data(name, index, &arg(args, index))?))
+    coerce_to_number(&require_data(name, index, &arg(args, index))?)
 }
 
 fn opt_num(name: &str, args: &[Value], index: usize) -> JsResult<Option<f64>> {
@@ -871,7 +871,9 @@ fn string_match_all(rt: &Rt, value: &JsStr, pattern: &Value) -> JsResult<Value> 
         matches.push(Value::Object(match_to_value(rt, matcher, value, &m)));
         Ok(())
     })?;
-    Ok(Value::Object(Obj::array(&rt.builtins.array, matches)))
+    // 2.4.3: an iterator over the matches (an array iterator, found all at once), not an array.
+    let all = Obj::array(&rt.builtins.array, matches);
+    Ok(crate::interp::iteration::iterator_object(rt, crate::interp::iteration::ArrayCursor::new(rt, all, crate::interp::iteration::Mode::Values)))
 }
 
 /// One match a replacer function is called for.
@@ -1070,7 +1072,7 @@ fn substr(value: &JsStr, start: f64, length: Option<f64>) -> JsStr {
 fn from_code_point(args: &[Value]) -> JsResult<Value> {
     let mut out: Vec<u16> = Vec::with_capacity(args.len());
     for a in args {
-        let n = coerce_to_number(a);
+        let n = coerce_to_number(a)?;
         if n.fract() != 0.0 || !n.is_finite() || !(0.0..=1_114_111.0).contains(&n) {
             return Err(range_error("Arguments contain a value that is out of range of code points"));
         }
@@ -1091,10 +1093,17 @@ fn string_raw(rt: &Rt, site: Site, args: Vec<Value>) -> NResult {
         Value::Object(template) => tri!(get(&template, &PropKey::str("raw"))),
         _ => Value::Undefined,
     };
+    // 2.4.3: a string `raw` is read like other array-likes, by code unit.
+    let raw = match raw {
+        Value::String(text) => {
+            Value::Object(Obj::array(&rt.builtins.array, (0..text.len()).map(|i| Value::String(text.slice(i, i + 1))).collect()))
+        }
+        other => other,
+    };
     let Value::Object(raw) = raw else {
         return NResult::err(type_error("String.raw expects a template object with a raw array."));
     };
-    let count = tri!(get(&raw, &PropKey::str("length")).map(|l| coerce_to_integer(&l))).max(0.0);
+    let count = tri!(get(&raw, &PropKey::str("length")).and_then(|l| coerce_to_integer(&l))).max(0.0);
     tri!(check_array_length(count));
     let count = count as usize;
     // Each literal is followed by its substitution, except the last literal, or when substitutions run out.
@@ -1136,8 +1145,9 @@ pub fn string_global(rt: &Rt) -> Value {
         &string,
         vec![
             method("fromCharCode", 1, |_, _, _, args| {
-                let units: Vec<u16> = args.iter().map(|a| to_uint32(coerce_to_number(a)) as u16).collect();
-                NResult::ok(units_value(units))
+                let units: JsResult<Vec<u16>> =
+                    args.iter().map(|a| coerce_to_number(a).map(|n| to_uint32(n) as u16)).collect();
+                NResult::from(units.map(units_value))
             }),
             method("fromCodePoint", 1, |_, _, _, args| ready(from_code_point(&args))),
             method("raw", 1, |rt, site, _, args| string_raw(rt, site, args)),
@@ -1317,7 +1327,7 @@ pub fn string_global(rt: &Rt) -> Value {
             }
             other => coerce_to_string(other),
         };
-        NResult::ok(iterator_object(rt, ListCursor::new(string_code_points(&value))))
+        NResult::ok(iterator_object(rt, ListCursor::tagged(string_code_points(&value), "String Iterator")))
     });
     define(&b.string, PropKey::Sym(Sym::Iterator), Value::Object(iterate), HIDDEN);
     Value::Object(string)

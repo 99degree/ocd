@@ -51,7 +51,11 @@ pub struct Builtins {
     pub array: Obj,
     pub string: Obj,
     pub number: Obj,
+    /// `BigInt.prototype` (2.4.3).
+    pub bigint: Obj,
     pub boolean: Obj,
+    /// `Symbol.prototype` (2.4.3).
+    pub symbol: Obj,
     pub date: Obj,
     pub regexp: Obj,
     pub map: Obj,
@@ -61,6 +65,9 @@ pub struct Builtins {
     pub url: Obj,
     pub url_search_params: Obj,
     pub headers: Obj,
+    /// `ArrayBuffer.prototype` and `DataView.prototype` (2.4.5).
+    pub array_buffer: Obj,
+    pub data_view: Obj,
     pub uint8_array: Obj,
     /// `Buffer.prototype`, whose prototype is `Uint8Array.prototype` (2.3.1).
     pub buffer: Obj,
@@ -72,6 +79,11 @@ pub struct Builtins {
     pub async_iterator: Obj,
     pub generator: Obj,
     pub async_generator: Obj,
+    /// The prototypes of generator, async generator and async functions (2.4.5): plain objects inheriting from
+    /// `Function.prototype`, the first two with the generator prototypes as their `prototype`.
+    pub generator_function: Obj,
+    pub async_generator_function: Obj,
+    pub async_function: Obj,
     pub errors: Vec<(ErrorType, Obj)>,
 }
 
@@ -107,7 +119,9 @@ impl Builtins {
             array: Obj::array(&object, Vec::new()),
             string: plain(),
             number: plain(),
+            bigint: plain(),
             boolean: plain(),
+            symbol: plain(),
             date: plain(),
             regexp: plain(),
             map: plain(),
@@ -117,6 +131,8 @@ impl Builtins {
             url: plain(),
             url_search_params: plain(),
             headers: plain(),
+            array_buffer: plain(),
+            data_view: plain(),
             buffer: Obj::ordinary(&uint8_array),
             uint8_array,
             text_encoder: plain(),
@@ -125,6 +141,9 @@ impl Builtins {
             iterator_helper: Obj::ordinary(&iterator),
             generator: Obj::ordinary(&iterator),
             async_generator: Obj::ordinary(&async_iterator),
+            generator_function: Obj::ordinary(&function),
+            async_generator_function: Obj::ordinary(&function),
+            async_function: Obj::ordinary(&function),
             iterator,
             async_iterator,
             errors,
@@ -142,7 +161,9 @@ impl Builtins {
         match value {
             Value::String(_) => Some(&self.string),
             Value::Number(_) => Some(&self.number),
+            Value::BigInt(_) => Some(&self.bigint),
             Value::Bool(_) => Some(&self.boolean),
+            Value::Symbol(_) => Some(&self.symbol),
             _ => None,
         }
     }
@@ -180,12 +201,57 @@ pub struct Binding {
     pub mutable: bool,
     pub value: Value,
     pub initialized: bool,
+    /// A session's top-level binding (`codemode_repl`): the value lives in a cell that every cell's scope and every
+    /// closure over it share, and `value`/`initialized` are unused.
+    pub cell: Option<Rc<SessionCell>>,
+}
+
+/// What a session cell holds.
+#[derive(Clone)]
+pub enum CellValue {
+    /// Declared and not set yet (TDZ).
+    Hole,
+    Value(Value),
+    /// Written to the session's store; reading it loads its island back.
+    Unloaded(Rc<crate::session::Island>),
+}
+
+/// The storage of one top-level binding of a session.
+pub struct SessionCell {
+    pub value: RefCell<CellValue>,
+    /// The cell run that declared it and has not set it yet (0 once set).
+    pub owner: Cell<u32>,
+}
+
+impl SessionCell {
+    pub fn new(value: CellValue, owner: u32) -> Rc<SessionCell> {
+        Rc::new(SessionCell { value: RefCell::new(value), owner: Cell::new(owner) })
+    }
+    pub fn loaded(&self) -> Option<Value> {
+        match &*self.value.borrow() {
+            CellValue::Value(v) => Some(v.clone()),
+            _ => None,
+        }
+    }
+    pub fn is_hole(&self) -> bool {
+        matches!(&*self.value.borrow(), CellValue::Hole)
+    }
+}
+
+/// A session cell's source: functions defined by it cut their text from it, and snapshots name them by it.
+pub struct CellSource {
+    pub id: u32,
+    pub code: String,
+    pub text: crate::ast::Utf16,
+    pub program: Rc<crate::ast::Program>,
 }
 
 /// One lexical scope and its parent chain.
 pub struct Scope {
     pub vars: RefCell<HashMap<Rc<str>, Binding, FnvBuild>>,
     pub parent: Option<Env>,
+    /// Set on a session cell's top-level scope.
+    pub source: Option<Rc<CellSource>>,
 }
 
 pub type Env = Rc<Scope>;
@@ -196,7 +262,16 @@ thread_local! {
 }
 
 pub fn new_env(parent: Option<&Env>) -> Env {
-    let env = Rc::new(Scope { vars: RefCell::new(HashMap::default()), parent: parent.cloned() });
+    new_scope(parent, None)
+}
+
+/// A session cell's top-level scope, which knows the cell's source.
+pub fn new_cell_env(parent: Option<&Env>, source: Rc<CellSource>) -> Env {
+    new_scope(parent, Some(source))
+}
+
+fn new_scope(parent: Option<&Env>, source: Option<Rc<CellSource>>) -> Env {
+    let env = Rc::new(Scope { vars: RefCell::new(HashMap::default()), parent: parent.cloned(), source });
     ENVS.with(|e| {
         let mut e = e.borrow_mut();
         e.push(Rc::downgrade(&env));
@@ -218,7 +293,26 @@ pub fn teardown_envs() {
     }
 }
 
+/// The text functions created in `env` were cut from: their session cell's, or the program's.
+pub fn source_text(rt: &Interp, env: Option<&Env>) -> crate::ast::Utf16 {
+    match env.and_then(|e| e.cell_source()) {
+        Some(source) => source.text.clone(),
+        None => rt.source.clone(),
+    }
+}
+
 impl Scope {
+    /// The session cell whose top-level scope this is or encloses.
+    pub fn cell_source(self: &Rc<Self>) -> Option<Rc<CellSource>> {
+        let mut current = Some(self.clone());
+        while let Some(scope) = current {
+            if let Some(source) = &scope.source {
+                return Some(source.clone());
+            }
+            current = scope.parent.clone();
+        }
+        None
+    }
     pub fn lookup(self: &Rc<Self>, name: &str) -> Option<Env> {
         let mut current = Some(self.clone());
         while let Some(scope) = current {
@@ -239,8 +333,9 @@ impl Scope {
 
 /// Interrupt state shared with the host thread: a deadline and a cancellation flag.
 pub struct Interrupt {
-    pub deadline: Option<Instant>,
-    pub cancelled: Arc<AtomicBool>,
+    /// A session switches these to the running cell's.
+    pub deadline: Cell<Option<Instant>>,
+    pub cancelled: RefCell<Arc<AtomicBool>>,
     pub counter: Cell<u32>,
     pub fired: Cell<bool>,
 }
@@ -253,8 +348,8 @@ impl Interrupt {
         let n = self.counter.get().wrapping_add(1);
         self.counter.set(n);
         if n % 256 == 0 {
-            let expired = self.deadline.map(|d| Instant::now() >= d).unwrap_or(false);
-            if expired || self.cancelled.load(Ordering::Relaxed) {
+            let expired = self.deadline.get().map(|d| Instant::now() >= d).unwrap_or(false);
+            if expired || self.cancelled.borrow().load(Ordering::Relaxed) {
                 self.fired.set(true);
                 return Err(Thrown::Interrupt);
             }
@@ -285,6 +380,37 @@ pub struct Interp {
     /// The host function behind each program function made for a function inside a host result, by the program
     /// function's address (held, so the address stays its own), so passing it back hands the host its own function.
     pub hosted: RefCell<HashMap<usize, (Obj, Arc<dyn crate::host::HostFunction>)>>,
+    /// The tags `Object.prototype.toString` reports for intrinsics JS gives a `Symbol.toStringTag` (2.4.3): the
+    /// object, its tag, and whether objects inheriting from it report it too.
+    pub tags: RefCell<Vec<(Obj, &'static str, bool)>>,
+    /// What `console.count`, `group` and `time` remember between calls (2.4.3).
+    pub console: RefCell<crate::stdlib::console::ConsoleState>,
+    /// The program's text in UTF-16, which `Function.prototype.toString` cuts a function's source from (2.4.5).
+    pub source: crate::ast::Utf16,
+    /// The built-in `Array.prototype.toString` and `join` (2.4.5): while an array still reaches both, its text is made
+    /// natively, counting toward the string limit as it goes.
+    pub array_text: RefCell<Option<(Obj, Obj)>>,
+    /// The persistent session this runtime serves (`codemode_repl`), if any.
+    pub session: Option<Rc<crate::session::Shared>>,
+    /// What each bound function binds (target, `this`, arguments), by its address, so a session snapshot keeps it.
+    pub bound: RefCell<HashMap<usize, BoundParts>>,
+}
+
+/// A bound function's target, `this` and leading arguments.
+pub type BoundParts = Rc<RefCell<(Value, Value, Vec<Value>)>>;
+
+/// The callable of a bound function over `parts` (registered by `bind` and when a snapshot restores one).
+pub fn bound_native(parts: BoundParts) -> function::NativeFn {
+    function::NativeFn {
+        call: Rc::new(move |rt, site, _, rest| {
+            let (target, this_arg, mut all) = parts.borrow().clone();
+            let rt = rt.clone();
+            all.extend(rest);
+            function::NResult::future(async move { eval::call_value(&rt, &target, this_arg, all, site).await })
+        }),
+        construct: None,
+        callback: true,
+    }
 }
 
 pub type Rt = Rc<Interp>;

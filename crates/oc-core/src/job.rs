@@ -136,6 +136,8 @@ pub struct Jobs {
     /// Told the listed shape of a job with a recovery that started in the background, moved there, or ended
     /// (`experimental.job.updated`, 2.4.1): clients follow listed jobs through it instead of polling the list.
     updated: parking_lot::RwLock<Option<UpdatedFn>>,
+    /// Generations cancelled `quiet` (2.4.5): their caller reported the cancel, so no notice follows.
+    quiet: Mutex<std::collections::HashSet<(String, u64)>>,
 }
 
 /// Called with the listed job and whether the change happened at the job's location (its session's): a change a
@@ -159,7 +161,7 @@ async fn await_some(mut rx: watch::Receiver<Option<JobInfo>>) -> JobInfo {
 
 impl Jobs {
     pub fn new(db: Database) -> Self {
-        Jobs { db, jobs: Mutex::new(IndexMap::new()), generation: Mutex::new(0), updated: Default::default() }
+        Jobs { db, jobs: Mutex::new(IndexMap::new()), generation: Mutex::new(0), updated: Default::default(), quiet: Default::default() }
     }
 
     /// `persistBackground`: upsert on `notification_id`; a conflict only updates the status, output, error,
@@ -391,6 +393,10 @@ impl Jobs {
             (job.done.subscribe(), job.generation, job.recovery.is_some())
         };
         let info = await_some(rx).await;
+        // A quietly cancelled job is gone, as if it had been acknowledged: its caller reported it, so no one else does.
+        if self.quiet.lock().contains(&(id.to_string(), generation)) {
+            return None;
+        }
         if !recoverable {
             self.consume(id, generation);
         }
@@ -525,6 +531,53 @@ impl Jobs {
         Some(info)
     }
 
+    /// `cancel(id, {quiet: true})` (2.4.5, #68207): cancels a running job whose caller reports the cancel itself, so
+    /// no completion notice follows: its outbox row is deleted and its entry dropped, and waiters see it gone. True
+    /// when it was cancelled so; false when it had already finished or is settling (reporting its outcome), so its
+    /// notice still follows.
+    pub fn cancel_quiet(&self, id: &str) -> bool {
+        let mut jobs = self.jobs.lock();
+        let Some(job) = jobs.get_mut(id) else { return false };
+        if job.info.status != JobStatus::Running || job.settling {
+            return false;
+        }
+        job.blocking.clear();
+        job.cancelled_by_caller = true;
+        job.info.status = JobStatus::Cancelled;
+        job.info.completed_at = Some(now());
+        let info = job.info.clone();
+        let (done, cancel, generation) = (job.done.clone(), job.cancel.clone(), job.generation);
+        let ended = listed(&info, &job.recovery);
+        self.quiet.lock().insert((id.to_string(), generation));
+        jobs.shift_remove(id);
+        drop(jobs);
+        if let Some(notification_id) = &info.notification_id
+            && let Err(e) = self.db.with(|c| Self::delete_background_row(c, notification_id))
+        {
+            tracing::error!(error = %e, notificationID = %notification_id, "failed to delete a cancelled job's row");
+        }
+        let _ = done.send_replace(Some(info));
+        self.publish_updated(ended);
+        cancel.cancel();
+        true
+    }
+
+    /// `cancelSession(sessionID, {quiet: true})`: like [`Jobs::cancel_quiet`] for each running job of the session, then
+    /// as [`Jobs::cancel_session`]: its rows deleted and its jobs forgotten.
+    pub fn cancel_session_quiet(&self, session: &str) {
+        let ids: Vec<String> = self
+            .jobs
+            .lock()
+            .values()
+            .filter(|j| j.info.status == JobStatus::Running && matches_session(j, session))
+            .map(|j| j.info.id.clone())
+            .collect();
+        for id in &ids {
+            self.cancel_quiet(id);
+        }
+        self.cancel_session(session);
+    }
+
     /// `cancelSession` (on session delete): cancel the running jobs that belong to the session (by metadata,
     /// blocking sessions, or recovery owner or child) without persisting them, delete their `job` rows, and
     /// forget every matching job.
@@ -647,7 +700,26 @@ impl Jobs {
     /// `completeBackground`: delete the row once its notice is admitted. Still-running work keeps its entry, but must
     /// not write its row again when it settles.
     pub fn complete_background(&self, notification_id: &str) {
-        if let Err(e) = self.db.with(|c| c.execute("DELETE FROM job WHERE notification_id = ?", [notification_id])) {
+        self.complete_background_waking(notification_id, None);
+    }
+
+    /// `completeBackground(notificationID, wakeParent)` (2.4.5, #63416): before the outbox row goes, its wake moves
+    /// to the admitted notice in the parent's inbox (`wake_on_restart`), so a parent woken by a delivered report is
+    /// woken again after a restart that came before it ran. A parent with a staged revert is not marked; delivery and
+    /// cancellation of the notice consume the mark with the row.
+    pub fn complete_background_waking(&self, notification_id: &str, wake_parent: Option<&str>) {
+        let acknowledged = self.db.transaction(|c| {
+            if let Some(parent) = wake_parent {
+                c.execute(
+                    "UPDATE session_inbox SET wake_on_restart = 1 WHERE id = ?1 AND session_id = ?2 AND type = 'synthetic' \
+                     AND EXISTS (SELECT 1 FROM session_v2 WHERE id = ?2 AND revert IS NULL)",
+                    rusqlite::params![notification_id, parent],
+                )?;
+            }
+            c.execute("DELETE FROM job WHERE notification_id = ?", [notification_id])?;
+            Ok(())
+        });
+        if let Err(e) = acknowledged {
             tracing::error!(error = %e, notificationID = notification_id, "failed to complete background job");
         }
         let mut jobs = self.jobs.lock();
@@ -669,13 +741,18 @@ impl Jobs {
     }
 
     /// `isCancelled`: whether an explicit caller cancellation stopped this job (not teardown).
+    /// A quietly cancelled job has no entry left, but its work still sees the caller's cancel as it stops.
     pub fn is_cancelled(&self, id: &str) -> bool {
-        self.jobs.lock().get(id).is_some_and(|j| j.cancelled_by_caller)
+        match self.jobs.lock().get(id) {
+            Some(j) => j.cancelled_by_caller,
+            None => self.quiet.lock().iter().any(|(quiet, _)| quiet == id),
+        }
     }
 
     /// [`Jobs::is_cancelled`] for one generation.
     pub fn is_cancelled_generation(&self, id: &str, generation: u64) -> bool {
         self.jobs.lock().get(id).is_some_and(|j| j.generation == generation && j.cancelled_by_caller)
+            || self.quiet.lock().contains(&(id.to_string(), generation))
     }
 
     /// `prepareSubagentReport`: claim the report of a backgrounded subagent job for the busy period that just settled.
@@ -875,27 +952,23 @@ pub fn format_body(body: &str, child_session_id: &str, background: &[Value]) -> 
     if background.is_empty() {
         return body.to_string();
     }
-    let field = |item: &Value, key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-    let lines: Vec<String> = background
-        .iter()
-        .map(|item| {
-            let session = field(item, "sessionID");
-            let elsewhere = if session != child_session_id { format!(", in {session}") } else { String::new() };
-            match item.get("kind").and_then(Value::as_str) {
-                Some("codemode") => format!("- Code Mode script ({}{elsewhere})", field(item, "jobID")),
-                Some("shell") => format!("- shell ({}{elsewhere}): {}", field(item, "shellID"), clean(&field(item, "command"))),
-                Some("image") => format!("- image ({}{elsewhere}): {}", field(item, "model"), field(item, "path")),
-                Some("video") => format!("- video ({}{elsewhere})", field(item, "path")),
-                _ => format!(
-                    "- subagent ({}, sessionID: {}): {}",
-                    field(item, "agent"),
-                    field(item, "childSessionID"),
-                    clean(&field(item, "description"))
-                ),
-            }
-        })
-        .collect();
+    let lines: Vec<String> = background.iter().map(|item| background_line(item, child_session_id)).collect();
     format!("{body}{STILL_RUNNING}{}", lines.join("\n"))
+}
+
+/// `SubagentCompletion.line`: one running background item as a list line, naming the session it runs in when that
+/// is not `owner`.
+pub fn background_line(item: &Value, owner: &str) -> String {
+    let field = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+    let session = field("sessionID");
+    let elsewhere = if session != owner { format!(", in {session}") } else { String::new() };
+    match item.get("kind").and_then(Value::as_str) {
+        Some("codemode") => format!("- Code Mode script ({}{elsewhere})", field("jobID")),
+        Some("shell") => format!("- shell ({}{elsewhere}): {}", field("shellID"), clean(&field("command"))),
+        Some("image") => format!("- image ({}{elsewhere}): {}", field("model"), field("path")),
+        Some("video") => format!("- video ({}{elsewhere})", field("path")),
+        _ => format!("- subagent ({}, sessionID: {}): {}", field("agent"), field("childSessionID"), clean(&field("description"))),
+    }
 }
 
 /// The `<background-result kind="subagent">` notice `SubagentCompletion.deliver` admits in the parent.
@@ -948,7 +1021,8 @@ pub fn subagent_notice(
     })
 }
 
-/// `SubagentCompletion.deliver`: admit the notice in the parent (without waking it) and acknowledge the row.
+/// `SubagentCompletion.deliver`: admit the notice in the parent (without waking it) and acknowledge the row, moving
+/// its wake onto the admitted notice.
 pub async fn deliver_subagent(
     app: &crate::app::App,
     status: JobStatus,
@@ -960,7 +1034,7 @@ pub async fn deliver_subagent(
     let Some(notice) = subagent_notice(status, output, error, notification_id.clone(), recovery) else { return Ok(()) };
     app.sessions.synthetic(&notice.session_id, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None).await?;
     if let Some(n) = &notification_id {
-        app.jobs.complete_background(n);
+        app.jobs.complete_background_waking(n, Some(&notice.session_id));
     }
     Ok(())
 }
@@ -970,6 +1044,11 @@ pub async fn deliver_subagent(
 /// mid-turn whose job already settled), unless a running background job already lists them or their job was
 /// cancelled.
 pub fn outstanding(app: &crate::app::App, session_id: &str, active: &[String]) -> Vec<Value> {
+    outstanding_from(app, app.jobs.running_background(), session_id, active)
+}
+
+/// [`outstanding`] over a given list of running background jobs.
+pub fn outstanding_from(app: &crate::app::App, running: Vec<JobRecovery>, session_id: &str, active: &[String]) -> Vec<Value> {
     let mut parents: HashMap<String, Option<String>> = HashMap::new();
     let mut descends = |from: &str| {
         let mut seen = std::collections::HashSet::new();
@@ -988,9 +1067,7 @@ pub fn outstanding(app: &crate::app::App, session_id: &str, active: &[String]) -
         }
         false
     };
-    let mut items: Vec<Value> = app
-        .jobs
-        .running_background()
+    let mut items: Vec<Value> = running
         .into_iter()
         .filter(|r| descends(owner_session(r)))
         .map(|r| match r {
@@ -1047,8 +1124,9 @@ pub fn outstanding(app: &crate::app::App, session_id: &str, active: &[String]) -
 
 /// `SubagentJob.start`: a background job named after the child whose run is the child's execution
 /// (`execution.resume`). The busy period's settled hook owns the report. Only an explicit caller cancel interrupts
-/// the child; anything else leaves it resumable.
-pub fn start_subagent(app: &Arc<crate::app::App>, recovery: JobRecovery, notification_id: Option<String>) -> JobInfo {
+/// the child; anything else leaves it resumable. `continued`: restart recovery continues the child's interrupted
+/// turn, so prompts queued in it wait for that turn to end (#67880).
+pub fn start_subagent(app: &Arc<crate::app::App>, recovery: JobRecovery, notification_id: Option<String>, continued: bool) -> JobInfo {
     let JobRecovery::Subagent { child_session_id, description, .. } = &recovery else {
         unreachable!("start_subagent needs a subagent recovery")
     };
@@ -1070,10 +1148,10 @@ pub fn start_subagent(app: &Arc<crate::app::App>, recovery: JobRecovery, notific
             if !self.app.jobs.is_cancelled_generation(&self.id, *generation) {
                 return;
             }
-            if let (Some(c), Ok(handle)) = (self.app.coordinator.get().cloned(), tokio::runtime::Handle::try_current()) {
-                let id = self.id.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let (app, id) = (self.app.clone(), self.id.clone());
                 handle.spawn(async move {
-                    c.interrupt(&id, Some(crate::coordinator::Reason::User), false).await;
+                    app.stop_execution(&id, crate::coordinator::Reason::User).await;
                 });
             }
         }
@@ -1087,7 +1165,7 @@ pub fn start_subagent(app: &Arc<crate::app::App>, recovery: JobRecovery, notific
             guard.finished = true;
             return Ok(String::new());
         };
-        let exit = c.run(&child).await;
+        let exit = if continued { c.run_continued(&child).await } else { c.run(&child).await };
         match exit {
             crate::coordinator::Exit::Success => {
                 guard.finished = true;

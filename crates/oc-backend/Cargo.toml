@@ -18,6 +18,7 @@ oc-ai = { path = "../oc-ai" }
 oc-tools = { path = "../oc-tools" }
 oc-persistent-pty = { path = "../oc-persistent-pty" }
 oc-plugin = { path = "../oc-plugin" }
+oc-machine = { path = "../oc-machine" }
 tower = { workspace = true, features = ["util"] }
 tokio.workspace = true
 futures.workspace = true
@@ -33,16 +34,23 @@ indexmap.workspace = true
 ignore.workspace = true
 mime_guess.workspace = true
 bytes.workspace = true
+form_urlencoded = "1"
 reqwest.workspace = true
 which.workspace = true
 chrono.workspace = true
 chrono-tz = { version = "0.10", features = ["case-insensitive"] }
 axum.workspace = true
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+regex.workspace = true
+url.workspace = true
 tokio-tungstenite = "0.29"
 tower = { workspace = true, features = ["util"] }
 base64.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 tokio-util.workspace = true
+sha2.workspace = true
+hex.workspace = true
+oc-machine = { path = "../oc-machine", features = ["worker"] }

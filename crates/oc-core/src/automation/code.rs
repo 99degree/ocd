@@ -14,7 +14,6 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use oc_codemode::codemode::{ExecResult, ExecutionLimits};
-use oc_codemode::interp::errors::DiagnosticKind;
 use oc_schema::types::{Effect, PermissionRule, SessionInfo};
 
 use super::{AutomationError, Automations, Invocation, matches_author};
@@ -53,6 +52,11 @@ pub fn handoff_output(delivery: &str, logs: Option<&str>) -> String {
 /// #65217): an approval for a code action covers its own program only.
 pub const FORBIDDEN_TOOLS: [&str; 5] = ["automation.create", "automation.pause", "automation.resume", "automation.delete", "opencode.session.move"];
 
+/// `VALUE_TRUNCATED`: how Code Mode's notice ends when it replaces a value over the output limit.
+fn value_truncated() -> String {
+    format!("exceeds the {MAX_OUTPUT_BYTES}-byte output limit; return a smaller value]")
+}
+
 /// What one run receives.
 #[derive(Debug, Clone)]
 pub struct RunInput {
@@ -65,11 +69,13 @@ pub struct RunInput {
     pub event: Option<Value>,
 }
 
-/// `{ send: { prompt, to?: { subagent } } }`
+/// `{ send: { prompt, to?: { subagent, model? } } }`
 #[derive(Debug, Clone, PartialEq)]
 pub struct Send {
     pub prompt: String,
     pub subagent: Option<String>,
+    /// The child's model, "providerID/modelID" or "providerID/modelID#variant" (2.4.6, #68503).
+    pub model: Option<String>,
 }
 
 /// The result of one run.
@@ -77,17 +83,14 @@ pub struct Send {
 pub enum Outcome {
     /// `state` is `None` when the program left it out (the stored state is kept).
     Ok { state: Option<Value>, done: bool, send: Option<Send>, output: Option<String> },
-    /// `invalid`: the program cannot succeed on a retry, e.g. a parse error or an unknown tool.
-    Failed { error: String, output: Option<String>, invalid: bool },
+    /// `unavailable`: a tool the program names is missing from the catalog right now, so the run is skipped
+    /// (2.4.3, #66422).
+    Failed { error: String, output: Option<String>, unavailable: bool },
 }
 
 impl Outcome {
     fn failed(error: impl Into<String>) -> Outcome {
-        Outcome::Failed { error: error.into(), output: None, invalid: false }
-    }
-
-    fn invalid(error: impl Into<String>) -> Outcome {
-        Outcome::Failed { error: error.into(), output: None, invalid: true }
+        Outcome::Failed { error: error.into(), output: None, unavailable: false }
     }
 }
 
@@ -120,7 +123,10 @@ pub fn scan(code: &str) -> Result<Scanned, String> {
 }
 
 fn scan_program(code: &str) -> Result<Scanned, String> {
-    let scanned = oc_codemode::scan::scan_program(code, &["fetch", "Bun"], &["slice"]).map_err(|d| d.message)?;
+    // Prepared as a run prepares it, so authorization at creation and every run see the same program: an input
+    // block's text is never scanned as code (2.4.5, #67579).
+    let prepared = oc_codemode::input_blocks::prepare(code).map_err(|d| d.message)?;
+    let scanned = oc_codemode::scan::scan_program(&prepared.code, &["fetch", "Bun"], &["slice"]).map_err(|d| d.message)?;
     if let Some(path) = scanned.tools.iter().find(|p| FORBIDDEN_TOOLS.contains(&p.as_str())) {
         return Err(format!("Tool {path} cannot be used inside an automation"));
     }
@@ -175,14 +181,15 @@ fn allow(action: &str, resource: &str) -> PermissionRule {
     PermissionRule { action: action.into(), resource: resource.into(), effect: Effect::Allow }
 }
 
-/// `scopedRules(rules, action)`: rules for `action` that name specific resources rather than `*`, in order.
+/// `Permission.Policy.scopedRules` (2.4.3): the live rules for `action` that name specific resources, in order.
 fn scoped_rules(rules: &[PermissionRule], action: &str) -> Vec<PermissionRule> {
-    rules.iter().filter(|r| r.resource != "*" && crate::wildcard::matches(action, &r.action)).cloned().collect()
+    oc_tools::policy::scoped_rules(rules, action)
 }
 
 /// `resolveCapabilities(scanned)`: the permission each registered Code Mode tool the program calls asks for, then the
 /// extension permissions, deduplicated. A tool is found by its registry ID (`path` with `.` as `_`), and must be a
 /// Code Mode tool at exactly that path (`Tool.codeModeTools`).
+/// Fails with the path of the first tool that is not a Code Mode tool right now.
 async fn resolve_capabilities(env: &crate::runner::CheckEnv, scanned: &Scanned) -> Result<Vec<String>, String> {
     let mut actions = Vec::new();
     if !scanned.tools.is_empty() {
@@ -194,7 +201,7 @@ async fn resolve_capabilities(env: &crate::runner::CheckEnv, scanned: &Scanned) 
                 .iter()
                 .find(|(registered, t)| *registered == id && t.options().codemode && crate::codemode::qualified_name(t.as_ref()) == *path)
             else {
-                return Err(format!("Unknown Code Mode tool: {path}"));
+                return Err(path.clone());
             };
             actions.push(tool.options().permission.unwrap_or_else(|| id.clone()));
         }
@@ -243,7 +250,9 @@ pub async fn authorize(
     {
         return Err(AutomationError::Invalid("Create the automation with the session's current agent".into()));
     }
-    let actions = resolve_capabilities(&env, &scanned).await.map_err(AutomationError::Invalid)?;
+    let actions = resolve_capabilities(&env, &scanned)
+        .await
+        .map_err(|path| AutomationError::Invalid(format!("Unknown Code Mode tool: {path}")))?;
     let app = automations.app().ok_or(AutomationError::Declined)?;
     let agent_rules = env.agent.as_ref().map(|a| a.permissions.clone()).unwrap_or_default();
     let rules = crate::permission::merge(&[&agent_rules, session.permissions.as_deref().unwrap_or(&[])]);
@@ -306,6 +315,14 @@ fn non_blank(map: &Map<String, Value>, key: &str, path: &[&str]) -> Result<Strin
     }
 }
 
+/// The `model` pattern of `Automation.Target` and a send's `to`, as Effect prints its RegExp source.
+const MODEL_PATTERN: &str = r"^[^/#]+\/[^#]+(?:#[^#]+)?$";
+
+/// `/^[^/#]+\/[^#]+(?:#[^#]+)?$/u`: "providerID/modelID" or "providerID/modelID#variant".
+fn model_pattern(model: &str) -> bool {
+    oc_tools::tools::subagent::parse_model(model).is_some()
+}
+
 /// `Automation.decodeCodeResult`: the state (if returned), `done` and the send.
 pub fn decode_result(value: &Value) -> Result<(Option<Value>, bool, Option<Send>), String> {
     let map = match value {
@@ -328,17 +345,25 @@ pub fn decode_result(value: &Value) -> Result<(Option<Value>, bool, Option<Send>
                 return Err(issue("Expected no excess property", &["send", key]));
             }
             let prompt = non_blank(send, "prompt", &["send"])?;
-            let subagent = match send.get("to") {
-                None => None,
+            let (subagent, model) = match send.get("to") {
+                None => (None, None),
                 Some(Value::Object(to)) => {
-                    if let Some(key) = excess(to, &["subagent"]) {
+                    if let Some(key) = excess(to, &["subagent", "model"]) {
                         return Err(issue("Expected no excess property", &["send", "to", key]));
                     }
-                    Some(non_blank(to, "subagent", &["send", "to"])?)
+                    let subagent = non_blank(to, "subagent", &["send", "to"])?;
+                    let at = ["send", "to", "model"];
+                    let model = match to.get("model") {
+                        None => None,
+                        Some(Value::String(model)) if model_pattern(model) => Some(model.clone()),
+                        Some(Value::String(_)) => return Err(issue(&format!("Expected a string matching the RegExp {MODEL_PATTERN}"), &at)),
+                        Some(_) => return Err(issue("Expected string", &at)),
+                    };
+                    (Some(subagent), model)
                 }
                 Some(_) => return Err(issue("Expected object", &["send", "to"])),
             };
-            Some(Send { prompt, subagent })
+            Some(Send { prompt, subagent, model })
         }
         Some(_) => return Err(issue("Expected object", &["send"])),
     };
@@ -365,12 +390,12 @@ async fn run_once(automations: &Automations, session: &SessionInfo, action: &Val
     let code = action.get("code").and_then(Value::as_str).unwrap_or_default();
     let scanned = match scan(code) {
         Ok(scanned) => scanned,
-        Err(error) => return Ok(Outcome::invalid(error)),
+        Err(error) => return Ok(Outcome::failed(error)),
     };
     let paths = scanned.tools.clone();
     let resolved = match resolve_capabilities(&env, &scanned).await {
         Ok(actions) => actions,
-        Err(error) => return Ok(Outcome::invalid(error)),
+        Err(path) => return Ok(Outcome::Failed { error: format!("{path} unavailable"), output: None, unavailable: true }),
     };
     let mut actions = vec!["execute".to_string()];
     actions.extend(resolved);
@@ -409,19 +434,24 @@ async fn run_once(automations: &Automations, session: &SessionInfo, action: &Val
     let output = |logs: Option<&Vec<String>>| logs.filter(|l| !l.is_empty()).map(|l| bounded_output(&l.join("\n")));
     match result {
         ExecResult::Failure { error, logs, .. } => {
-            let invalid = matches!(
-                error.kind,
-                DiagnosticKind::ParseError | DiagnosticKind::UnsupportedSyntax | DiagnosticKind::UnknownTool | DiagnosticKind::InvalidToolInput
-            ) || error.message.contains("needs approval");
-            Ok(Outcome::Failed { error: error.message, output: output(logs.as_ref()), invalid })
+            Ok(Outcome::Failed { error: error.message, output: output(logs.as_ref()), unavailable: false })
         }
-        ExecResult::Success { value, logs, .. } => {
+        ExecResult::Success { value, logs, truncated, .. } => {
             let output = output(logs.as_ref());
+            // Logs can be cut too, so only a value replaced by Code Mode's truncation notice means the result was
+            // lost (2.4.6, #68973).
+            if truncated && value.as_str().is_some_and(|v| v.ends_with(&value_truncated())) {
+                return Ok(Outcome::Failed {
+                    error: format!("The automation's return value exceeded the {MAX_OUTPUT_BYTES}-byte output limit; return a smaller value"),
+                    output,
+                    unavailable: false,
+                });
+            }
             match decode_result(&value) {
                 Err(failure) => Ok(Outcome::Failed {
                     error: format!("An automation must return nothing or {{ state?, done?, send? }}: SchemaError({failure})"),
                     output,
-                    invalid: true,
+                    unavailable: false,
                 }),
                 Ok((state, done, send)) => Ok(Outcome::Ok { state, done, send, output }),
             }
@@ -461,8 +491,34 @@ mod tests {
         assert_eq!(decode_result(&json!({"state": null})), Ok((Some(Value::Null), false, None)));
         assert_eq!(
             decode_result(&json!({"state": 1, "done": true, "send": {"prompt": "\n x", "to": {"subagent": "general"}}})),
-            Ok((Some(json!(1)), true, Some(Send { prompt: "\n x".into(), subagent: Some("general".into()) })))
+            Ok((Some(json!(1)), true, Some(Send { prompt: "\n x".into(), subagent: Some("general".into()), model: None })))
         );
+    }
+
+    /// 2.4.6 (#68503): a send's `to.model`, cases captured from 2.4.6's `Automation.decodeCodeResult` on Bun.
+    #[test]
+    fn decodes_a_sends_model() {
+        let pattern = "Expected a string matching the RegExp ^[^/#]+\\/[^#]+(?:#[^#]+)?$\n  at [\"send\"][\"to\"][\"model\"]";
+        for model in ["", "model", "provider/", "/model", "provider/model#", "provider/model#x#y", "pro#vider/model", "a/b#c#d"] {
+            assert_eq!(failure(json!({"send": {"prompt": "x", "to": {"subagent": "helper", "model": model}}})), pattern, "{model}");
+        }
+        assert_eq!(failure(json!({"send": {"prompt": "x", "to": {"subagent": "helper", "model": 5}}})), "Expected string\n  at [\"send\"][\"to\"][\"model\"]");
+        assert_eq!(failure(json!({"send": {"prompt": "x", "to": {"subagent": "helper", "model": null}}})), "Expected string\n  at [\"send\"][\"to\"][\"model\"]");
+        assert_eq!(
+            failure(json!({"send": {"prompt": "x", "to": {"subagent": " ", "model": "bad"}}})),
+            "Expected a string matching the RegExp \\S\n  at [\"send\"][\"to\"][\"subagent\"]"
+        );
+        assert_eq!(failure(json!({"send": {"prompt": "x", "to": {"model": "a/b"}}})), "Missing key\n  at [\"send\"][\"to\"][\"subagent\"]");
+        assert_eq!(
+            failure(json!({"send": {"prompt": "x", "to": {"subagent": "helper", "model": "a/b", "extra": 1}}})),
+            "Expected no excess property\n  at [\"send\"][\"to\"][\"extra\"]"
+        );
+        for model in ["provider/model#low", "openrouter/openai/gpt-5#high", "a/b"] {
+            assert_eq!(
+                decode_result(&json!({"send": {"prompt": "triage", "to": {"subagent": "reviewer", "model": model}}})),
+                Ok((None, false, Some(Send { prompt: "triage".into(), subagent: Some("reviewer".into()), model: Some(model.into()) })))
+            );
+        }
     }
 
     /// `extensionActions` (2.4.1, #65236): `fetch` needs `webfetch`; Bun's file APIs need `read`, `edit` (a write, or a

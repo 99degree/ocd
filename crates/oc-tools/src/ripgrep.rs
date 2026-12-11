@@ -10,9 +10,9 @@ use tokio::sync::Mutex;
 
 use crate::util::js;
 
-pub const VERSION: &str = "15.1.0";
+pub const VERSION: &str = "16.0.0";
 const ERROR_BYTES: usize = 8 * 1024;
-const MAX_SUBMATCHES: usize = 100;
+pub const MAX_SUBMATCHES: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RipgrepError {
@@ -163,7 +163,8 @@ pub fn parse_grep_line(line: &str) -> Result<Option<GrepMatch>, RipgrepError> {
     let invalid = || RipgrepError::Failed("Invalid ripgrep match output".into());
     let data = json.get("data").ok_or_else(invalid)?;
     let path = raw_text(data.get("path")).ok_or_else(invalid)?;
-    let text = raw_text(data.get("lines")).ok_or_else(invalid)?;
+    let lines = data.get("lines").ok_or_else(invalid)?;
+    raw_text(Some(lines)).ok_or_else(invalid)?;
     let line = data.get("line_number").and_then(Value::as_u64).filter(|n| *n > 0).ok_or_else(invalid)?;
     let offset = data.get("absolute_offset").and_then(Value::as_u64).ok_or_else(invalid)?;
     let mut submatches = Vec::new();
@@ -174,16 +175,49 @@ pub fn parse_grep_line(line: &str) -> Result<Option<GrepMatch>, RipgrepError> {
             end: sub.get("end").and_then(Value::as_u64).ok_or_else(invalid)?,
         });
     }
+    let text = preview(lines, submatches.first().map_or(0, |s| s.start as usize)).ok_or_else(invalid)?;
     submatches.truncate(MAX_SUBMATCHES);
-    let text = if js::utf16_len(&text) > MAX_LINE_CHARS { truncate_line(&text) } else { text };
     Ok(Some(GrepMatch { path: normalize_path(&path), line, offset, text, submatches }))
 }
 
-const MAX_LINE_CHARS: usize = 2_000;
+pub const MAX_LINE_CHARS: usize = 2_000;
 
-/// `TextBoundary.head(text, MAX_LINE_CHARS) + "..."`: the cut never splits a character (#63967).
-fn truncate_line(text: &str) -> String {
-    format!("{}...", js::utf16_prefix(text, MAX_LINE_CHARS))
+/// `around(text, at)` (2.4.3, #67017): a long line shows the part around its first match (at UTF-16 index `at`), not
+/// its start, which may be far from the match. Cuts never split a character (#63967).
+fn around(text: &str, at: usize) -> String {
+    let length = js::utf16_len(text);
+    let start = (at as i64 - (MAX_LINE_CHARS / 2) as i64).min(length as i64 - MAX_LINE_CHARS as i64).max(0) as usize;
+    let rest = js::utf16_suffix(text, length - start);
+    let more = js::utf16_len(rest) > MAX_LINE_CHARS;
+    format!("{}{}{}", if start > 0 { "..." } else { "" }, js::utf16_prefix(rest, MAX_LINE_CHARS), if more { "..." } else { "" })
+}
+
+/// `preview(lines, match)`: rg reports a match's start as a byte offset into the line, which is also its index when
+/// the line is ASCII. Data that is not valid UTF-8 comes as base64 `bytes`.
+fn preview(data: &Value, start: usize) -> Option<String> {
+    if let Some(text) = data.get("text").and_then(Value::as_str) {
+        if js::utf16_len(text) <= MAX_LINE_CHARS {
+            return Some(text.to_string());
+        }
+        // `TextEncoder.encodeInto(text, new Uint8Array(start)).read`: the code units of the whole characters that fit.
+        let mut bytes = 0;
+        let mut at = 0;
+        for c in text.chars() {
+            if bytes + c.len_utf8() > start {
+                break;
+            }
+            bytes += c.len_utf8();
+            at += c.len_utf16();
+        }
+        return Some(around(text, at));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.get("bytes")?.as_str()?).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    if js::utf16_len(&text) <= MAX_LINE_CHARS {
+        return Some(text.into_owned());
+    }
+    let at = js::utf16_len(&String::from_utf8_lossy(&bytes[..start.min(bytes.len())]));
+    Some(around(&text, at))
 }
 
 /// `^(?:rg: )?error parsing glob `: rg's report of a filename glob it cannot parse. rg 13 omits the program name, and
@@ -204,23 +238,27 @@ pub fn verify(bytes: &[u8], filename: &str, expected: &str) -> Result<(), String
     Ok(())
 }
 
-/// SHA-256 of each release asset, from the `<asset>.sha256` files published with ripgrep 15.1.0.
+/// SHA-256 of each release asset, from the `<asset>.sha256` files published with ripgrep 16.0.0.
 fn sha256(platform: &str) -> &'static str {
     match platform {
-        "aarch64-apple-darwin" => "378e973289176ca0c6054054ee7f631a065874a352bf43f0fa60ef079b6ba715",
-        "aarch64-unknown-linux-gnu" => "2b661c6ef508e902f388e9098d9c4c5aca72c87b55922d94abdba830b4dc885e",
-        "x86_64-apple-darwin" => "64811cb24e77cac3057d6c40b63ac9becf9082eedd54ca411b475b755d334882",
-        "x86_64-unknown-linux-musl" => "1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599",
-        "aarch64-pc-windows-msvc" => "00d931fb5237c9696ca49308818edb76d8eb6fc132761cb2a1bd616b2df02f8e",
-        "i686-pc-windows-msvc" => "725be85a1e8f92878a548f40ee4f6df64bc93b809586462b3c6d884e1de1e83a",
-        "x86_64-pc-windows-msvc" => "124510b94b6baa3380d051fdf4650eaa80a302c876d611e9dba0b2e18d87493a",
+        "aarch64-apple-darwin" => "5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1",
+        "aarch64-unknown-linux-gnu" => "0b0bddcfaf42be1f3c56bf929d70defd1a2d96f2577aecbd7029a3734ddb4740",
+        "aarch64-unknown-linux-musl" => "374f1886be881e8e8683d7107278f7af1b6017fda75eb97de71f5783f42b0110",
+        "x86_64-apple-darwin" => "aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa",
+        "x86_64-unknown-linux-musl" => "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
+        "aarch64-pc-windows-msvc" => "3302ede09745d33ca2b287bf3c6434c54cb35c3b408a7d3a265939961add5a1a",
+        "i686-pc-windows-msvc" => "13516d80b8851949e5929b27accfa07b5df2228791f93f8422a6c7a25b7b2980",
+        "x86_64-pc-windows-msvc" => "f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931",
         _ => "",
     }
 }
 
+/// `PLATFORM[<arch>-<platform>[-musl]]`: ripgrep's glibc build can't run on musl, so musl arm64 machines, found by
+/// their loader, take the musl one (2.4.5, #67392).
 fn platform() -> Result<(&'static str, &'static str), String> {
+    let musl = cfg!(target_os = "linux") && cfg!(target_arch = "aarch64") && Path::new("/lib/ld-musl-aarch64.so.1").exists();
     let key = format!(
-        "{}-{}",
+        "{}-{}{}",
         match std::env::consts::ARCH {
             "aarch64" => "arm64",
             "x86_64" => "x64",
@@ -231,11 +269,13 @@ fn platform() -> Result<(&'static str, &'static str), String> {
             "macos" => "darwin",
             "windows" => "win32",
             other => other,
-        }
+        },
+        if musl { "-musl" } else { "" }
     );
     Ok(match key.as_str() {
         "arm64-darwin" => ("aarch64-apple-darwin", "tar.gz"),
         "arm64-linux" => ("aarch64-unknown-linux-gnu", "tar.gz"),
+        "arm64-linux-musl" => ("aarch64-unknown-linux-musl", "tar.gz"),
         "x64-darwin" => ("x86_64-apple-darwin", "tar.gz"),
         "x64-linux" => ("x86_64-unknown-linux-musl", "tar.gz"),
         "arm64-win32" => ("aarch64-pc-windows-msvc", "zip"),
@@ -243,6 +283,72 @@ fn platform() -> Result<(&'static str, &'static str), String> {
         "x64-win32" => ("x86_64-pc-windows-msvc", "zip"),
         _ => return Err(format!("unsupported platform for ripgrep: {key}")),
     })
+}
+
+#[cfg(unix)]
+fn owned_by_other(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: getuid has no preconditions.
+    meta.uid() != unsafe { libc::getuid() }
+}
+
+#[cfg(not(unix))]
+fn owned_by_other(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn set_mode(_path: &Path, _mode: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(_path, std::fs::Permissions::from_mode(_mode)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// `privateDirectory(directory, "rg")`: created 0700, never a symlink or another user's.
+fn private_directory(directory: &Path) -> Result<(), String> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(directory).map_err(|e| e.to_string())?;
+    let info = std::fs::symlink_metadata(directory).map_err(|e| e.to_string())?;
+    if !info.is_dir() || info.file_type().is_symlink() {
+        return Err(format!("Unsafe rg directory: {}", directory.display()));
+    }
+    if owned_by_other(&info) {
+        return Err(format!("rg directory is owned by another user: {}", directory.display()));
+    }
+    set_mode(directory, 0o700)
+}
+
+/// `write({directory, destination, name: "rg", bytes})`: a private temporary file renamed into place, so a reader
+/// never sees a partial copy.
+fn write_executable(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let directory = target.parent().ok_or("ripgrep target has no directory")?;
+    let temporary = directory.join(format!("rg.{}.{}.tmp", std::process::id(), oc_schema::id::create(false, None)));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o700);
+        }
+        let mut file = options.open(&temporary).map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        set_mode(&temporary, 0o755)?;
+        std::fs::rename(&temporary, target).map_err(|e| e.to_string())
+    })();
+    let _ = std::fs::remove_file(&temporary);
+    result
 }
 
 /// Ripgrep runner with a per-process cached binary path.
@@ -260,6 +366,32 @@ impl Ripgrep {
         Self { bin, http, cached: Mutex::new(None), override_path: None }
     }
 
+    fn executable() -> &'static str {
+        if cfg!(windows) { "rg.exe" } else { "rg" }
+    }
+
+    /// `<bin>/ripgrep/<version>/rg`: one folder per pinned version, so a new pin replaces the copy an older build
+    /// downloaded (2.4.5, #66856).
+    pub fn target(&self) -> PathBuf {
+        self.bin.join("ripgrep").join(VERSION).join(Self::executable())
+    }
+
+    /// `existing`: an rg on PATH, then `OPENCODE_RIPGREP_PATH`, then an earlier download. ocd ships no rg of its own.
+    fn existing(&self) -> Option<PathBuf> {
+        if let Some(system) = crate::util::which(Self::executable(), None).filter(|p| p.is_file()) {
+            return Some(system);
+        }
+        if let Some(shipped) = std::env::var_os("OPENCODE_RIPGREP_PATH").map(PathBuf::from).filter(|p| p.is_file()) {
+            return Some(shipped);
+        }
+        Some(self.target()).filter(|p| p.is_file())
+    }
+
+    /// `RipgrepBinary.installed`: the rg [`Self::filepath`] finds without downloading one, if any.
+    pub fn installed(&self) -> Option<PathBuf> {
+        self.override_path.clone().or_else(|| self.existing())
+    }
+
     /// `RipgrepBinary.filepath`.
     pub async fn filepath(&self) -> Result<PathBuf, String> {
         if let Some(path) = &self.override_path {
@@ -269,13 +401,9 @@ impl Ripgrep {
         if let Some(path) = cached.as_ref() {
             return Ok(path.clone());
         }
-        let exe = if cfg!(windows) { "rg.exe" } else { "rg" };
-        let path = match crate::util::which(exe, Some(&self.bin)).filter(|p| p.is_file()) {
-            Some(system) => system,
-            None => {
-                let target = self.bin.join(exe);
-                if target.is_file() { target } else { self.download(&target).await? }
-            }
+        let path = match self.existing() {
+            Some(found) => found,
+            None => self.download(&self.target()).await?,
         };
         *cached = Some(path.clone());
         Ok(path)
@@ -351,13 +479,11 @@ impl Ripgrep {
         if !extracted.is_file() {
             return Err(format!("ripgrep archive did not contain executable: {}", extracted.to_string_lossy()));
         }
-        std::fs::copy(&extracted, target).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        private_directory(&self.bin.join("ripgrep"))?;
+        let directory = target.parent().ok_or("ripgrep target has no directory")?;
+        private_directory(directory)?;
+        let bytes = std::fs::read(&extracted).map_err(|e| e.to_string())?;
+        write_executable(target, &bytes)
     }
 
     async fn run<T>(
@@ -454,6 +580,7 @@ impl Ripgrep {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn args_exact() {
@@ -482,14 +609,34 @@ mod tests {
         assert!(parse_grep_line("nope").is_err());
     }
 
-    /// ripgrep.test.ts "ends oversized line previews on a whole character" (2.3.1, #63967).
+    fn matched(line: &str, pattern: &str) -> GrepMatch {
+        let starts: Vec<usize> = line.match_indices(pattern).map(|(i, _)| i).collect();
+        let record = json!({"type": "match", "data": {
+            "path": {"text": "./a.txt"}, "lines": {"text": line}, "line_number": 1, "absolute_offset": 0,
+            "submatches": starts.iter().map(|s| json!({"match": {"text": pattern}, "start": s, "end": s + pattern.len()})).collect::<Vec<_>>(),
+        }});
+        parse_grep_line(&record.to_string()).unwrap().unwrap()
+    }
+
+    /// ripgrep.test.ts "truncates oversized lines" and "cuts oversized line previews on whole characters" (2.4.3,
+    /// #67017): a long line shows a window around its first match.
     #[test]
-    fn truncates_long_lines_on_a_whole_character() {
-        let long = "a".repeat(2_500);
-        assert_eq!(truncate_line(&long), format!("{}...", "a".repeat(2_000)));
-        for (count, shown) in [(1_998, format!("{}😀...", "x".repeat(1_998))), (1_999, format!("{}...", "x".repeat(1_999))), (2_000, format!("{}...", "x".repeat(2_000)))] {
-            assert_eq!(truncate_line(&format!("{}😀tail\n", "x".repeat(count))), shown);
-        }
+    fn previews_a_long_line_around_its_first_match() {
+        let first = matched(&format!("Cloudflare{}\n", "x".repeat(70 * 1024)), "Cloudflare");
+        assert_eq!(first.text, format!("Cloudflare{}...", "x".repeat(1_990)));
+        let middle = matched(&format!("{0}Cloudflare{0}Cloudflare\n", "y".repeat(35 * 1024)), "Cloudflare");
+        assert_eq!(middle.text, format!("...{}Cloudflare{}...", "y".repeat(1_000), "y".repeat(990)));
+        let last = matched(&format!("{}Cloudflare\n", "z".repeat(35 * 1024)), "Cloudflare");
+        assert_eq!(last.text, format!("...{}Cloudflare\n", "z".repeat(1_989)));
+        let emoji = |line: String| matched(&line, "tail").text;
+        assert_eq!(
+            emoji(format!("{}😀{}tail{}\n", "x".repeat(1_999), "x".repeat(999), "x".repeat(2_000))),
+            format!("...{}tail{}...", "x".repeat(999), "x".repeat(997))
+        );
+        assert_eq!(
+            emoji(format!("{}tail{}😀{}\n", "x".repeat(2_000), "x".repeat(995), "x".repeat(2_000))),
+            format!("...{}tail{}...", "x".repeat(1_000), "x".repeat(995))
+        );
     }
 
     /// ripgrep.test.ts "greps lines that are not valid UTF-8" (2.3.1, #62249): rg's base64 `bytes` decode lossily.
@@ -525,6 +672,41 @@ mod tests {
         let error = verify(bytes, "ripgrep.tar.gz", &"0".repeat(64)).unwrap_err();
         assert!(error.starts_with("ripgrep download ripgrep.tar.gz failed SHA-256 verification"));
         assert_eq!(error, format!("ripgrep download ripgrep.tar.gz failed SHA-256 verification: expected {}, got {hash}", "0".repeat(64)));
+    }
+
+    // binary.ts (2.4.5, #66856): downloads live in `<bin>/ripgrep/<version>/`; an earlier download is reused, and
+    // `installed` never downloads.
+    #[test]
+    fn downloads_go_in_a_folder_per_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let ripgrep = Ripgrep::new(dir.path().join("bin"), reqwest::Client::new());
+        let exe = if cfg!(windows) { "rg.exe" } else { "rg" };
+        assert_eq!(ripgrep.target(), dir.path().join("bin").join("ripgrep").join("16.0.0").join(exe));
+        if crate::util::which(exe, None).is_none() && std::env::var_os("OPENCODE_RIPGREP_PATH").is_none() {
+            assert_eq!(ripgrep.installed(), None);
+            std::fs::create_dir_all(ripgrep.target().parent().unwrap()).unwrap();
+            std::fs::write(ripgrep.target(), "").unwrap();
+            assert_eq!(ripgrep.installed(), Some(ripgrep.target()));
+        }
+        assert_eq!(sha256("aarch64-unknown-linux-musl"), "374f1886be881e8e8683d7107278f7af1b6017fda75eb97de71f5783f42b0110");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_the_executable_privately() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ripgrep").join(VERSION).join("rg");
+        private_directory(&dir.path().join("ripgrep")).unwrap();
+        private_directory(target.parent().unwrap()).unwrap();
+        write_executable(&target, b"#!/bin/sh\n").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"#!/bin/sh\n");
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::metadata(target.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("ripgrep"), &link).unwrap();
+        assert_eq!(private_directory(&link).unwrap_err(), format!("Unsafe rg directory: {}", link.display()));
     }
 
     #[tokio::test]

@@ -155,9 +155,9 @@ fn a_database_migrated_from_2_1_4_matches_a_fresh_database() {
         })
         .unwrap()
     };
-    assert_eq!(ids(&migrated).len(), 64);
+    assert_eq!(ids(&migrated).len(), 74);
     assert_eq!(ids(&migrated), ids(&fresh));
-    assert_eq!(ids(&fresh).last().unwrap(), "20261120004954_machine-key");
+    assert_eq!(ids(&fresh).last().unwrap(), "20261206082423_codemode_repl_metadata");
 
     let mut expected = tables(&fresh);
     expected.retain(|t| t != "migration");
@@ -193,8 +193,8 @@ fn py_opt(s: &Option<String>) -> String {
     s.as_deref().map(py_str).unwrap_or_else(|| "None".into())
 }
 
-/// The schema dump `tests/fixtures/schema-2.4.1.txt` holds, taken from a 2.1.4 database that the real
-/// opencode 2.4.1 binary migrated: migration ids, every table's columns and foreign keys, every index.
+/// The schema dump `tests/fixtures/schema-2.4.6.txt` holds, taken from a 2.1.4 database that the real
+/// opencode 2.4.6 binary migrated (a fresh 2.4.6 database dumps the same): migration ids, every table's columns and foreign keys, every index.
 fn schema_dump(db: &Database) -> String {
     db.with(|c| {
         let mut out = Vec::new();
@@ -234,11 +234,11 @@ fn schema_dump(db: &Database) -> String {
     .unwrap()
 }
 
-/// A 2.1.4 database migrated by ocd, and a fresh one, have exactly the schema the real 2.4.1 binary gives a
-/// migrated 2.1.4 database.
+/// A 2.1.4 database migrated by ocd, and a fresh one, have exactly the schema the real 2.4.6 binary gives a
+/// migrated 2.1.4 database (and a fresh one).
 #[test]
-fn schema_matches_the_one_the_2_4_1_binary_migrates_to() {
-    let expected = include_str!("fixtures/schema-2.4.1.txt");
+fn schema_matches_the_one_the_2_4_6_binary_migrates_to() {
+    let expected = include_str!("fixtures/schema-2.4.6.txt");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("opencode.db");
     {
@@ -988,7 +988,7 @@ fn a_fresh_database_imports_legacy_credentials() {
         .unwrap();
     assert_eq!(rows, [("openai".to_string(), "OAuth".to_string())]);
     let n: i64 = db.with(|c| c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0))).unwrap();
-    assert_eq!(n, 64);
+    assert_eq!(n, 74);
 }
 
 /// `database-migration.test.ts` "leaves legacy credentials out of in-memory databases" (2.3.1): only a database file
@@ -1127,8 +1127,8 @@ fn the_automation_table_has_no_session_foreign_key() {
 }
 
 /// 2.4.1's machine migrations (`20261119211416_machine`, `20261120004954_machine-key`) run whatever the `machines`
-/// flag says: a database as opencode 2.3.2 left it (62 migrations) gets the `machine` table with a unique `key`, and
-/// matches a fresh one.
+/// flag says: a database as opencode 2.3.2 left it gets the `machine` table with a unique `key` (and 2.4.3's `space`
+/// table), and matches a fresh one. (Built from the fresh schema, so later migrations count as run: 67 of 70.)
 #[test]
 fn a_2_3_2_database_gets_the_machine_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -1138,7 +1138,7 @@ fn a_2_3_2_database_gets_the_machine_table() {
         let sql: Vec<String> = fresh
             .with(|c| {
                 let mut s = c.prepare(
-                    "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT IN ('machine', 'machine_key_idx', 'migration')",
+                    "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT IN ('machine', 'machine_key_idx', 'migration') AND name NOT LIKE 'space%'",
                 )?;
                 let r = s.query_map([], |r| r.get(0))?.collect();
                 r
@@ -1149,11 +1149,11 @@ fn a_2_3_2_database_gets_the_machine_table() {
             c.execute_batch(&statement).unwrap();
         }
         c.execute_batch("CREATE TABLE \"migration\" (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)").unwrap();
-        for id in oc_storage::migrate::ids().into_iter().filter(|id| !id.starts_with("202611192") && !id.starts_with("202611200")) {
+        for id in oc_storage::migrate::ids().into_iter().filter(|id| !id.starts_with("202611192") && !id.starts_with("202611200") && !id.starts_with("202611231")) {
             c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
         }
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 62);
+        assert_eq!(n, 71);
     }
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
@@ -1165,6 +1165,47 @@ fn a_2_3_2_database_gets_the_machine_table() {
     assert!(duplicate.is_err());
     // A machine without a key yet (the key column is nullable) is allowed more than once.
     db.with(|c| c.execute_batch("INSERT INTO machine (id, time_created) VALUES ('a', 3), ('b', 4)")).unwrap();
+}
+
+/// 2.4.3's `20261123115523_space` runs whatever the flags say: a database as opencode 2.4.1 left it (here 73 of the
+/// 74 migrations, built from the fresh schema) gets the `space` table, keyed by space and key, with its revision and the live and tombstone indexes, and matches
+/// a fresh one.
+#[test]
+fn a_2_4_1_database_gets_the_space_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opencode.db");
+    {
+        let fresh = Database::memory().unwrap();
+        let sql: Vec<String> = fresh
+            .with(|c| {
+                let mut s = c.prepare(
+                    "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'space%' AND name <> 'migration'",
+                )?;
+                let r = s.query_map([], |r| r.get(0))?.collect();
+                r
+            })
+            .unwrap();
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for statement in sql {
+            c.execute_batch(&statement).unwrap();
+        }
+        c.execute_batch("CREATE TABLE \"migration\" (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)").unwrap();
+        for id in oc_storage::migrate::ids().into_iter().filter(|id| *id != "20261123115523_space") {
+            c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
+        }
+        let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 73);
+    }
+    let db = Database::open(&path, dir.path()).unwrap();
+    assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
+    let mut cols = columns(&db, "space");
+    cols.sort();
+    assert_eq!(cols.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["key", "revision", "space", "value"]);
+    db.with(|c| c.execute("INSERT INTO space (space, key, value, revision) VALUES ('s', 'k', '1', 1)", [])).unwrap();
+    let duplicate = db.with(|c| c.execute("INSERT INTO space (space, key, value, revision) VALUES ('s', 'k', '2', 2)", []));
+    assert!(duplicate.is_err());
+    // A tombstone keeps its key with a null value.
+    db.with(|c| c.execute("INSERT INTO space (space, key, value, revision) VALUES ('s', 'gone', NULL, 3)", [])).unwrap();
 }
 
 /// "bootstraps a fresh database when the legacy credential file is malformed": a file that is not a JSON object

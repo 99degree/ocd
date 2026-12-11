@@ -7,9 +7,9 @@ host tools from a single `execute` tool call.
 Programs can only use the supported JavaScript built-ins (with Node's `Buffer` since 2.3.1), the `tools` tree, the
 `search(...)` discovery function (synchronous, and its result can also be awaited or chained like a Promise), and
 globals the host adds through extensions (core adds `fetch`, and with the opt-in `experimental.full_codemode` also
-`path`, see The `path` global). `import`, `import()` and
+`path`, see The `path` global, and `Bun`). `import`, `import()` and
 `require` load those globals by Node module name (see Modules). Getters and setters and classes are supported since
-2.4.1 (see Getters and setters, Classes). Private class members, decorators, BigInt, arbitrary symbols, timers,
+2.4.1 (see Getters and setters, Classes). BigInt is supported since 2.4.3. Private class members, decorators, arbitrary symbols, timers,
 exports, `eval`/`Function`, and TypeScript syntax are rejected with the same diagnostics as upstream. The exact support matrix is upstream's `interpreter-support.md`; behaviour, diagnostics, and model-visible
 strings match upstream byte for byte (verified by replaying upstream's recorded test executions, see Tests).
 
@@ -101,7 +101,9 @@ let json = result.to_json();                    // upstream CodeMode.Result shap
   4+-letter query word also matching longer words it starts with at 0.3, a boost for short names, ties by path. The
   same ranking picks an unknown tool's "Did you mean …?", and calling a namespace names up to three of its tools
   ranked by the namespace's last segment (`Tool 'x' is not callable, it is a namespace. Did you mean tools.x.a,
-  tools.x.b, or tools.x.c?`, suggestion `N more under 'x'. Use search({ namespace: "x" }) to list them.`, #63697).
+  tools.x.b, or tools.x.c?`, suggestion `N more under 'x'. Use search({ namespace: "x" }) to list them.`, #63697). A
+  query naming a tool exactly (its path or call expression) returns only that tool, with nothing remaining, whatever
+  the `offset` (2.4.5, #67470).
 - Helpers: `tool_runtime::tool_expression(path)` (`tools.a["b-c"]`), `tool_runtime::SEARCH_SIGNATURE`,
   `tool_runtime::signature_of(&ToolDef)`, `tool_schema::{json_schema_to_typescript, schema_to_typescript,
   input_properties, is_empty_input}`.
@@ -203,15 +205,22 @@ execution is interrupted.
   `{ output, toolCalls, error?, files }` structure; `ProgressRows` tracks `{ tool, status, input? }` progress rows
   from the host hooks (fetch rows show `{ method, url }`); `display_input`, `fetch_display`, `output_file`.
 - `catalog::inventory(&catalog, &namespaces, &pinned)` builds the catalog tree; `catalog::summarize(&inventory,
-  None)` applies the 2 000-token inline budget (inline descriptions cut at 2 000 UTF-16 units since 2.4.1, #65493; 500 in 2.3.1; a pinned tool shows its whole description, each further line as a `    // ` comment) (chars/4 rounded; every namespace line shown; pinned listings always
-  shown; remaining listings round-robin per namespace in path order, a namespace stopping at its first listing that
-  does not fit). The stored summary is `{total, namespaces: [{name, description?, tools: [every path], entries}]}`
+  None)` applies the inline budget, 0 since 2.4.5 (#68086), so only namespace lines and pinned listings are shown and
+  unpinned tools are found with `search`; a caller may pass a budget (inline descriptions cut at 2 000 UTF-16 units since 2.4.1, #65493; 500 in 2.3.1; a pinned tool shows its whole description, each further line as a `    // ` comment) (chars/4 rounded; every namespace line shown; pinned listings always
+  shown; remaining listings round-robin per namespace in path order, a listing that does not fit skipped and selection
+  going on, #67441). A catalog of only pinned tools is complete. The stored summary is `{total, namespaces: [{name, description?, tools: [every path], entries}]}`
   (2.2.7); a 2.2.5 summary does not decode, so core restates the whole catalog. `catalog::render(&summary)` produces
   the `core/codemode` instruction text; `catalog::update(&previous, &current, &lookup(&inventory))` the change delta
-  (#62176): new namespaces and tools (new listings share a 1 000-token budget while the catalog is partial, the rest
-  counted), the `search` note when the catalog becomes partial, changed listings the model saw, and removed tools and
+  (#62176): new namespaces restated with the current summary's selection, and tools added to existing namespaces (their
+  listings share one 1 000-token budget while the catalog is partial, the rest counted, #67483), the `search` note when the catalog becomes partial, changed listings the model saw, and removed tools and
   namespaces — or the whole catalog when that is shorter, or `None` when nothing the model was told changed.
   `catalog::{EMPTY_CATALOG, REMOVED_CATALOG}`.
+- `input_blocks::prepare(code)` (`CodeModeTool.prepare`, 2.4.5, #67579, #68369, #67627) takes `// @input: name <<'TAG'`
+  … `TAG` blocks out of a program (lenient about spacing and the tag's quotes; each block becomes blank lines, so line
+  numbers hold) and checks the rest compiles with `codemode::compile`, giving the blocks' text for the `inputs`
+  binding, or the diagnostic the program fails with first: `SyntaxError: duplicate input block name "x"`, `input block
+  "x" has no closing TAG line` (when no code precedes the block), or a parse error with a hint when a program line
+  equals a block's tag. Core runs `execute` and automation code through it in every mode.
 - `experimental.codemode_vm` (#62358) was a flag for upstream's bytecode VM. Since 2.3.0 upstream always runs the VM
   and the key is deprecated and ignored; ocd accepts it and runs this interpreter, which is tested against the VM.
 
@@ -230,7 +239,7 @@ execution is interrupted.
   - `tests/fixtures/upstream-2.3.1/`: the 2.3.1 suite, after the language/Code Mode split. 1 873 of 1 875
     recordings match; the 2 others, in `tests/fixtures/replay-skips-2.3.1.txt`, are the 2 permanent divergences (a
     timed-out tool's uninterruptible cleanup). Its tool calls also check each argument as it reached the tool (the
-    recording's `json`), and `tests/upstream_2_3_1.rs` covers what the suite does not.
+    recording's `json`), and `tests/language_2_4_6.rs` (`cases-2.3.1.json`) covers what the suite does not.
   - `tests/fixtures/upstream/`: the 2.2.2 suite on the legacy interpreter (with 2.2.7's three changed results).
     1 771 of 1 802 recordings match; the 31 others are in `tests/fixtures/replay-skips.txt`: 2 permanent divergences,
     2 results 2.3.0 changed (BM25 `search` no longer finds `get_timezones` for "zones", and calling a namespace
@@ -249,29 +258,68 @@ execution is interrupted.
   `language/runtime.ts` and `language/runtime/{execute,extensions}.ts` (`tests/fixtures/upstream-2.3.1/README.md`).
   `OC_CODEMODE_CORPUS=2.3.0` (or `2.3.1`) points the tests that read one corpus (`fixtures()`, e.g.
   `tests/openapi.rs`) at that recording.
-- `tests/upstream_2_4_1.rs` — programs run through upstream 2.4.1's Code Mode, which runs the language as the
-  `psychoscript` 0.2.1 package (`tests/fixtures/cases-2.4.1.json`, regenerated by `tests/recorder/cases-2.4.1.ts`, run
-  with `TZ=UTC`), in the runtime of `upstream_2_3_1.rs` plus an `open` global that throws a host Error: the import
-  errors, Buffer derivation and base64 options, error stacks, and the 2.3.1 cases whose result 2.4.1 changed (those
-  carry a `gap` note in `cases-2.3.1.json`). Older corpora are compared with 2.4.1's rewordings applied
-  (`common::reworded_2_4_1`: the supported-syntax summary, `Symbol(psychoscript.iterator)`, the import errors);
-  records whose result 2.4.1 changed otherwise are in the skip lists with the case that carries the new result.
-  `tests/fixtures/language-2.4.1/*.json` are psychoscript's own language tests (upstream `packages/codemode/test` at
-  the parent of #65011, MIT, Anomaly): every program its pure-language test files run (`accessors`, `descriptors`,
-  `classes`, `errors`, `buffer`, `stdlib`, `parity`, `promise`, the `*-test262` files, ...; 1 300 programs, collected
-  by `tests/recorder/extract-programs.ts`) with the result 2.4.1's Code Mode gives in that runtime, plus `intl.json`
-  (400 random date formatting calls). All identical. The test262 sample re-recorded on psychoscript 0.2.1
-  (`tests/recorder/test262-2.4.1.ts`, a port of upstream's `test/test262/run.ts` over psychoscript's runtime modules)
-  is identical to the 2.3.0 recording `tests/test262_sample.rs` replays; the test262 files 2.4.1 added to its subset
-  (classes, accessors, descriptors) are not vendored on this machine, so they are covered by the class and accessor
-  tests above instead.
-- `tests/upstream_2_3_1.rs` — 1 188 programs run through upstream 2.3.1 (`tests/fixtures/cases-2.3.1.json`,
-  regenerated by `tests/recorder/cases-2.3.1.ts`) with an echo tool and echo extensions: arguments crossing to tools
-  and extensions (left-out functions, awaited promises, `toJSON` not run, the refused values and their messages,
-  ordering against program jobs), `search("text")`, the reworded diagnostics, and about 800 `Buffer` programs
-  (every encoding, the statics, views, `toString` ranges, `indexOf`/`write`/`fill`/`copy`/`compare` with their
-  argument checks, every number read and write with its range errors, swaps, `console.log`, JSON, the `buffer`
-  module, crossing to and from the host). All identical.
+- `tests/language_2_4_6.rs` — every Code Mode language program recorded for earlier versions, re-recorded through
+  upstream 2.4.6's Code Mode, which runs the language as the `psychoscript` 0.15.0 package
+  (`tests/fixtures/language-2.4.6/`, 4 926 programs, regenerated by `tests/recorder/cases-2.4.6.ts` with `TZ=UTC`;
+  `vm-cases.ts` and `modules-cases.ts` for the two files named below). Every file holds 2.4.6's results; its name says
+  where the programs come from, and all but the VM and module programs run in one runtime (`common/language.rs`): the
+  tools `echo`, `shop.show` and `fail` (refuses with a ToolError), and the extension `host` with `echo`, `echoAsync`,
+  `reject` (rejects with a host TypeError), `bytes` (a host Buffer) and `open` (throws a host Error with a cause).
+  - `cases-2.3.1.json` (1 188): what 2.3.1 changed beyond its suite: arguments crossing to tools and extensions
+    (left-out functions, awaited promises, `toJSON` not run, the refused values and their messages, ordering against
+    program jobs), `search("text")`, the reworded diagnostics, and about 800 `Buffer` programs (every encoding, the
+    statics, views, `toString` ranges, `indexOf`/`write`/`fill`/`copy`/`compare` with their argument checks, every
+    number read and write with its range errors, swaps, `console.log`, JSON, the `buffer` module, crossing to and
+    from the host).
+  - `cases-2.4.3.json` (278): written for 2.4.1's move to `psychoscript` 0.2.1: the import errors, Buffer derivation
+    and base64 options, error stacks, getters and setters, classes, Intl.
+  - the 29 files named after psychoscript's own language tests (upstream `packages/codemode/test` at the parent of
+    #65011, MIT, Anomaly: `accessors`, `descriptors`, `classes`, `errors`, `buffer`, `stdlib`, `parity`, `promise`,
+    the `*-test262` files, ...; 1 265 programs, collected by `tests/recorder/extract-programs.ts`), and `intl.json`
+    (400 random date formatting calls).
+  - `psychoscript-0.3.0.json` (434): written for 2.4.3's move to `psychoscript` 0.3.0: `Symbol.toPrimitive` and
+    `Symbol.toStringTag`, `Symbol.prototype`, the `[object Tag]` tags, the new console methods and nested
+    `undefined`, `matchAll` as an iterator and match `groups`, `RegExp(re)`, primitive receivers of
+    `hasOwnProperty`, `Array.prototype.toString` calling `join`, `Promise.try` and any callable executor,
+    `Array.fromAsync`, the reviver's `{ source }`, and the `Uint8Array`, `TextEncoder` and `Buffer` additions.
+  - `psychoscript-0.3.0-bigint.json` (551): literals and `typeof`, the operators on two BigInts and their refusals
+    (mixing, `>>>`, division by zero, negative exponents, unary `+`), the comparisons and `==` with numbers and
+    strings, `BigInt()`, `asIntN`/`asUintN`, `toString(radix)`, `valueOf` and `toLocaleString`, `Number(n)`, ToNumber
+    refusing a BigInt across the built-ins, the size limit, JSON with and without `BigInt.prototype.toJSON`, the
+    refusal to cross to the host, the console's `1n`, and `Buffer`'s 64-bit reads and writes with Bun's error texts.
+  - `psychoscript-0.3.0-number-format.json` (650 programs, about 73 000 calls): every style, notation, sign display,
+    grouping and rounding option across the locales with data (each currency display for 25 currencies, every unit in
+    each width, compound units, compact patterns, scientific and engineering notation), the digit and rounding options
+    with every rounding mode and increment, numbering systems, the order options are read and converted in, every
+    error text, BigInt and Array, and 100 programs of random option sets. 2.4.5 gives the same results as 2.4.3. The 5
+    with a `gap` note format a locale without data (`es-AR`, `es-419`, `ar-EG`, `hi-IN`, `tr-TR`) and name the
+    locale ocd formats instead.
+  - `vm-2.3.0.json` (80, no tools or extensions): where 2.3.0's VM differed from the 2.2 interpreter beyond upstream's
+    own tests (built-ins that walk an argument with `for...of`, a sort comparator's result read as unary `+` reads it,
+    `String(...)` conversions, Set-like operands, `GetIteratorDirect` on a primitive). Not followed (9 cases noted
+    `gap`): upstream reads an iterator's `next` without checking it and fails only when calling it, with a `<call> is
+    not a function.` naming the program call that made the iterator.
+  - `modules-2.2.7.json` (80, replayed by `tests/upstream_2_2_7.rs`): `import`, `import()`, `require`, aliases,
+    caching, located failures, exports, `import.meta`, extension globals as modules.
+
+  All 4 926 are identical but the 14 gap cases. 621 results differed from the earlier recordings in 2.4.5: the failure
+  text (`Type: message` with `    at` stack lines, tool and host failures as `Error: message` located at the call,
+  `Uncaught <value>`), and what `tests/psychoscript_0_15_0.rs` covers; 2.4.6 changed 7 more, where a function turns
+  into a string (`[object Function]` before, its source text now). The older replay corpora (`upstream*/`, the
+  test262 sample) and the other recordings that predate 2.4.5 are compared with 2.4.5's rewordings mapped back
+  (`common::json_eq`); records whose result 2.4.1, 2.4.3, 2.4.5 or 2.4.6 changed otherwise are in the skip lists,
+  naming the file that holds the new result.
+- `tests/psychoscript_0_15_0.rs` — what the moves to `psychoscript` 0.11.0 (2.4.5) and 0.15.0 (2.4.6) changed, in
+  programs written for them (the package ships no tests) with 2.4.6's results (`tests/fixtures/psychoscript-0.15.0.json`,
+  `-binary.json` and `-limits.json`, from the same recorder and runtime): the failure text and stacks, the value depth
+  of 256, the default `sort()`, `copyWithin`, `JSON.parse` of a parsed value, the BigInt size limit, the iterator tags,
+  `Function.prototype.toString`, `ArrayBuffer` and `DataView` with the views over them, and the string limit as text
+  is built. Output too long to record (BigInt literals past the limit, console lines near the string limit) is built
+  and checked in the test. `-function-source.json` (38 programs) covers 0.15.0's one change to a plain run: a function
+  converts to a string as its source text (`String(fn)`, a template, `join`, an Error's message, a computed key), a
+  built-in, extension or bound function as `function name() { [native code] }`, a tool reference still as
+  `[object Object]`, an own `toString`, `valueOf` or `Symbol.toPrimitive` on a function ignored, and the binary
+  operators still refusing a function.
 - `tests/upstream_2_2.rs` — the cases upstream added in 2.2: promise jobs in V8 order (29 cases), stalled awaits,
   tool results settling like I/O, located parse errors, the nesting-depth failure, timeouts inside built-in work,
   promise-like `search` results, `for...in` over inherited keys, generator receiver checks, and extension `before`
@@ -292,8 +340,8 @@ execution is interrupted.
 - `tests/path_module.rs` — `path::Module` against Bun 1.4.4 on 8 100 generated calls of every function of both
   flavours (`tests/fixtures/path/path-calls.json`, `tests/recorder/path-calls.ts`) and `matchesGlob` on 5 220
   generated patterns (`glob-calls.json`, `glob-calls.ts`).
-- `tests/path_global.rs` — 106 programs using the `path` global through upstream 2.3.1's Code Mode with core's
-  `path.ts`, on a POSIX host and as on a Windows host (`tests/fixtures/path/path-2.3.1.json`,
+- `tests/path_global.rs` — 106 programs using the `path` global through upstream 2.4.5's Code Mode with core's
+  `path.ts`, on a POSIX host and as on a Windows host (`tests/fixtures/path/path-2.4.5.json`,
   `tests/recorder/path-cases.ts`), and core's own `tool-execute.test.ts` "path" tests.
 - `tests/test262_sample.rs` — a deterministic quarter (3 340 files) of upstream's test262 conformance runs with a port
   of its harness, recorded from 2.2.2 and from 2.3.0 (whose harness defines `assert` in a one-line program prelude
@@ -301,44 +349,31 @@ execution is interrupted.
   `test262-skips-2.3.0.txt`).
 - `tests/parser_acorn.rs` — parser vs acorn 8.15 (with `allowImportExportEverywhere`) on 2 243 snippets and all
   15 008 vendored test262 files (AST and exact errors; regenerate with `node tests/fixtures/parser/gen.js`).
-- `tests/upstream_2_3_0.rs` — where 2.3.0's VM differs from the 2.2 interpreter beyond upstream's own tests
-  (`tests/fixtures/vm-2.3.0.json`, 80 programs run through upstream 2.3.0 by `tests/recorder/vm-cases.ts`). The
-  VM's standard library is partly program code, so: built-ins that walk an argument with `for...of` (`new
-  Map/Set/WeakMap/WeakSet`, `Object.groupBy`/`Map.groupBy`, `Object.fromEntries`, `new AggregateError`,
-  `Math.sumPrecise`) fail with `InvalidDataValue` `TypeError: for...of requires an iterable value, received …`; a sort
-  comparator's result is read as unary `+` reads it (`valueOf`/`toString` run and may throw, a promise is `Unary
-  operators require data values.`); `String.replace` callback results and `Headers`/`URLSearchParams` pair items
-  are converted with `String(…)` (an object's own `toString` runs); a Set-like operand with a negative size is a
-  `RangeError`, a `keys()` result that is not an object is `Set.<method> expects 'keys' to return an iterator
-  object.`; `GetIteratorDirect` on a primitive is `An iterator must be an object.`; well-known symbols print as
-  `Symbol(codemode.iterator)`/`Symbol(codemode.async-iterator)` (`Symbol(psychoscript.iterator)` since 2.4.1). Not followed (9 cases noted `gap`): the VM reads an
-  iterator's `next` without checking it and fails only when calling it, with a `<call> is not a function.` naming the
-  program call that made the iterator.
-- `tests/upstream_2_2_7.rs` — the 2.2.6–2.2.7 module support: 80 programs (`import`, `import()`, `require`, aliases,
-  caching, located failures, exports, `import.meta`, extension globals as modules) run through upstream 2.2.7's Code
-  Mode (`tests/fixtures/modules-2.2.7.json`), upstream's new `errors.test.ts`/`extensions.test.ts` cases, and
-  `scanTools` on module code. The two `errors.test.ts` recordings of the replay corpus whose behaviour 2.2.7 changed
-  (`import x from "y"`, `export const x = 1`) carry 2.2.7's results; the two nested-import programs of
-  `modules-2.2.7.json` carry 2.3.0's.
+- `tests/upstream_2_2_7.rs` — the 2.2.6–2.2.7 module support: the 80 programs of
+  `tests/fixtures/language-2.4.6/modules-2.2.7.json` (2.4.6's results), upstream's new `errors.test.ts`/
+  `extensions.test.ts` cases, and `scanTools` on module code. The two `errors.test.ts` recordings of the replay corpus
+  whose behaviour 2.2.7 changed (`import x from "y"`, `export const x = 1`) carry 2.2.7's results.
 - `tests/signatures.rs` — every recorded tool signature, catalog read, schema-rendering call, `toolExpression`, and
   `searchSignature` against upstream (both corpora; 2.3.0's freeform tool signature waits for batch P1).
 - `tests/search_ranking.rs` — `search` over a generated catalog of 400 tools (camelCase, kebab and snake names,
   plurals, nested namespaces with descriptions, parameter names): 272 programs (queries, namespace filters, paging,
-  exact paths, unknown tools and namespace calls) with the results upstream 2.3.0 gives
-  (`tests/fixtures/search-2.3.0.json`, regenerated by `tests/recorder/search-cases.ts`).
+  exact paths, unknown tools and namespace calls) with the results upstream 2.4.5 gives
+  (`tests/fixtures/search-2.4.5.json`, regenerated by `tests/recorder/search-cases.ts`; 2.4.5 changed only the 50
+  unknown-tool diagnostics since 2.3.0).
 - `tests/catalog.rs` — catalog summarization, instruction render and 240 update texts against goldens produced by
   upstream core 2.2.7 (`tests/recorder/gen-catalog-golden.ts`).
 - `tests/stdlib_*.rs` — per-module parity cases whose expectations were produced by upstream (array, collections,
   iterator, string/regexp, number/math, date incl. other time zones, url/headers/bytes/web); all but the date cases
   were re-checked against 2.2.2, and all of them against 2.3.0, with `tests/recorder/stdlib-check.ts`
   (`STDLIB_DUMP=<file>` dumps them). The 11 whose result 2.3.0's VM changed carry 2.3.0's result; 2 more keep 2.2's
-  (the `gap` of `tests/upstream_2_3_0.rs`).
+  (the `gap` of `tests/fixtures/language-2.4.6/vm-2.3.0.json`).
 - `tests/openapi.rs` — every recorded `OpenAPI.fromSpec` call and HTTP round trip, plus 49 extra upstream-generated
   cases.
-- `tests/fetch_stream.rs` — 54 programs reading streaming responses from a local server (readers, `for await`
+- `tests/fetch_stream.rs` — 103 programs reading streaming responses from a local server (readers, `for await`
   with a streaming `TextDecoder`, one-shot bodies, null bodies, lock and reader errors, `Headers`, the response as
-  JSON, a redirect, arguments that are promises or hold functions, programs that only log) with the `execute`
-  outputs upstream core 2.3.1 gave against the same routes (`tests/fixtures/fetch-2.3.1.json`,
+  JSON, a redirect, arguments that are promises or hold functions, programs that only log; since 2.4.3 `type`,
+  `clone()`, a reader's `closed` and the refused `blob()`, `formData()`, `tee`, `pipeTo` and `pipeThrough`; request
+  bodies) with the `execute` outputs upstream core 2.4.5 gave against the same routes (`tests/fixtures/fetch-2.4.5.json`,
   `tests/recorder/fetch-cases.ts`), plus the bodies the server sees cancelled
   (left open at the program's end, a cancelled reader, a `break`, a redirect's body) and a pending request aborted
   when `execute` is interrupted.
@@ -388,7 +423,8 @@ invalid UTF-8 as WHATWG does, base64 decoding is Node's forgiving decoder (eithe
 stopping at `=`), hex stops at the first pair that is not one. `console.log` shows `<Buffer 68 69>` (50 bytes at
 most), `String(buffer)` its UTF-8 text. A Buffer crosses to an extension as a `HostValue::Buffer` and one coming back
 is a Buffer again; a tool refuses it like any Uint8Array. `structuredClone` copies it as a plain Uint8Array, as
-upstream does. Every behaviour above is checked against upstream 2.3.1 (`tests/upstream_2_3_1.rs`).
+upstream does. Every behaviour above is checked against upstream 2.3.1, and now 2.4.5
+(`tests/fixtures/language-2.4.6/cases-2.3.1.json`).
 
 Since 2.4.1: `slice`, `subarray`, `map` and `filter` make a Buffer from a Buffer, also called through
 `Uint8Array.prototype` (#64933); `BYTES_PER_ELEMENT` is 1 on `Uint8Array`, its prototype and `Buffer` (#64930);
@@ -452,10 +488,10 @@ and `import.meta` (`new.target is not supported.`), `super()` in an arrow functi
 (`Destructuring into super.x is not supported.`) and `delete super.x` (`ReferenceError: Unsupported reference to
 'super'.`). Field initializers show in stacks as `<instance_members_initializer>` and `<static_initializer>`.
 
-## Intl (2.4.1, #64935, #64938)
+## Intl (2.4.1, #64935, #64938; 2.4.3)
 
-There is no global `Intl`, but `localeCompare` and `Date.prototype.toLocaleString`/`toLocaleDateString`/
-`toLocaleTimeString` take their locales and options (`stdlib::intl`), read as upstream reads them (locales as a string
+There is no global `Intl`, but `localeCompare`, `Date.prototype.toLocaleString`/`toLocaleDateString`/
+`toLocaleTimeString` and (2.4.3) the number `toLocaleString`s take their locales and options (`stdlib::intl`), read as upstream reads them (locales as a string
 or an array-like through getters, options in upstream's order through getters and the program's conversions, `null`
 refused) and validated with Bun 1.4.4's messages (`String.localeCompare: invalid language tag: xx_bad`, `sensitivity
 must be either "base", "accent", "case", or "variant"`, `hour must be "2-digit" or "numeric"`, `invalid time zone:
@@ -466,6 +502,19 @@ Nope`, `dateStyle is specified while formatting time is requested`, ...). Tags a
   `caseFirst` (also `-u-kf-upper`), `ignorePunctuation` (punctuation, not symbols), `ß` against `ss` at the secondary
   level, and the tailorings of Swedish and Finnish (`å ä ö` after `z`, `ü` as `y`), Danish and Norwegian (`æ ø å`,
   `aa` as `å`), Spanish (`ñ`) and Turkish and Azerbaijani (`ç ğ ı ö ş ü`). Other locales collate as the root.
+- Numbers and BigInts (2.4.3: `Number.prototype.toLocaleString`, `BigInt.prototype.toLocaleString`, and
+  `Array.prototype.toLocaleString`, which hands each element the locales and options) format as Bun's
+  `Intl.NumberFormat` (`stdlib::number_format`): JavaScriptCore's option order and messages, ICU's rounding (every
+  `roundingMode`, `roundingIncrement`, `roundingPriority` and `trailingZeroDisplay`, a double's shortest digits, and
+  ICU's quick approximation of it where it divides by an increment), standard, scientific, engineering and compact
+  notation (with ICU's choice of the next power when rounding carries), the five sign displays, `useGrouping`, the
+  percent, currency (symbol, narrow symbol, code and name; standard and accounting; ICU's currency spacing; each
+  currency's digits) and unit styles (the 45 sanctioned units and their `-per-` compounds), CLDR's plural rules for
+  long names and compact patterns, and numbering systems (`-u-nu-` or `numberingSystem`). The symbols, affixes,
+  groupings, compact patterns, currency symbols and names and unit patterns (`stdlib/intl_number_data.rs`, Unicode
+  CLDR data under the Unicode License v3) are generated from Bun 1.4.4 by `tests/recorder/intl-number-data.ts` for the
+  same 20 locales as dates plus de-AT, de-CH, fr-CH, it-CH, pt-PT, zh-HK and en-ZA, and another locale formats the
+  same way as dates do.
 - Dates format as Bun's `Intl.DateTimeFormat`: ECMA-402's option processing (required and default fields,
   `dateStyle`/`timeStyle`, `hour12` over `hourCycle`, `fractionalSecondDigits`, `dayPeriod`, `era`, `timeZoneName` in
   its six forms), time zones from the IANA database (`chrono-tz`, any case, also `+05:30`-style offsets), the host's
@@ -477,15 +526,45 @@ Nope`, `dateStyle is specified while formatting time is requested`, ...). Tags a
   language, else as `en-US`. Zone names come from the locale's names for 22 zones (every zone for English), else the
   localized `GMT+5:30` form.
 
-Not reproduced: locales outside those 20 (`nl-BE` formats as `nl-NL`), other locales' names for zones outside the 22,
-and zone offsets and names before about 1970, where ICU's and the IANA database's history differ.
-`tests/fixtures/language-2.4.1/intl.json` holds 400 random formatting calls with Bun's results; all match.
+Not reproduced: locales outside those 20 (`nl-BE` formats as `nl-NL`, `es-AR` numbers as `es-ES`'s), other locales'
+names for zones outside the 22, zone offsets and names before about 1970, where ICU's and the IANA database's history
+differ, and for numbers, other numbering systems' own symbols (only `arab` and `arabext` have theirs; the others
+change the digits alone). Traditional Chinese (`zh-Hant`) formats as `zh-TW`.
+`tests/fixtures/language-2.4.6/intl.json` holds 400 random formatting calls with Bun's results; all match.
 
 ## Replaced array iterators (psychoscript 0.2.1)
 
 Once a program replaces `Array.prototype[Symbol.iterator]` (or gives an array its own) or `Iterator.prototype.next`
 with a function of its own, spreading, destructuring, `for…of`, `Array.from` and the other walks of arrays and
 Uint8Arrays run it, as upstream's array-iterator protector turns its fast paths off (`interp::iteration`).
+
+## psychoscript 0.3.0 (2.4.3)
+
+2.4.3 moved the language to `psychoscript` 0.3.0. Followed: the well-known symbols `Symbol.toPrimitive` (ToPrimitive
+calls it first) and `Symbol.toStringTag` (read by `Object.prototype.toString`, which also tags `Math`, `JSON`,
+`crypto`, `TextEncoder`, `TextDecoder`, async and generator functions and iterator helpers), symbols described as
+`Symbol(Symbol.iterator)` with a `Symbol.prototype`, and `Object.getOwnPropertySymbols`; `console.assert`, `count`,
+`countReset`, `group`, `groupCollapsed`, `groupEnd`, `trace`, `time`, `timeLog` and `timeEnd` (groups indent every
+later line), with a nested `undefined` shown as `undefined`; `matchAll` returning an iterator, match results always
+holding `groups` (a null-prototype object, as are the replacer's and `indices`'), `RegExp(re)` returning `re`, and
+`RegExp.prototype` reading as `/(?:)/`; a string `String.raw` template; `hasOwnProperty` and
+`propertyIsEnumerable` on primitives with the key through the program's `toString`, string keys by UTF-16 code unit,
+`Object.fromEntries` entries holding functions, and `Array.prototype.toString` calling `join`; `Promise.try`
+rejecting for a non-function and `new Promise` taking any callable a callback may be; `Array.fromAsync`; the
+`JSON.parse` reviver's `{ source }`; `byteLength`, `byteOffset`, `toSorted`, `toReversed`, `with`, `copyWithin`,
+`setFromBase64`, `setFromHex`, array-like sources and truncated lengths for `Uint8Array`, and
+`TextEncoder.encodeInto`; `Buffer` inheriting `Uint8Array`'s statics, `Buffer.of`, `Buffer.copyBytesFrom`, whole
+copies from `Buffer.from(bytes, offset, length)`, UTF-8 for an unknown `byteLength` encoding and the
+`readUintLE`-style spellings; a fetch response's `type` and `clone()`, a reader's `closed`, and the refused
+`blob()`, `formData()`, `tee`, `pipeTo` and `pipeThrough`; symbols refused by arithmetic as the host refuses them;
+and the supported-syntax text without BigInt. BigInt (`crate::bigint`, a `Value::BigInt` of `num-bigint`) follows
+0.3.0 too: literals, the operators and their refusals, the 2^20-bit limit (`RangeError: Maximum BigInt size exceeded`,
+checked before `**` and `<<` compute), exact comparisons with numbers and strings, `BigInt()`, `asIntN`/`asUintN`,
+`toString(radix)`, `valueOf` and `toLocaleString`, `Number(n)` (every other ToNumber refuses a BigInt), JSON
+only through a program's `BigInt.prototype.toJSON`, no crossing to the host, `1n` in the console, and `Buffer`'s
+`read`/`writeBig(U)Int64LE/BE`. `Number`, `BigInt` and `Array` `toLocaleString` take locales and options and format as
+Bun's `Intl.NumberFormat` (see Intl above; `null` locales or options give `TypeError: Cannot convert undefined or null
+to object.`). As in 0.3.0, programs get no `Intl` global.
 
 ## Error stacks (2.4.1, #64939)
 
@@ -530,13 +609,19 @@ About 1 in 5 000 generated nonsense patterns still differs (a run of six stars a
   only with the flag (`select_extensions`, or a runtime made with it).
 - Object globals, constructible globals, functions passed back, `HostCall::Block` and per-run selection: the host API
   above, for anything else core moves into Code Mode.
-- Background slow scripts (#64343) need nothing more from the runtime: core runs `execute` as a job and drops its
-  future to cancel it (dropping interrupts the program and its host work), and suspend/resume is not used by core.
+- The full Code Mode `execute` surface (2.4.5): `execute_tool::description(full)` (`FULL_DESCRIPTION` adds Bun's file
+  APIs, the 2-minute background move and input blocks), `input_schema_for(full)` (`full_input_schema` adds `timeout`
+  and `background`), `BLOCK_TIMEOUT_MS` (2 minutes) and `ProgressRows::extension_row`, which shows a `Bun` call under
+  the file tool it stands in for. Core's `Bun` global (`Bun.file`, `Bun.write`, `Bun.Glob` and the `bun` module) is
+  built on the host API above.
+- Background scripts (#64343) need nothing more from the runtime: core runs `execute` as a job and drops its future
+  to cancel it (dropping interrupts the program and its host work). Suspend/resume is not used by core: 2.4.5's
+  durable execute saves a run ID only, and a restart reports the run interrupted instead of resuming it.
 
 ## Unsupported JavaScript (same as upstream, same diagnostics)
 
 Private class members, class static blocks, decorators, constructors other than classes (`new f()` on a program
-function), BigInt, arbitrary `Symbol()` values and symbol-keyed properties (only `Symbol.iterator`/`asyncIterator`),
+function), arbitrary `Symbol()` values and symbol-keyed properties (only `Symbol.iterator`/`asyncIterator`),
 exports and `import.meta`, `new.target`, `super()` in arrow functions, `with`, `debugger`, `eval`/`Function`, timers (`setTimeout`,
 `queueMicrotask`), `Proxy`/`Reflect`, `__defineGetter__` and friends, `for...in` skipping keys deleted during the loop,
 `ArrayBuffer`/`DataView`/typed arrays other than `Uint8Array`, `Request`/`Response`/`Blob`, `crypto.subtle`, non-UTF-8
@@ -547,8 +632,9 @@ TypeScript syntax. Unsupported syntax is reported lazily (when reached) as `Unsu
 
 - `scan::scan_tools(code)` is `CodeMode.scanTools`: the `tools.<path>` a program calls statically, in first-seen
   order, or the diagnostic for dynamic bracket access, aliasing/passing `tools`, loading `tools` (or a computed
-  module name) with `import`/`require`, a syntax error or empty code (cases captured from upstream 2.3.1 in
-  `tests/fixtures/scan_tools.jsonl`). The diagnostics say "Automation code must …" as in 2.3.1.
+  module name) with `import`/`require`, a syntax error or empty code (cases captured from upstream 2.3.1, re-recorded
+  on 2.4.5 by `tests/recorder/scan-cases.ts`, in `tests/fixtures/scan_tools.jsonl`). The diagnostics say "Automation
+  code must …" as in 2.3.1, located as 2.4.5 locates them.
 - `scan::scan_program(code, globals, forwarding)` is 2.4.1's `CodeMode.scanProgram` (#65236): the tools, plus each
   unshadowed reference to one of `globals` (its member, and the members later read on a call's result, through
   `forwarding` members such as `slice`; `None` when the value escapes) and the literal modules loaded. Core reads it

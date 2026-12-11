@@ -27,7 +27,7 @@ pub fn accept_header(format: &str) -> &'static str {
 }
 
 pub fn mime_from(content_type: &str) -> String {
-    content_type.split(';').next().unwrap_or("").trim().to_lowercase()
+    crate::mime::essence(content_type)
 }
 
 pub fn is_image_attachment(mime: &str) -> bool {
@@ -236,7 +236,7 @@ impl Tool for WebFetchTool {
         if let Some(t) = input.timeout {
             metadata.insert("timeout".into(), json!(t));
         }
-        super::assert(&ctx, "webfetch", vec![url.clone()], Some(vec!["*".into()]), Some(metadata.clone()))
+        super::assert(&ctx, "webfetch", vec![url.clone()], Some(crate::policy::site(&url)), Some(metadata.clone()))
             .await
             .map_err(super::perm(leaf.clone()))?;
         // Redirect targets only fail on a deny; they never ask.

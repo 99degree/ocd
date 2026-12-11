@@ -1,19 +1,24 @@
 //! Cross-checks ocd's models.dev normalization against upstream's `ModelsDev.decodeSnapshot`, run with
-//! Bun on the upstream checkout. Needs `OCD_SCRATCH` (with `src/opencode-2.4.1`, dependencies installed)
+//! Bun on the upstream checkout. Needs `OCD_SCRATCH` (with `src/opencode-2.4.6`, dependencies installed)
 //! and `OCD_BUN_PATH`; skipped otherwise.
 
-use oc_ai::catalog::models_dev::{decode_snapshot, Snapshot, SNAPSHOT};
+#![recursion_limit = "256"]
+
+use oc_ai::catalog::models_dev::{
+    decode_compiled_snapshot, decode_snapshot, decode_snapshot_for_compile, CompiledSnapshot, Snapshot, COMPILED, SNAPSHOT,
+};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn upstream_core() -> Option<(PathBuf, PathBuf)> {
     let scratch = std::env::var("OCD_SCRATCH").ok()?;
     let bun = PathBuf::from(std::env::var("OCD_BUN_PATH").ok()?);
-    let core = PathBuf::from(scratch).join("src/opencode-2.4.1/packages/core/src");
+    let core = PathBuf::from(scratch).join("src/opencode-2.4.6/packages/core/src");
     (core.join("models-dev.ts").is_file() && bun.is_file()).then_some((core, bun))
 }
 
-fn upstream_normalize(core: &PathBuf, bun: &PathBuf, catalog: &str) -> Value {
+/// `ModelsDev.decodeSnapshot(text)`, or with `compile` `decodeSnapshotForCompile(text)` (`{snapshots, dateCosts}`).
+fn upstream_normalize(core: &Path, bun: &Path, catalog: &str, compile: bool) -> Value {
     // In the upstream core package, so `effect` resolves from its packages (Bun never installs them).
     let dir = tempfile::tempdir_in(core.parent().unwrap()).unwrap();
     let script = dir.path().join("normalize.ts");
@@ -23,7 +28,8 @@ fn upstream_normalize(core: &PathBuf, bun: &PathBuf, catalog: &str) -> Value {
             r#"import {{ Effect }} from "effect"
 import {{ readFileSync, writeFileSync }} from "node:fs"
 const {{ ModelsDev }} = await import({core:?} + "/models-dev.ts")
-const result = await Effect.runPromise(ModelsDev.decodeSnapshot(readFileSync(process.argv[2], "utf8")))
+const text = readFileSync(process.argv[2], "utf8")
+const result = await Effect.runPromise(process.argv[4] === "1" ? ModelsDev.decodeSnapshotForCompile(text) : ModelsDev.decodeSnapshot(text))
 writeFileSync(process.argv[3], JSON.stringify(result))
 "#,
             core = core.display().to_string()
@@ -38,6 +44,7 @@ writeFileSync(process.argv[3], JSON.stringify(result))
         .arg(&script)
         .arg(&input)
         .arg(dir.path().join("out.json"))
+        .arg(if compile { "1" } else { "0" })
         .current_dir(core.parent().unwrap())
         .output()
         .unwrap();
@@ -67,11 +74,21 @@ fn ours(data: &[Snapshot]) -> Value {
 
 fn compare(catalog: &str) {
     let Some((core, bun)) = upstream_core() else {
-        eprintln!("upstream 2.4.1 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
+        eprintln!("upstream 2.4.6 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
         return;
     };
-    let expected = numbers(upstream_normalize(&core, &bun, catalog));
+    let expected = numbers(upstream_normalize(&core, &bun, catalog, false));
     let actual = numbers(ours(&decode_snapshot(catalog).unwrap()));
+    compare_snapshots(&expected, &actual);
+    // As a compiled or cached snapshot (2.4.6, #68631): the prices that depend on the day left at their fallback, and
+    // those prices listed.
+    let expected = numbers(upstream_normalize(&core, &bun, catalog, true));
+    let (snapshots, date_costs) = decode_snapshot_for_compile(catalog).unwrap();
+    compare_snapshots(&expected["snapshots"], &numbers(ours(&snapshots)));
+    assert_eq!(numbers(json!(date_costs)), expected["dateCosts"]);
+}
+
+fn compare_snapshots(expected: &Value, actual: &Value) {
     let (expected, actual) = (expected.as_array().unwrap(), actual.as_array().unwrap());
     assert_eq!(
         actual.iter().map(|p| p["info"]["id"].clone()).collect::<Vec<_>>(),
@@ -96,9 +113,131 @@ fn compare(catalog: &str) {
     }
 }
 
+/// `ModelsDev.decodeCompiledSnapshot(compiled, today)` run with Bun on the upstream checkout.
+fn upstream_compiled(core: &Path, bun: &Path, today: &str) -> Value {
+    let dir = tempfile::tempdir_in(core.parent().unwrap()).unwrap();
+    let script = dir.path().join("compiled.ts");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import {{ Effect }} from "effect"
+import {{ readFileSync, writeFileSync }} from "node:fs"
+const {{ ModelsDev }} = await import({core:?} + "/models-dev.ts")
+const compiled = JSON.parse(readFileSync(process.argv[2], "utf8"))
+const result = await Effect.runPromise(ModelsDev.decodeCompiledSnapshot(compiled, process.argv[4]))
+writeFileSync(process.argv[3], JSON.stringify(result))
+"#,
+            core = core.display().to_string()
+        ),
+    )
+    .unwrap();
+    let input = dir.path().join("compiled.json");
+    std::fs::write(&input, COMPILED).unwrap();
+    let output = std::process::Command::new(bun)
+        .arg("run")
+        .arg("--no-install")
+        .arg(&script)
+        .arg(&input)
+        .arg(dir.path().join("out.json"))
+        .arg(today)
+        .current_dir(core.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "bun failed: {}", String::from_utf8_lossy(&output.stderr));
+    serde_json::from_slice(&std::fs::read(dir.path().join("out.json")).unwrap()).unwrap()
+}
+
+/// The bundled catalog is the compiled snapshot the 2.4.6 release binary embeds (#67369, one flat `dateCosts` list
+/// since #68766): ocd decodes it and applies the dated prices exactly as upstream's `decodeCompiledSnapshot`, on a day
+/// before and a day after an introductory price ends.
+#[test]
+fn bundled_compiled_snapshot_decodes_like_upstream() {
+    let Some((core, bun)) = upstream_core() else {
+        eprintln!("upstream 2.4.6 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
+        return;
+    };
+    let compiled: CompiledSnapshot = serde_json::from_str(COMPILED).unwrap();
+    for today in ["2026-12-10", "2027-03-01"] {
+        let expected = numbers(upstream_compiled(&core, &bun, today));
+        let actual = numbers(ours(&decode_compiled_snapshot(&compiled, today).unwrap()));
+        let (a, e) = (actual.as_array().unwrap(), expected.as_array().unwrap());
+        assert_eq!(a.len(), e.len(), "providers ({today})");
+        for (a, e) in a.iter().zip(e) {
+            // Upstream's `voices` (realtime models) are not ported: ocd has no voice routes.
+            let mut e = e.clone();
+            e.as_object_mut().unwrap().remove("voices");
+            assert_eq!(*a, e, "provider {} ({today})", e["info"]["id"]);
+        }
+    }
+}
+
 #[test]
 fn bundled_snapshot_normalizes_like_upstream() {
     compare(SNAPSHOT);
+}
+
+/// models.test.ts "lists each service tier as a model of its own" (2.4.3), whose speeds 2.4.6 removed (#68766): the
+/// `service_tier` capability is no longer read, and a model's modes are models of their own.
+#[test]
+fn service_tiers_normalize_like_upstream() {
+    let api = |protocol: &str, package: &str| json!({protocol: {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": package}}});
+    let model = |id: &str, extra: Value| {
+        let mut m = json!({
+            "id": id, "type": "chat", "name": id, "release_date": "2026-01-01",
+            "modalities": {"input": ["text"], "output": ["text"]},
+            "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": false}},
+            "api": api("responses", "@opencode/ai/providers/openai/responses"),
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        m
+    };
+    let tiers = |list: Value| json!({"tools": {"supported": true}, "reasoning": {"supported": false}, "service_tier": list});
+    let catalog = json!({
+        "acme": {"id": "acme", "name": "Acme", "env": ["ACME_KEY"], "models": {
+            "acme-1": model("acme-1", json!({
+                "name": "Acme One",
+                "capabilities": tiers(json!(["ultrafast", "priority", "flex"])),
+                "cost": {"text": {"input": {"price": 2}, "output": {"price": 10}}, "multipliers": [
+                    {"when": {"service_tier": {"equals": "priority"}}, "factor": 2},
+                    {"when": {"service_tier": {"equals": "ultrafast"}, "date": {"lt": "2020-01-01"}}, "factor": 3},
+                    {"when": {"service_tier": {"equals": "ultrafast"}, "date": {"gte": "2020-01-01"}}, "factor": 6}
+                ]},
+                "experimental": {"modes": {
+                    "fast": {"service_tier": "priority", "body": {"service_tier": "priority"}, "headers": {"x-old": "1"}},
+                    "pro": {"body": {"reasoning": {"mode": "pro"}}}
+                }}
+            })),
+            "acme-2": model("acme-2", json!({"capabilities": tiers(json!(["flex"]))})),
+            "acme-2-flex": model("acme-2-flex", json!({})),
+            "claude": model("claude", json!({"capabilities": tiers(json!(["fast"])), "api": api("messages", "@opencode/ai/providers/anthropic")})),
+            "nova": model("nova", json!({"capabilities": tiers(json!(["priority", "ultrafast"])), "api": api("converse", "@opencode/ai/providers/amazon-bedrock")})),
+            "kimi": model("kimi", json!({"experimental": {"modes": {"priority": {"body": {"service_tier": "priority"}}}}})),
+            "standby": model("standby", json!({"capabilities": tiers(json!(["standby", "custom", "flex"]))})),
+            "sdk-tiers": model("sdk-tiers", json!({
+                "capabilities": tiers(json!(["priority"])),
+                "api": {"chat-completions": {"base_url": "https://api.acme.test/v1", "sdk": {"aisdk": "@ai-sdk/openai-compatible"}}}
+            })),
+            "tier-priced": model("tier-priced", json!({
+                "capabilities": tiers(json!(["flex"])),
+                "cost": {"text": {
+                    "input": {"price": 2.5, "cache": {"read": 0.25}, "overrides": [
+                        {"when": {"context": {"gt": 272000}}, "price": 5, "cache": {"read": 0.5}},
+                        {"when": {"service_tier": {"equals": "flex"}}, "price": 1.25, "cache": {"read": 0.13}},
+                        {"when": {"service_tier": {"equals": "flex"}, "context": {"gt": 272000}}, "price": 2.5, "cache": {"read": 0.25}}
+                    ]},
+                    "output": {"price": 15, "overrides": [
+                        {"when": {"context": {"gt": 272000}}, "price": 22.5},
+                        {"when": {"service_tier": {"equals": "flex"}}, "price": 7.5},
+                        {"when": {"service_tier": {"equals": "flex"}, "context": {"gt": 272000}}, "price": 11.25}
+                    ]}
+                }}
+            }))
+        }}
+    })
+    .to_string();
+    compare(&catalog);
 }
 
 #[test]
@@ -178,6 +317,38 @@ fn edge_cases_normalize_like_upstream() {
             "bad-tier": model("bad-tier", json!({"capabilities": {"tools": {"supported": true}, "reasoning": {"supported": false}, "service_tier": "flex"}})),
             "realtime": model("realtime", json!({"type": "realtime", "modalities": {"input": ["audio/pcm"], "output": ["audio/pcm"]},
                 "api": {"realtime": {"base_url": "wss://api.acme.test/v1", "sdk": {"opencodeai": "@opencode/ai/providers/acme/realtimes"}}}})),
+            // 2.4.3: embedding and transcription models, a realtime model with no API, effort and system update
+            // flags, and a service tier priced by overrides instead of a multiplier.
+            "embed": model("embed", json!({"type": "embedding", "modalities": {"input": ["text"], "output": ["embedding"]},
+                "api": {"embeddings": {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": "@opencode/ai/providers/openai-compatible/embeddings"}}}})),
+            "embed-no-entry": model("embed-no-entry", json!({"type": "embedding"})),
+            "transcribe": model("transcribe", json!({"type": "transcription", "modalities": {"input": ["audio/wav"], "output": ["text"]},
+                "api": {"chat-completions": {"base_url": "https://api.acme.test/v1", "sdk": {"aisdk": "@ai-sdk/openai-compatible"}},
+                    "transcriptions": {"base_url": "https://audio.acme.test/v1", "sdk": {"opencodeai": "@opencode/ai/protocols/openai-transcription"}}}})),
+            "transcribe-no-entry": model("transcribe-no-entry", json!({"type": "transcription"})),
+            "realtime-no-api": model("realtime-no-api", json!({"type": "realtime", "api": {}})),
+            "updates": model("updates", json!({"capabilities": {"tools": {"supported": true}, "reasoning": {"supported": true, "effort": ["low", "high"]}, "effort_updates": true, "system_updates": true},
+                "api": {"responses": {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": "@opencode/ai/providers/openai-compatible-responses"}, "capabilities": {"effort_updates": true, "system_updates": false}}}})),
+            "updates-model-only": model("updates-model-only", json!({"capabilities": {"tools": {"supported": true}, "reasoning": {"supported": false}, "effort_updates": true, "system_updates": true}})),
+            "tier-priced": model("tier-priced", json!({"capabilities": {"tools": {"supported": true}, "reasoning": {"supported": false}, "service_tier": ["flex", "priority"]},
+                "cost": {"text": {
+                    "input": {"price": 2, "cache": {"read": 0.2}, "overrides": [
+                        {"when": {"context": {"gt": 200000}}, "price": 4},
+                        {"when": {"service_tier": {"equals": "flex"}}, "price": 1, "cache": {"read": 0.1, "write": 1.25}},
+                        {"when": {"service_tier": {"equals": "flex"}, "context": {"gt": 200000}}, "price": 2.5},
+                        {"when": {"service_tier": {"equals": "priority"}, "context": {"gte": 200000}}, "price": 9}
+                    ]},
+                    "output": {"price": 8, "overrides": [
+                        {"when": {"context": {"gt": 200000}}, "price": 16},
+                        {"when": {"service_tier": {"equals": "flex"}}, "price": 4}
+                    ]}
+                }},
+                "experimental": {"modes": {"flex": {}, "priority": {}, "fast": {"service_tier": "priority"}}}})),
+            "tier-priced-per-image": model("tier-priced-per-image", json!({"cost": {"text": {
+                    "input": {"unit": "image", "price": 2, "overrides": [{"when": {"service_tier": {"equals": "flex"}}, "price": 1}]},
+                    "output": {"price": 8}
+                }},
+                "experimental": {"modes": {"flex": {}}}})),
             "unknown-entry": model("unknown-entry", json!({"api": {"x": {"sdk": {"opencodeai": "@opencode/ai/providers/acme/next"}}, "y": {"base_url": "https://y.test", "sdk": {"aisdk": "@ai-sdk/anthropic"}}}})),
         }},
         "vertex": {"id": "google-vertex", "name": "Vertex", "env": ["GOOGLE_VERTEX_PROJECT"], "models": {

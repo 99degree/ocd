@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 use futures::future::LocalBoxFuture;
 
-use crate::interp::callback::{apply_collection_callback, invoke, Callback};
+use crate::interp::callback::{apply_collection_callback, invoke_with, Callback};
 use crate::interp::coerce::{coerce_to_integer, coerce_to_string, to_primitive, with_primitives, Hint};
 use crate::interp::errors::{invalid_data, range_error, type_error, JsResult};
 use crate::interp::function::{
@@ -72,8 +72,8 @@ fn wrap_dense(rt: &Rt, items: Vec<Value>) -> Value {
 }
 
 /// `optNumber`: ToIntegerOrInfinity, keeping `undefined` absent.
-fn opt_number(value: &Value) -> Option<f64> {
-    if value.is_undefined() { None } else { Some(coerce_to_integer(value)) }
+fn opt_number(value: &Value) -> JsResult<Option<f64>> {
+    if value.is_undefined() { Ok(None) } else { coerce_to_integer(value).map(Some) }
 }
 
 /// A relative index clamped to `0..=len` (slice, fill, splice, copyWithin).
@@ -113,7 +113,7 @@ fn array_like_source(source: &Value) -> JsResult<(usize, Obj)> {
     if let Value::Object(o) = source
         && !o.is_promise()
     {
-        let length = coerce_to_integer(&get_str(o, "length")?).max(0.0);
+        let length = coerce_to_integer(&get_str(o, "length")?)?.max(0.0);
         check_array_length(length)?;
         return Ok((length as usize, o.clone()));
     }
@@ -209,17 +209,7 @@ fn merge_sort(
 /// Sorts a snapshot like `Array.prototype.sort` (see the module docs). Holes should be passed as `undefined`.
 pub async fn sort_array(rt: &Rt, target: Vec<Value>, comparator: &Value, name: &str, site: Site) -> JsResult<Vec<Value>> {
     if comparator.is_undefined() {
-        let mut keyed: Vec<(Option<JsStr>, Value)> = target
-            .into_iter()
-            .map(|v| (if v.is_undefined() { None } else { Some(coerce_to_string(&v)) }, v))
-            .collect();
-        keyed.sort_by(|a, b| match (&a.0, &b.0) {
-            (Some(x), Some(y)) => x.cmp(y),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        });
-        return Ok(keyed.into_iter().map(|(_, v)| v).collect());
+        return sort_default(rt, target, name, site).await;
     }
     let apply = Rc::new(apply_collection_callback(comparator, name)?);
     let defined: Vec<Value> = target.iter().filter(|v| !v.is_undefined()).cloned().collect();
@@ -227,6 +217,205 @@ pub async fn sort_array(rt: &Rt, target: Vec<Value>, comparator: &Value, name: &
     let mut sorted = merge_sort(rt.clone(), apply, defined, site).await?;
     sorted.extend(std::iter::repeat_n(Value::Undefined, undefined_count));
     Ok(sorted)
+}
+
+/// Whether a default sort refuses to order `value` (psychoscript 0.10.0): plain objects and class instances have no
+/// order of their own, while built-ins with a text form (arrays, Dates, RegExps, URLs, bytes, errors) sort by it.
+fn unsortable(value: &Value) -> bool {
+    let Value::Object(o) = value else { return false };
+    !matches!(
+        o.kind(),
+        ObjKind::Array(_)
+            | ObjKind::Date(_)
+            | ObjKind::RegExp(_)
+            | ObjKind::URL(_)
+            | ObjKind::URLSearchParams(_)
+            | ObjKind::Bytes(_)
+            | ObjKind::Error(..)
+    )
+}
+
+/// What a default sort compares an item by: numbers and BigInts by value when every item is one (a deliberate
+/// difference from JavaScript, whose `[10, 9, 1].sort()` is `[1, 10, 9]`), otherwise strings by UTF-16 code unit.
+enum SortKey {
+    Number(f64),
+    BigInt(Rc<num_bigint::BigInt>),
+    Text(JsStr),
+}
+
+fn compare_keys(a: &SortKey, b: &SortKey) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (a, b) {
+        (SortKey::Text(x), SortKey::Text(y)) => x.cmp(y),
+        // NaN sorts last, and -0 equals 0.
+        (SortKey::Number(x), SortKey::Number(y)) => match (x.is_nan(), y.is_nan()) {
+            (true, true) => Equal,
+            (true, false) => Greater,
+            (false, true) => Less,
+            _ => x.partial_cmp(y).unwrap_or(Equal),
+        },
+        (SortKey::BigInt(x), SortKey::BigInt(y)) => x.cmp(y),
+        (SortKey::BigInt(x), SortKey::Number(n)) => {
+            if n.is_nan() { Less } else { crate::bigint::compare_number(x, *n).unwrap_or(Equal) }
+        }
+        (SortKey::Number(n), SortKey::BigInt(x)) => {
+            if n.is_nan() { Greater } else { crate::bigint::compare_number(x, *n).map(|o| o.reverse()).unwrap_or(Equal) }
+        }
+        _ => Equal,
+    }
+}
+
+/// Whether `item` is an array whose text the built-in `toString` and `join` make: no `Symbol.toPrimitive`, and both
+/// methods are the built-ins.
+fn native_array(rt: &Rt, item: &Obj) -> bool {
+    if !item.is_array() {
+        return false;
+    }
+    let Some((to_string, join)) = rt.array_text.borrow().clone() else { return false };
+    let is = |key: &str, expected: &Obj| {
+        matches!(crate::object::lookup(item, &PropKey::str(key)), Some(crate::object::Slot::Data { value: Value::Object(f), .. }) if Obj::ptr_eq(&f, expected))
+    };
+    crate::object::lookup(item, &PropKey::Sym(crate::value::Sym::ToPrimitive)).is_none()
+        && is("toString", &to_string)
+        && is("join", &join)
+}
+
+/// An array's text as psychoscript 0.11.0 writes it natively (`Arr.toString`): one pass that counts toward the string
+/// limit as it goes, a nested array as one character, so that shared sub-arrays (whose text can be exponentially
+/// longer than the arrays) and chains of one-item arrays are refused early. `None` when an item needs program code.
+fn native_array_text(rt: &Rt, array: &Obj) -> Option<JsResult<JsStr>> {
+    fn write(rt: &Rt, array: &Obj, out: &mut Vec<u16>, length: &mut usize, depth: usize) -> Option<JsResult<()>> {
+        if depth > crate::interp::limits::MAX_CALL_DEPTH {
+            return None;
+        }
+        for (at, item) in items_of(array).into_iter().enumerate() {
+            if at > 0 {
+                out.push(b',' as u16);
+            }
+            let nested = match &item {
+                Some(Value::Object(o)) if native_array(rt, o) => Some(o.clone()),
+                Some(Value::Object(_)) | Some(Value::Tool(_)) => return None,
+                _ => None,
+            };
+            let text = match &item {
+                None | Some(Value::Undefined) | Some(Value::Null) | Some(Value::Object(_)) => JsStr::empty(),
+                Some(v) => coerce_to_string(v),
+            };
+            *length += usize::from(at > 0) + if nested.is_some() { 1 } else { text.units().len() };
+            if let Err(e) = check_string_length(*length) {
+                return Some(Err(e));
+            }
+            match nested {
+                Some(o) => match write(rt, &o, out, length, depth + 1)? {
+                    Ok(()) => {}
+                    Err(e) => return Some(Err(e)),
+                },
+                None => out.extend_from_slice(text.units()),
+            }
+        }
+        Some(Ok(()))
+    }
+    let mut out = Vec::new();
+    let mut length = 0;
+    Some(write(rt, array, &mut out, &mut length, 0)?.map(|()| JsStr::from_units(out)))
+}
+
+/// `join`'s separator and items as primitives, the arrays among them converted natively; `None` when any needs
+/// program code.
+fn native_items(rt: &Rt, values: &[Value]) -> Option<JsResult<Vec<Value>>> {
+    if !values.iter().any(|v| matches!(v, Value::Object(o) if o.is_array())) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(values.len());
+    for (i, value) in values.iter().enumerate() {
+        match value {
+            Value::Object(o) if i > 0 && native_array(rt, o) => match native_array_text(rt, o)? {
+                Ok(text) => out.push(Value::String(text)),
+                Err(e) => return Some(Err(e)),
+            },
+            Value::Object(_) | Value::Tool(_) => return None,
+            other => out.push(other.clone()),
+        }
+    }
+    Some(Ok(out))
+}
+
+/// At most how many characters a BigInt's decimal form has, sign included (psychoscript's `decimalLength`).
+fn decimal_length(n: &num_bigint::BigInt) -> usize {
+    let hex = n.bits().div_ceil(4).max(1) as f64;
+    (hex * 4.0 * std::f64::consts::LOG10_E * std::f64::consts::LN_2).floor() as usize + 2
+}
+
+/// The separator (first) and the items, joined (psychoscript 0.11.0 `joinText`): refused before any conversion when
+/// the result would be too long, as a BigInt's decimal form near the size limit takes long to make.
+fn join_text(primitives: &[Value]) -> JsResult<Value> {
+    let separator = coerce_to_string(&primitives[0]);
+    let items = &primitives[1..];
+    let estimate: usize = items
+        .iter()
+        .map(|item| {
+            separator.units().len()
+                + match item {
+                    Value::BigInt(n) => decimal_length(n),
+                    Value::String(s) => s.units().len(),
+                    _ => 0,
+                }
+        })
+        .sum();
+    check_string_length(estimate.saturating_sub(separator.units().len()))?;
+    let mut out: Vec<u16> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.extend_from_slice(separator.units());
+        }
+        out.extend_from_slice(coerce_to_string(item).units());
+        if out.len() > MAX_STRING_LENGTH {
+            check_string_length(out.len())?;
+        }
+    }
+    check_string_length(out.len())?;
+    Ok(Value::String(JsStr::from_units(out)))
+}
+
+/// `Array.prototype.sort` without a comparator (psychoscript 0.10.0): objects convert as `String()` would, in program
+/// code, then the items sort by [`SortKey`], undefined last.
+async fn sort_default(rt: &Rt, target: Vec<Value>, name: &str, site: Site) -> JsResult<Vec<Value>> {
+    if target.iter().any(unsortable) && target.iter().filter(|v| !v.is_undefined()).count() > 1 {
+        let method = if name.ends_with("toSorted") { "toSorted" } else { "sort" };
+        return Err(type_error(format!(
+            "{method} without a comparator needs numbers or strings; pass a comparator for objects, e.g. (a, b) => a.age - b.age"
+        )));
+    }
+    let mut primitives = Vec::with_capacity(target.len());
+    for item in &target {
+        // Built-ins around a host value (Dates, URLs, bytes) take their built-in text, as they always did.
+        primitives.push(match item {
+            Value::Object(o) if !o.is_wrapper() => to_primitive(rt, item, Hint::String, site).await?,
+            other => other.clone(),
+        });
+    }
+    let numeric = |v: &Value| matches!(v, Value::Number(_) | Value::BigInt(_));
+    let by_value = primitives.iter().any(numeric) && primitives.iter().all(|v| v.is_undefined() || numeric(v));
+    let mut keyed: Vec<(Option<SortKey>, Value)> = target
+        .into_iter()
+        .zip(primitives)
+        .map(|(item, primitive)| {
+            let key = match (&item, primitive) {
+                (Value::Undefined, _) => None,
+                (_, Value::Number(n)) if by_value => Some(SortKey::Number(n)),
+                (_, Value::BigInt(b)) if by_value => Some(SortKey::BigInt(b)),
+                (_, primitive) => Some(SortKey::Text(coerce_to_string(&primitive))),
+            };
+            (key, item)
+        })
+        .collect();
+    keyed.sort_by(|a, b| match (&a.0, &b.0) {
+        (Some(x), Some(y)) => compare_keys(x, y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    Ok(keyed.into_iter().map(|(_, v)| v).collect())
 }
 
 /// The JS `splice` on a plain list: relative start, clamped delete count.
@@ -269,6 +458,84 @@ fn construct_array(args: Vec<Value>, into: &Obj) -> JsResult<Value> {
     Ok(Value::Object(Obj::array_holes(into, vec![None; n as usize])))
 }
 
+/// A property of any value, read through a primitive's prototype (`items.length`, `items[0]`).
+fn read_property(rt: &Rt, value: &Value, key: &PropKey) -> JsResult<Value> {
+    match value {
+        Value::Object(o) => get(o, key),
+        Value::String(s) if matches!(key, PropKey::Str(k) if k.eq_str("length")) => Ok(Value::Number(s.len() as f64)),
+        Value::String(s) if matches!(key, PropKey::Str(k) if crate::object::parse_array_index(k).is_some_and(|i| i < s.len())) => {
+            let i = crate::object::parse_array_index(key.as_str().unwrap()).unwrap_or(0);
+            Ok(Value::String(s.slice(i, i + 1)))
+        }
+        other => match rt.builtins.primitive_prototype(other) {
+            Some(p) => crate::object::get_with_receiver(p, key, other),
+            None => Ok(Value::Undefined),
+        },
+    }
+}
+
+/// `Array.fromAsync(items, mapper, thisArg)` (2.4.3): each value of an async iterable, an iterable or an array-like
+/// is awaited, then mapped, and the mapped value awaited.
+async fn array_from_async(rt: &Rt, args: Vec<Value>, site: Site) -> JsResult<Value> {
+    let (items, mapper, this_arg) = (arg(&args, 0), arg(&args, 1), arg(&args, 2));
+    let apply = if mapper.is_undefined() { None } else { Some(apply_collection_callback(&mapper, "Array.fromAsync")?) };
+    if items.is_nullish() {
+        return Err(type_error("Array.fromAsync expects an iterable or array-like value."));
+    }
+    let map = |item: Value, index: usize| {
+        let apply = &apply;
+        let this_arg = this_arg.clone();
+        async move {
+            match apply {
+                None => Ok(item),
+                Some(apply) => {
+                    let mapped = apply(rt, vec![item, Value::Number(index as f64)], this_arg, site).await?;
+                    crate::interp::runner::await_value(rt, mapped, None).await
+                }
+            }
+        }
+    };
+    let mut result: Vec<Value> = Vec::new();
+    let builtin = iteration::builtin_cursor(rt, &items);
+    let custom = if builtin.is_none() { iteration::custom_iterator(rt, &items, None, true, site).await? } else { None };
+    if builtin.is_some() || custom.is_some() {
+        // `for await (const item of items)`: a synchronous iterator through CreateAsyncFromSyncIterator.
+        let iterator = match custom {
+            Some(c) if c.asynchronous => c,
+            other => iteration::async_from_sync(rt, builtin, other, None),
+        };
+        loop {
+            let step = iteration::next_iterator_result(rt, &iterator, None, site).await?;
+            if step.done {
+                break;
+            }
+            rt.interrupt.check()?;
+            match map(step.value, result.len()).await {
+                Ok(value) => {
+                    check_array_length((result.len() + 1) as f64)?;
+                    result.push(value);
+                }
+                Err(e) => {
+                    let _ = iteration::close_iterator(rt, &iterator, None, site).await;
+                    return Err(e);
+                }
+            }
+        }
+        return Ok(Value::Object(Obj::array(&rt.builtins.array, result)));
+    }
+    let length = read_property(rt, &items, &PropKey::str("length"))?;
+    let length = crate::interp::coerce::to_primitive_number(rt, &length, site).await?;
+    let length = if length.is_nan() { 0.0 } else { length.trunc().clamp(0.0, 9007199254740991.0) };
+    check_array_length(length)?;
+    for index in 0..length as usize {
+        rt.interrupt.check()?;
+        let item = read_property(rt, &items, &PropKey::Str(index_key(index)))?;
+        let item = crate::interp::runner::await_value(rt, item, None).await?;
+        result.push(map(item, index).await?);
+    }
+    Ok(Value::Object(Obj::array(&rt.builtins.array, result)))
+}
+
 pub fn array_global(rt: &Rt) -> Value {
     let b = &rt.builtins;
     let proto = b.array.clone();
@@ -300,8 +567,26 @@ pub fn array_global(rt: &Rt) -> Value {
                 };
                 NResult::future(array_from(rt.clone(), args, apply, site))
             }),
+            // 2.4.3: like psychoscript's prelude `async function`, the body runs now until it first awaits.
+            method("fromAsync", 1, |rt, site, _, args| {
+                let made = tri!(crate::interp::promises::capability(rt, None));
+                let promise = made.promise.clone();
+                let task_rt = rt.clone();
+                let task = async move {
+                    let completion = array_from_async(&task_rt, args, site)
+                        .await
+                        .map_err(|e| crate::interp::errors::locate(e, site.node));
+                    made.settle_with(&task_rt, completion);
+                };
+                rt.runner.spawn_async(Box::pin(task), &promise);
+                NResult::ok(Value::Object(promise))
+            }),
         ],
     );
+    // A prelude `async function` upstream, so `Object.prototype.toString` reports it as one.
+    if let Ok(Value::Object(from_async)) = get_str(&array, "fromAsync") {
+        rt.tags.borrow_mut().push((from_async, "AsyncFunction", false));
+    }
 
     let mut table: Vec<Method> = vec![
         method("join", 1, |rt, site, this, args| {
@@ -316,46 +601,34 @@ pub fn array_global(rt: &Rt) -> Value {
                 None | Some(Value::Undefined) | Some(Value::Null) => Value::String(JsStr::empty()),
                 Some(v) => v,
             }));
-            with_primitives(rt, site, vec![Hint::String], values, |primitives| {
-                let separator = coerce_to_string(&primitives[0]);
-                let mut out: Vec<u16> = Vec::new();
-                for (i, item) in primitives[1..].iter().enumerate() {
-                    if i > 0 {
-                        out.extend_from_slice(separator.units());
-                    }
-                    out.extend_from_slice(coerce_to_string(item).units());
-                    if out.len() > MAX_STRING_LENGTH {
-                        check_string_length(out.len())?;
-                    }
-                }
-                check_string_length(out.len())?;
-                Ok(Value::String(JsStr::from_units(out)))
-            })
+            // 2.4.5: nested arrays that still use the built-in `toString` and `join` convert natively, each counting
+            // toward the string limit as it is written, as psychoscript's do; anything needing program code converts
+            // as ToPrimitive does.
+            if let Some(converted) = native_items(rt, &values) {
+                return NResult::from(converted.and_then(|primitives| join_text(&primitives)));
+            }
+            with_primitives(rt, site, vec![Hint::String], values, |primitives| join_text(&primitives))
         }),
+        // 2.4.3: the receiver's own `join`, whatever the receiver; `[object Tag]` when it has none.
         method("toString", 0, |rt, site, this, _| {
-            let target = tri!(this_array(&this, "toString"));
-            let values: Vec<Value> = items_of(&target)
-                .into_iter()
-                .map(|item| match item {
-                    None | Some(Value::Undefined) | Some(Value::Null) => Value::String(JsStr::empty()),
-                    Some(v) => v,
-                })
-                .collect();
-            with_primitives(rt, site, vec![Hint::String], values, |primitives| {
-                let mut out: Vec<u16> = Vec::new();
-                for (i, item) in primitives.iter().enumerate() {
-                    if i > 0 {
-                        out.push(b',' as u16);
-                    }
-                    out.extend_from_slice(coerce_to_string(item).units());
-                }
-                Ok(Value::String(JsStr::from_units(out)))
-            })
+            let target = match &this {
+                Value::Object(o) => o.clone(),
+                other => match rt.builtins.primitive_prototype(other) {
+                    Some(p) => p.clone(),
+                    None => return NResult::err(type_error("Array.prototype.toString called on null or undefined.")),
+                },
+            };
+            let join = tri!(get(&target, &PropKey::str("join")));
+            if crate::interp::typeof_value(&join) != "function" {
+                return NResult::ok(Value::str(&format!("[object {}]", super::object::class_tag(rt, &this))));
+            }
+            let join = tri!(crate::interp::callback::apply_collection_callback(&join, "Array.prototype.toString"));
+            NResult::future(join(rt, Vec::new(), this, site))
         }),
         method("includes", 1, |_, _, this, args| {
             let target = tri!(this_array(&this, "includes"));
             let needle = arg(&args, 0);
-            let from = opt_number(&arg(&args, 1)).unwrap_or(0.0);
+            let from = tri!(opt_number(&arg(&args, 1))).unwrap_or(0.0);
             NResult::ok(read_items(&target, |items| {
                 let len = items.len();
                 if len == 0 || from == f64::INFINITY {
@@ -371,7 +644,7 @@ pub fn array_global(rt: &Rt) -> Value {
         method("indexOf", 1, |_, _, this, args| {
             let target = tri!(this_array(&this, "indexOf"));
             let needle = arg(&args, 0);
-            let from = opt_number(&arg(&args, 1)).unwrap_or(0.0);
+            let from = tri!(opt_number(&arg(&args, 1))).unwrap_or(0.0);
             NResult::ok(read_items(&target, |items| {
                 let len = items.len();
                 if len == 0 || from == f64::INFINITY {
@@ -392,7 +665,7 @@ pub fn array_global(rt: &Rt) -> Value {
             let target = tri!(this_array(&this, "lastIndexOf"));
             let needle = arg(&args, 0);
             // An explicit undefined is a fromIndex of 0, unlike omitting it.
-            let from = if args.len() < 2 { None } else { Some(opt_number(&arg(&args, 1)).unwrap_or(0.0)) };
+            let from = if args.len() < 2 { None } else { Some(tri!(opt_number(&arg(&args, 1))).unwrap_or(0.0)) };
             NResult::ok(read_items(&target, |items| {
                 let len = items.len();
                 if len == 0 {
@@ -420,7 +693,7 @@ pub fn array_global(rt: &Rt) -> Value {
         }),
         method("at", 1, |_, _, this, args| {
             let target = tri!(this_array(&this, "at"));
-            let n = opt_number(&arg(&args, 0)).unwrap_or(0.0);
+            let n = tri!(opt_number(&arg(&args, 0))).unwrap_or(0.0);
             NResult::ok(read_items(&target, |items| {
                 let len = items.len() as f64;
                 let k = if n >= 0.0 { n } else { len + n };
@@ -429,8 +702,8 @@ pub fn array_global(rt: &Rt) -> Value {
         }),
         method("slice", 2, |rt, _, this, args| {
             let target = tri!(this_array(&this, "slice"));
-            let start = opt_number(&arg(&args, 0));
-            let end = opt_number(&arg(&args, 1));
+            let start = tri!(opt_number(&arg(&args, 0)));
+            let end = tri!(opt_number(&arg(&args, 1)));
             let sliced = read_items(&target, |items| {
                 let len = items.len();
                 let from = relative(start.unwrap_or(0.0), len);
@@ -461,7 +734,7 @@ pub fn array_global(rt: &Rt) -> Value {
         }),
         method("flat", 0, |rt, _, this, args| {
             let target = tri!(this_array(&this, "flat"));
-            let depth = opt_number(&arg(&args, 0)).unwrap_or(1.0);
+            let depth = tri!(opt_number(&arg(&args, 0))).unwrap_or(1.0);
             let mut out = Vec::new();
             tri!(flatten(&items_of(&target), depth, &mut out));
             tri!(check_array_length(out.len() as f64));
@@ -523,7 +796,7 @@ pub fn array_global(rt: &Rt) -> Value {
         method("with", 2, |rt, _, this, args| {
             let target = tri!(this_array(&this, "with"));
             let mut copied = dense_of(&target);
-            let index = opt_number(&arg(&args, 0)).unwrap_or(0.0);
+            let index = tri!(opt_number(&arg(&args, 0))).unwrap_or(0.0);
             let len = copied.len() as f64;
             let resolved = if index < 0.0 { len + index } else { index };
             if resolved < 0.0 || resolved >= len {
@@ -572,12 +845,12 @@ pub fn array_global(rt: &Rt) -> Value {
         method("splice", 2, |rt, _, this, args| {
             let target = tri!(this_array(&this, "splice"));
             let length = target.array_len();
-            let start = opt_number(&arg(&args, 0)).unwrap_or(0.0);
+            let start = tri!(opt_number(&arg(&args, 0))).unwrap_or(0.0);
             let from = relative(start, length);
             let delete_count = if args.len() == 1 {
                 length - from
             } else {
-                opt_number(&arg(&args, 1)).unwrap_or(0.0).max(0.0).min((length - from) as f64) as usize
+                tri!(opt_number(&arg(&args, 1))).unwrap_or(0.0).max(0.0).min((length - from) as f64) as usize
             };
             let inserted: Vec<Value> = args.get(2..).map(|s| s.to_vec()).unwrap_or_default();
             for item in &inserted {
@@ -598,11 +871,11 @@ pub fn array_global(rt: &Rt) -> Value {
             if args.is_empty() {
                 return NResult::ok(wrap_dense(rt, copied));
             }
-            let start = opt_number(&arg(&args, 0)).unwrap_or(0.0);
+            let start = tri!(opt_number(&arg(&args, 0))).unwrap_or(0.0);
             if args.len() == 1 {
                 splice_list(&mut copied, start, None, Vec::new());
             } else {
-                let count = opt_number(&arg(&args, 1)).unwrap_or(0.0);
+                let count = tri!(opt_number(&arg(&args, 1))).unwrap_or(0.0);
                 splice_list(&mut copied, start, Some(count), args[2..].to_vec());
             }
             NResult::ok(wrap_dense(rt, copied))
@@ -612,8 +885,8 @@ pub fn array_global(rt: &Rt) -> Value {
             tri!(mutable(&target, None));
             let value = arg(&args, 0);
             tri!(reject_circular_insertion(&target, &value, "Array.fill result"));
-            let start = opt_number(&arg(&args, 1));
-            let end = opt_number(&arg(&args, 2));
+            let start = tri!(opt_number(&arg(&args, 1)));
+            let end = tri!(opt_number(&arg(&args, 2)));
             with_items(&target, |items| {
                 let len = items.len();
                 let from = relative(start.unwrap_or(0.0), len);
@@ -624,29 +897,71 @@ pub fn array_global(rt: &Rt) -> Value {
             });
             NResult::ok(Value::Object(target))
         }),
-        method("copyWithin", 2, |_, _, this, args| {
+        // psychoscript 0.11.0 follows the spec: `len` is read once, before an argument's `valueOf` can shrink the array,
+        // and after a shrink or over holes each index is read, written or deleted on its own.
+        method("copyWithin", 2, |rt, site, this, args| {
             let target = tri!(this_array(&this, "copyWithin"));
-            tri!(mutable(&target, None));
-            let to = opt_number(&arg(&args, 0)).unwrap_or(0.0);
-            let start = opt_number(&arg(&args, 1)).unwrap_or(0.0);
-            let end = opt_number(&arg(&args, 2));
-            with_items(&target, |items| {
-                let len = items.len();
-                let to = relative(to, len);
-                let from = relative(start, len);
-                let last = end.map(|e| relative(e, len)).unwrap_or(len);
-                let count = last.saturating_sub(from).min(len - to);
-                if count > 0 {
+            let len = target.array_len() as f64;
+            let values = vec![arg(&args, 0), arg(&args, 1), arg(&args, 2)];
+            with_primitives(rt, site, vec![Hint::Number; 3], values, move |p| {
+                mutable(&target, None)?;
+                let relative = |value: &Value, fallback: f64| -> JsResult<f64> {
+                    if value.is_undefined() {
+                        return Ok(fallback);
+                    }
+                    let at = coerce_to_integer(value)?;
+                    Ok(if at < 0.0 { (len + at).max(0.0) } else { at.min(len) })
+                };
+                let to = relative(&p[0], 0.0)?;
+                let from = relative(&p[1], 0.0)?;
+                let last = relative(&p[2], len)?;
+                if from >= last {
+                    return Ok(Value::Object(target));
+                }
+                let count = (last - from).min(len - to);
+                if count <= 0.0 {
+                    return Ok(Value::Object(target));
+                }
+                let (to, from, count) = (to as usize, from as usize, count as usize);
+                let fast = with_items(&target, |items| {
+                    if items.len() as f64 != len || items[from..from + count].iter().any(Option::is_none) {
+                        return false;
+                    }
                     let source: Vec<Option<Value>> = items[from..from + count].to_vec();
                     items[to..to + count].clone_from_slice(&source);
+                    true
+                });
+                if fast {
+                    return Ok(Value::Object(target));
                 }
-            });
-            NResult::ok(Value::Object(target))
+                let (mut source, mut destination, backwards) =
+                    if from < to && to < from + count { (from + count - 1, to + count - 1, true) } else { (from, to, false) };
+                for _ in 0..count {
+                    let source_key = PropKey::from(index_key(source));
+                    let destination_key = PropKey::from(index_key(destination));
+                    if crate::object::has(&target, &source_key) {
+                        let value = get(&target, &source_key)?;
+                        crate::object::set(&target, &destination_key, value)?;
+                    } else if !crate::object::remove(&target, &destination_key) {
+                        return Err(type_error(format!("Cannot delete property '{destination}'.")));
+                    }
+                    if backwards {
+                        source = source.wrapping_sub(1);
+                        destination = destination.wrapping_sub(1);
+                    } else {
+                        source += 1;
+                        destination += 1;
+                    }
+                }
+                Ok(Value::Object(target))
+            })
         }),
-        method("toLocaleString", 0, |rt, site, this, _| {
+        // 2.4.3: each element's `toLocaleString` gets the locales and options.
+        method("toLocaleString", 0, |rt, site, this, args| {
             let target = tri!(this_array(&this, "toLocaleString"));
             let values = dense_of(&target);
             let rt = rt.clone();
+            let passed = vec![arg(&args, 0), arg(&args, 1)];
             NResult::future(async move {
                 let mut out: Vec<u16> = Vec::new();
                 for (i, item) in values.iter().enumerate() {
@@ -656,8 +971,12 @@ pub fn array_global(rt: &Rt) -> Value {
                     if item.is_nullish() {
                         continue;
                     }
-                    let shown = invoke(&rt, item, "toLocaleString", "Array.prototype.toLocaleString", site).await?;
+                    let shown =
+                        invoke_with(&rt, item, "toLocaleString", "Array.prototype.toLocaleString", passed.clone(), site)
+                            .await?;
                     out.extend_from_slice(coerce_to_string(&shown).units());
+                    // 2.4.5: refused as it grows past the string limit.
+                    check_string_length(out.len())?;
                 }
                 Ok(Value::String(JsStr::from_units(out)))
             })
@@ -713,6 +1032,9 @@ pub fn array_global(rt: &Rt) -> Value {
         },
     ));
     methods(&b.function, &proto, table);
+    if let (Ok(Value::Object(to_string)), Ok(Value::Object(join))) = (get_str(&proto, "toString"), get_str(&proto, "join")) {
+        *rt.array_text.borrow_mut() = Some((to_string, join));
+    }
     let values = get(&proto, &PropKey::str("values")).unwrap_or_default();
     define(&proto, PropKey::Sym(Sym::Iterator), values, HIDDEN);
     Value::Object(array)

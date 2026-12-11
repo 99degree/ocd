@@ -101,20 +101,50 @@ pub struct ArrayData {
     pub elements: Attributes,
 }
 
+/// Memory that `ArrayBuffer`s, Uint8Arrays and DataViews share.
+pub type Memory = Rc<RefCell<Vec<u8>>>;
+
+/// The program's `ArrayBuffer` for one memory, made when first asked for (2.4.5, psychoscript 0.11.0): every view of
+/// the memory holds the same slot, so they all give the same `buffer`.
+pub type BufferSlot = Rc<RefCell<Option<Obj>>>;
+
 /// A `Uint8Array` view over a shared buffer (`subarray` shares bytes). `node` marks a Node `Buffer` (2.3.1, #64365):
 /// a Uint8Array whose text conversions default to UTF-8 and which crosses to the host as a Buffer.
 #[derive(Clone)]
 pub struct BytesData {
-    pub buffer: Rc<RefCell<Vec<u8>>>,
+    pub buffer: Memory,
     pub offset: usize,
     pub length: usize,
     pub node: bool,
+    /// The program `ArrayBuffer` of `buffer`, shared by every view of it.
+    pub array_buffer: BufferSlot,
 }
 
 impl BytesData {
     pub fn new(bytes: Vec<u8>) -> BytesData {
         let length = bytes.len();
-        BytesData { buffer: Rc::new(RefCell::new(bytes)), offset: 0, length, node: false }
+        BytesData {
+            buffer: Rc::new(RefCell::new(bytes)),
+            offset: 0,
+            length,
+            node: false,
+            array_buffer: Rc::new(RefCell::new(None)),
+        }
+    }
+    /// A view of `length` bytes from `offset` (in the memory) on the same memory, of this one's kind.
+    pub fn view(&self, offset: usize, length: usize) -> BytesData {
+        BytesData { offset, length, ..self.clone() }
+    }
+    /// A view of the memory an `ArrayBuffer` object holds: its `buffer` is that object.
+    pub fn over(buffer: &Obj, offset: usize, length: usize) -> Option<BytesData> {
+        let memory = buffer.array_buffer()?.clone();
+        Some(BytesData {
+            buffer: memory,
+            offset,
+            length,
+            node: false,
+            array_buffer: Rc::new(RefCell::new(Some(buffer.clone()))),
+        })
     }
     /// A Node `Buffer` of these bytes.
     pub fn node(bytes: Vec<u8>) -> BytesData {
@@ -193,6 +223,15 @@ impl MapData {
     }
 }
 
+/// A `DataView` (2.4.5): numbers of any width and byte order read and written on part of an ArrayBuffer's memory.
+pub struct DataViewData {
+    /// The `ArrayBuffer` object it views.
+    pub buffer: Obj,
+    pub memory: Memory,
+    pub offset: usize,
+    pub length: usize,
+}
+
 /// Weak collections: keys are program objects, held weakly.
 #[derive(Default)]
 pub struct WeakData {
@@ -242,6 +281,9 @@ pub enum ObjKind {
     Headers(RefCell<crate::stdlib::headers::HeadersData>),
     URL(crate::stdlib::url::UrlData),
     Bytes(BytesData),
+    /// An `ArrayBuffer` (2.4.5): fixed-length memory that views share, never detached or resized.
+    ArrayBuffer(Memory),
+    DataView(DataViewData),
 }
 
 pub struct ObjData {
@@ -295,6 +337,7 @@ fn clear_kind(kind: &ObjKind) -> Box<dyn std::any::Any> {
         ObjKind::Iterator(c) => Box::new(c.teardown()),
         ObjKind::URLSearchParams(p) => Box::new(p.teardown()),
         ObjKind::URL(u) => Box::new(u.teardown()),
+        ObjKind::Bytes(b) => Box::new(b.array_buffer.borrow_mut().take()),
         _ => Box::new(()),
     }
 }
@@ -355,7 +398,7 @@ impl Obj {
             ObjKind::Arguments => "Arguments",
             ObjKind::Promise(_) => "Promise",
             ObjKind::Generator(_) => "Generator",
-            ObjKind::Iterator(_) => "Iterator",
+            ObjKind::Iterator(cursor) => cursor.tag(),
             ObjKind::Date(_) => "Date",
             ObjKind::RegExp(_) => "RegExp",
             ObjKind::Map(_) => "Map",
@@ -366,6 +409,8 @@ impl Obj {
             ObjKind::Headers(_) => "Headers",
             ObjKind::URL(_) => "URL",
             ObjKind::Bytes(_) => "Uint8Array",
+            ObjKind::ArrayBuffer(_) => "ArrayBuffer",
+            ObjKind::DataView(_) => "DataView",
         }
     }
 
@@ -421,6 +466,8 @@ impl Obj {
                 | ObjKind::Headers(_)
                 | ObjKind::URL(_)
                 | ObjKind::Bytes(_)
+                | ObjKind::ArrayBuffer(_)
+                | ObjKind::DataView(_)
         )
     }
     pub fn array_data(&self) -> Option<&RefCell<ArrayData>> {
@@ -445,6 +492,29 @@ impl Obj {
     pub fn bytes(&self) -> Option<&BytesData> {
         match &self.0.kind {
             ObjKind::Bytes(b) => Some(b),
+            _ => None,
+        }
+    }
+    /// The memory an `ArrayBuffer` holds.
+    pub fn array_buffer(&self) -> Option<&Memory> {
+        match &self.0.kind {
+            ObjKind::ArrayBuffer(m) => Some(m),
+            _ => None,
+        }
+    }
+    pub fn data_view(&self) -> Option<&DataViewData> {
+        match &self.0.kind {
+            ObjKind::DataView(d) => Some(d),
+            _ => None,
+        }
+    }
+    /// The bytes an ArrayBuffer holds or a Uint8Array or DataView views, copied (upstream `binaryBytes`); `None` for
+    /// anything else.
+    pub fn binary_bytes(&self) -> Option<Vec<u8>> {
+        match &self.0.kind {
+            ObjKind::Bytes(b) => Some(b.to_vec()),
+            ObjKind::ArrayBuffer(m) => Some(m.borrow().clone()),
+            ObjKind::DataView(d) => Some(d.memory.borrow()[d.offset..d.offset + d.length].to_vec()),
             _ => None,
         }
     }
@@ -564,7 +634,7 @@ pub fn own(target: &Obj, key: &PropKey) -> Option<Slot> {
     target.0.props.borrow().get(key).cloned()
 }
 
-fn read(slot: Slot, receiver: &Value) -> JsResult<Value> {
+pub(crate) fn read(slot: Slot, receiver: &Value) -> JsResult<Value> {
     match slot {
         Slot::Data { value, .. } => Ok(value),
         Slot::Accessor { get, .. } => match get {
@@ -647,9 +717,10 @@ pub fn has_prototype(value: &Value, proto: &Obj) -> bool {
 
 /// Why [[Set]] refused: an accessor with only a getter, or a read-only property.
 pub fn failed_assignment(receiver: &Value, key: &PropKey) -> crate::interp::errors::Thrown {
+    // A primitive receiver's write is refused as read-only, whatever its prototype holds (psychoscript).
     let target = match receiver {
         Value::Object(o) => Some(o.clone()),
-        other => crate::interp::current_rt().and_then(|rt| rt.builtins.primitive_prototype(other).cloned()),
+        _ => None,
     };
     if let Some(Slot::Accessor { .. }) = target.and_then(|t| lookup(&t, key)) {
         return type_error(format!(
@@ -670,7 +741,7 @@ pub fn reject_addition(target: &Obj, key: &str) -> JsResult<()> {
 }
 
 /// ToNumber for writes into a Uint8Array and array `length` (no program-defined methods).
-fn number_for_write(value: &Value) -> f64 {
+fn number_for_write(value: &Value) -> JsResult<f64> {
     crate::interp::coerce::coerce_to_number(value)
 }
 
@@ -689,7 +760,7 @@ fn write_element(target: &Obj, key: &PropKey, value: &Value) -> JsResult<Option<
     match &target.0.kind {
         ObjKind::Bytes(b) => {
             if let Some(at) = parse_array_index_key(key) {
-                b.set(at, to_uint8(number_for_write(value)));
+                b.set(at, to_uint8(number_for_write(value)?));
                 return Ok(Some(true));
             }
             Ok(None)
@@ -715,7 +786,7 @@ fn write_element(target: &Obj, key: &PropKey, value: &Value) -> JsResult<Option<
             }
             let length = match value {
                 Value::Number(n) => *n,
-                other => number_for_write(other),
+                other => number_for_write(other)?,
             };
             if !(length.fract() == 0.0 && length.is_finite()) || length < 0.0 {
                 return Err(crate::interp::errors::range_error("Invalid array length"));
@@ -920,7 +991,7 @@ fn companion(
     let (g, st, call) = make();
     let label = match key {
         PropKey::Str(s) => s.to_rust(),
-        PropKey::Sym(sym) => format!("[{}]", sym.description().trim_start_matches("Symbol(").trim_end_matches(')')),
+        PropKey::Sym(sym) => format!("[{}]", sym.label()),
     };
     let name = format!("{} {label}", if getter { "get" } else { "set" });
     let f = crate::interp::function::native(
@@ -1108,7 +1179,7 @@ fn define_element(target: &Obj, at: usize, current: Option<Slot>, desc: &Descrip
     if current.is_none() || desc.value.is_some() {
         let value = desc.value.clone().unwrap_or_default();
         match &target.0.kind {
-            ObjKind::Bytes(b) => b.set(at, to_uint8(number_for_write(&value))),
+            ObjKind::Bytes(b) => b.set(at, to_uint8(number_for_write(&value)?)),
             ObjKind::Array(a) => {
                 if at >= crate::interp::limits::MAX_ARRAY_LENGTH {
                     return Err(crate::interp::errors::range_error("Invalid array length"));
@@ -1135,7 +1206,7 @@ fn define_length(target: &Obj, desc: &Descriptor) -> JsResult<bool> {
         return Err(type_error("Making an array's length read-only is not supported; use Object.freeze."));
     }
     if let Some(value) = &desc.value {
-        let length = number_for_write(value);
+        let length = number_for_write(value)?;
         if length != target.array_len() as f64
             && write_element(target, &PropKey::str("length"), &Value::Number(length))? == Some(false)
         {

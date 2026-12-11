@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use super::daemon::{CreateRun, Daemon, Placement, Run, ToolCall};
-use super::result::{ShellResult, Tail, Written, capture_start, capture_tail, capture_tail_of};
+use super::result::{ShellResult, Store};
 
 /// `Signal number → name`, as a process killed by it reports it.
 pub fn signal_name(signal: i32) -> String {
@@ -60,9 +60,8 @@ struct Active {
     file: PathBuf,
     size: AtomicU64,
     newlines: AtomicU64,
-    /// Byte offsets where the last two lines start, so a truncation notice can size a cut-off line. Updated with
-    /// `size` and `newlines` while the output file's lock is held.
-    line_starts: Mutex<[u64; 2]>,
+    /// Held while `size` and `newlines` change together, so a capture reads a matching pair.
+    counting: Mutex<()>,
     done: watch::Sender<Done>,
     deadline: watch::Sender<Option<tokio::time::Instant>>,
     /// A recorded stop (`Shell.stop`): the status the command ends with once it exits. Wakes the manager to kill it.
@@ -75,6 +74,21 @@ struct Active {
     /// The Job Object holding the command and everything it starts, which stops them all at once.
     #[cfg(windows)]
     job: Option<windows_job::Job>,
+    /// A command on a paired machine (`machines` on): its worker writes the output to a file there, which `file`
+    /// mirrors here.
+    remote: Option<Remote>,
+    /// `outputError`: why the output file stopped early.
+    error: Mutex<Option<String>>,
+    /// Why the command was killed when nothing of its own tells (its process was lost).
+    killed: Mutex<Option<String>>,
+}
+
+/// A command on a paired machine: the process its worker runs, and the output file the worker writes there.
+struct Remote {
+    machine: crate::environment::MachineEnv,
+    /// The output file on the machine.
+    path: String,
+    process: Arc<oc_machine::driver::Process>,
 }
 
 pub struct ShellService {
@@ -118,6 +132,14 @@ fn kill_group(pid: u32, signal: i32) {
 /// Job Object, which needs no helper process and also holds what the command was starting meanwhile, or with
 /// `taskkill` when the command has none.
 fn kill_tree(active: &Active) {
+    // A machine's command is stopped through its worker: SIGTERM, then SIGKILL after the same grace.
+    if let Some(remote) = &active.remote {
+        let process = remote.process.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { process.kill(None, Some(Duration::from_secs(3))).await });
+        }
+        return;
+    }
     #[cfg(windows)]
     if active.job.as_ref().is_some_and(|job| job.terminate()) {
         return;
@@ -253,7 +275,9 @@ impl ShellService {
         self.commands.lock().get(id).cloned().ok_or_else(|| NotFound { id: id.to_string() })
     }
 
-    fn remove_command(&self, id: &str) {
+    /// Forgets a command; `remove_file` deletes its output file too. Eviction keeps the file, since the model may still
+    /// read the path it was given; the age sweep deletes it later (2.4.5, #67666).
+    fn remove_command(&self, id: &str, remove_file: bool) {
         self.exit_order.lock().retain(|x| x != id);
         let Some(command) = self.commands.lock().remove(id) else { return };
         let _ = command.deadline.send(None);
@@ -273,7 +297,16 @@ impl ShellService {
                 false
             }
         });
-        let _ = std::fs::remove_file(&command.file);
+        if remove_file {
+            let _ = std::fs::remove_file(&command.file);
+            // Removing a machine's command deletes its output file there too.
+            if let Some(remote) = &command.remote
+                && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            {
+                let (driver, path) = (remote.machine.driver.clone(), remote.path.clone());
+                runtime.spawn(async move { driver.remove(&path).await });
+            }
+        }
         self.emit(ShellEvent::Deleted { id: id.to_string(), location: None });
     }
 
@@ -281,7 +314,7 @@ impl ShellService {
     /// daemon first (on a task of its own, so it completes whoever waits).
     pub fn remove(&self, id: &str) -> Result<(), NotFound> {
         match self.lookup(id).ok_or_else(|| NotFound { id: id.to_string() })? {
-            Command::Spawned(_) => self.remove_command(id),
+            Command::Spawned(_) => self.remove_command(id, true),
             Command::Daemon(place, _) => {
                 let id = id.to_string();
                 if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -429,15 +462,23 @@ impl ShellService {
         let capture = match self.lookup(&info.id) {
             None => None,
             Some(Command::Spawned(command)) => {
-                let written = Written {
-                    size: command.size.load(Ordering::SeqCst),
-                    newlines: command.newlines.load(Ordering::SeqCst),
-                    line_starts: *command.line_starts.lock(),
+                let (written, newlines) = {
+                    let _counting = command.counting.lock();
+                    (command.size.load(Ordering::SeqCst), command.newlines.load(Ordering::SeqCst))
                 };
-                // Read the byte before the window too, to tell whether the window starts on a line boundary.
-                let before = capture_start(written.size, max_bytes).saturating_sub(1);
-                let window = read_range(&command.file, before, written.size - before).unwrap_or_default();
-                Some(capture_tail(&window, written, max_lines, max_bytes, &info.file))
+                let file = command.file.clone();
+                let read = move |start: u64, length: u64| read_range(&file, start, length).unwrap_or_default();
+                let running = command.info.lock().status == ShellStatus::Running;
+                if command.remote.is_none() {
+                    let store = Store { written, newlines: Some(newlines), error: None, running, read: &read };
+                    Some(super::result::capture(&store, max_lines, max_bytes, &info.file))
+                } else {
+                    let error = command.error.lock().clone();
+                    let store = Store { written, newlines: Some(newlines), error, running, read: &read };
+                    let mut capture = super::result::capture(&store, max_lines, max_bytes, &info.file);
+                    capture.killed = command.killed.lock().clone();
+                    Some(capture)
+                }
             }
             Some(Command::Daemon(_, run)) => Some(daemon_capture(&run, &info.file, max_lines, max_bytes)),
         };
@@ -497,6 +538,16 @@ impl ShellService {
 
     /// Spawn a prepared invocation. Returns once the process is registered.
     pub async fn spawn(self: &Arc<Self>, invocation: &ShellInvocation, metadata: Metadata, project_id: &str) -> Result<ShellInfo, String> {
+        self.spawn_in(invocation, metadata, project_id, None).await
+    }
+
+    /// [`ShellService::spawn`], its output path prefixed with this server's environment (`local:/…`), for a command
+    /// started while the session's working directory is on a paired machine, so `read` finds the file here.
+    pub async fn spawn_prefixed(self: &Arc<Self>, invocation: &ShellInvocation, metadata: Metadata, project_id: &str, environment: &str) -> Result<ShellInfo, String> {
+        self.spawn_in(invocation, metadata, project_id, Some(environment)).await
+    }
+
+    async fn spawn_in(self: &Arc<Self>, invocation: &ShellInvocation, metadata: Metadata, project_id: &str, prefix: Option<&str>) -> Result<ShellInfo, String> {
         let id = oc_schema::id::shell();
         let dir = self.output_dir(project_id);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -530,7 +581,10 @@ impl ShellService {
             command: invocation.command.clone(),
             cwd: invocation.cwd.clone(),
             shell: invocation.shell.clone(),
-            file: file.to_string_lossy().into_owned(),
+            file: match prefix {
+                Some(environment) => oc_machine::path::format(environment, &file.to_string_lossy()),
+                None => file.to_string_lossy().into_owned(),
+            },
             pid,
             exit: None,
             signal: None,
@@ -545,7 +599,7 @@ impl ShellService {
             file: file.clone(),
             size: AtomicU64::new(0),
             newlines: AtomicU64::new(0),
-            line_starts: Mutex::new([0, 0]),
+            counting: Mutex::new(()),
             done,
             deadline,
             stop,
@@ -553,6 +607,9 @@ impl ShellService {
             pid,
             #[cfg(windows)]
             job,
+            remote: None,
+            error: Mutex::new(None),
+            killed: Mutex::new(None),
         });
         self.commands.lock().insert(id.clone(), active.clone());
         if invocation.timeout > 0 {
@@ -575,13 +632,10 @@ impl ShellService {
                             let chunk = &buffer[..n];
                             let mut file = out.lock();
                             let _ = file.write_all(chunk);
-                            let size = active.size.load(Ordering::SeqCst);
-                            let mut line_starts = active.line_starts.lock();
-                            for (index, _) in chunk.iter().enumerate().filter(|(_, b)| **b == b'\n') {
-                                active.newlines.fetch_add(1, Ordering::SeqCst);
-                                *line_starts = [line_starts[1], size + index as u64 + 1];
-                            }
-                            active.size.store(size + n as u64, Ordering::SeqCst);
+                            let _counting = active.counting.lock();
+                            let newlines = chunk.iter().filter(|b| **b == b'\n').count() as u64;
+                            active.newlines.fetch_add(newlines, Ordering::SeqCst);
+                            active.size.fetch_add(n as u64, Ordering::SeqCst);
                         }
                     }
                 }
@@ -676,11 +730,232 @@ impl ShellService {
                 order.iter().take(excess).cloned().collect()
             };
             for old in evict {
-                service.remove_command(&old);
+                service.remove_command(&old, false);
             }
         });
         self.emit(ShellEvent::Created { info: info.clone(), location: None });
         Ok(info)
+    }
+
+    /// Runs a prepared invocation on a paired machine (`machines` on): its worker writes the merged output to a file
+    /// there (`spawnToFile`), which this server mirrors into its own output directory for reads. `info.file` names the
+    /// machine's file, prefixed with the machine.
+    pub async fn spawn_remote(
+        self: &Arc<Self>,
+        invocation: &ShellInvocation,
+        metadata: Metadata,
+        project_id: &str,
+        machine: &crate::environment::MachineEnv,
+    ) -> Result<ShellInfo, String> {
+        let id = oc_schema::id::shell();
+        let home = machine.home().ok();
+        let storage = remote_storage_path(machine.rules().windows, home.as_deref(), &invocation.cwd, project_id, &id);
+        let dir = self.output_dir(project_id);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let file = dir.join(format!("{id}.out"));
+        let out = std::fs::File::create(&file).map_err(|e| e.to_string())?;
+        let mut argv = vec![invocation.shell.clone()];
+        argv.extend(super::select::args(&invocation.shell, &invocation.command));
+        let mut env: Vec<(String, String)> = invocation.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        env.sort();
+        let spawn = oc_machine::driver::Spawn {
+            argv,
+            cwd: invocation.cwd.clone(),
+            env,
+            stdin: false,
+            kill_signal: None,
+            output_file: Some(storage.clone()),
+        };
+        let process = Arc::new(machine.driver.spawn(spawn).await.map_err(|e| e.to_string())?);
+        self.sweep_remote(machine, &storage);
+        let info = ShellInfo {
+            id: id.clone(),
+            status: ShellStatus::Running,
+            command: invocation.command.clone(),
+            cwd: invocation.cwd.clone(),
+            shell: invocation.shell.clone(),
+            file: oc_machine::path::format(&machine.id, &storage),
+            pid: u32::try_from(process.pid).ok().filter(|pid| *pid > 0),
+            exit: None,
+            signal: None,
+            metadata,
+            time: ShellTime { started: crate::util::now_ms(), completed: None },
+        };
+        let (done, _) = watch::channel(None);
+        let (deadline, mut deadline_rx) = watch::channel(None);
+        let (stop, mut stop_rx) = watch::channel(None);
+        let active = Arc::new(Active {
+            info: Mutex::new(info.clone()),
+            file: file.clone(),
+            size: AtomicU64::new(0),
+            newlines: AtomicU64::new(0),
+            counting: Mutex::new(()),
+            done,
+            deadline,
+            stop,
+            ended: Mutex::new(None),
+            pid: None,
+            #[cfg(windows)]
+            job: None,
+            remote: Some(Remote { machine: machine.clone(), path: storage.clone(), process: process.clone() }),
+            error: Mutex::new(None),
+            killed: Mutex::new(None),
+        });
+        self.commands.lock().insert(id.clone(), active.clone());
+        if invocation.timeout > 0 {
+            let _ = active.deadline.send(Some(tokio::time::Instant::now() + Duration::from_millis(invocation.timeout)));
+        }
+
+        // Follows the machine's file into the local mirror while the command runs, then reads the rest once it exits.
+        let (exited_tx, exited_rx) = watch::channel(None::<u64>);
+        let mirror_task = {
+            let active = active.clone();
+            let machine = machine.clone();
+            let storage = storage.clone();
+            tokio::spawn(async move { mirror(active, machine, storage, out, exited_rx).await })
+        };
+
+        let service = Arc::downgrade(self);
+        let manager_active = active.clone();
+        tokio::spawn(async move {
+            let active = manager_active;
+            let exit = loop {
+                let deadline = *deadline_rx.borrow();
+                tokio::select! {
+                    exit = process.exit() => break exit,
+                    _ = async {
+                        match deadline {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        active.end(ShellStatus::Timeout);
+                        kill_tree(&active);
+                        let _ = active.deadline.send(None);
+                        break process.exit().await;
+                    }
+                    changed = stop_rx.changed() => {
+                        let reason = *stop_rx.borrow();
+                        if let (Ok(()), Some(_)) = (changed, reason) {
+                            kill_tree(&active);
+                            let _ = active.deadline.send(None);
+                            break process.exit().await;
+                        }
+                    }
+                    changed = deadline_rx.changed() => {
+                        if changed.is_err() {
+                            break process.exit().await;
+                        }
+                    }
+                }
+            };
+            match &exit {
+                Ok(exit) => {
+                    active.end(ShellStatus::Exited);
+                    if let Some(error) = exit.output_error.clone() {
+                        *active.error.lock() = Some(error);
+                    }
+                    let _ = exited_tx.send(Some(exit.bytes));
+                }
+                Err(error) => {
+                    // A process the machine lost ends killed, with what it wrote before.
+                    tracing::warn!(id = %active.info.lock().id, error = %error, "lost a shell command's process");
+                    active.end(ShellStatus::Killed);
+                    *active.killed.lock() = Some("Command was killed".into());
+                    let _ = exited_tx.send(Some(active.size.load(Ordering::SeqCst)));
+                }
+            }
+            let _ = mirror_task.await;
+            if let Ok(exit) = &exit
+                && let Some(lines) = exit.lines
+            {
+                let _counting = active.counting.lock();
+                active.newlines.store(lines, Ordering::SeqCst);
+            }
+            let snapshot = {
+                let mut info = active.info.lock();
+                if info.status == ShellStatus::Running {
+                    let (ended, completed) = active.ended.lock().unwrap_or((ShellStatus::Exited, crate::util::now_ms()));
+                    (info.status, info.time.completed) = (ended, Some(completed));
+                    if let Ok(exit) = &exit {
+                        info.exit = exit.code;
+                        if exit.code.is_none() {
+                            info.signal = exit.signal.clone();
+                        }
+                    }
+                }
+                info.clone()
+            };
+            if snapshot.status == ShellStatus::Running {
+                return;
+            }
+            active.done.send_if_modified(|done| {
+                if done.is_none() {
+                    *done = Some(Ok(snapshot.clone()));
+                    true
+                } else {
+                    false
+                }
+            });
+            let Some(service) = service.upgrade() else { return };
+            if !service.commands.lock().contains_key(&snapshot.id) {
+                return;
+            }
+            service.emit(ShellEvent::Exited { id: snapshot.id.clone(), exit: snapshot.exit, status: snapshot.status, location: None });
+            let evict: Vec<String> = {
+                let mut order = service.exit_order.lock();
+                order.push(snapshot.id.clone());
+                let excess = order.len().saturating_sub(EXITED_LIMIT);
+                order.iter().take(excess).cloned().collect()
+            };
+            for old in evict {
+                service.remove_command(&old, false);
+            }
+        });
+        self.emit(ShellEvent::Created { info: info.clone(), location: None });
+        Ok(info)
+    }
+
+    /// `scheduleRemoteSweep`: at most hourly per machine directory, deletes the expired output files there, keeping
+    /// the new command's and every known command's.
+    fn sweep_remote(&self, machine: &crate::environment::MachineEnv, storage: &str) {
+        let rules = machine.rules();
+        let dir = rules.dirname(storage);
+        let key = format!("{}\0{dir}", machine.id);
+        let now = crate::util::now_ms();
+        {
+            let mut swept = REMOTE_SWEEPS.lock();
+            if swept.get(&key).is_some_and(|at| now.saturating_sub(*at) < 3_600_000) {
+                return;
+            }
+            swept.insert(key, now);
+        }
+        let mut keep: std::collections::HashSet<String> = self.commands.lock().keys().map(|id| format!("{id}.out")).collect();
+        keep.insert(rules.basename(storage));
+        let driver = machine.driver.clone();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        runtime.spawn(async move {
+            let sweep = async {
+                let Ok(entries) = driver.list(&dir).await else { return };
+                let mut names: Vec<String> = entries
+                    .into_iter()
+                    .filter(|e| e.kind == oc_machine::wire::FileType::File && output_file_name(&e.name) && !keep.contains(&e.name))
+                    .map(|e| e.name)
+                    .collect();
+                names.sort();
+                names.truncate(250);
+                let cutoff = crate::util::now_ms().saturating_sub(RETENTION.as_millis() as u64) as f64;
+                for name in names {
+                    let file = rules.join(&dir, &name);
+                    let Ok(info) = driver.stat(&file).await else { continue };
+                    if info.kind != oc_machine::wire::FileType::File || info.mtime_ms >= cutoff {
+                        continue;
+                    }
+                    let _ = driver.remove(&file).await;
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(10), sweep).await;
+        });
     }
 
     /// Hourly sweep of `<data>/shell/*/sh_*.out` files older than 7 days.
@@ -740,13 +1015,13 @@ fn output_page(bytes: &[u8], offset: u64, start: u64, limit: u64, running: bool)
 /// A UTF-8 character crossing a byte offset: where it starts, and where it ends (none for a valid prefix at a live
 /// end of output).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Split {
-    start: usize,
-    end: Option<usize>,
+pub(super) struct Split {
+    pub(super) start: usize,
+    pub(super) end: Option<usize>,
 }
 
 /// `splitCharacter`: the character crossing `cut`, if a well-formed one does.
-fn split_character(bytes: &[u8], cut: usize, running: bool) -> Option<Split> {
+pub(super) fn split_character(bytes: &[u8], cut: usize, running: bool) -> Option<Split> {
     for start in (cut.saturating_sub(3)..cut).rev() {
         let lead = bytes[start];
         if lead & 0xc0 == 0x80 {
@@ -791,66 +1066,123 @@ fn resolve(directory: &str, cwd: &str) -> String {
     out.to_string_lossy().into_owned()
 }
 
+/// When each machine's output directory was last swept, by `machine\0dir`.
+static REMOTE_SWEEPS: std::sync::LazyLock<Mutex<HashMap<String, u64>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// `OUTPUT_FILE_PATTERN`: `sh_` and twelve hex digits, ending `.out`.
+fn output_file_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("sh_") else { return false };
+    rest.len() >= 12 + 4 && rest.as_bytes()[..12].iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && name.ends_with(".out")
+}
+
+/// `ShellCapture.remoteStoragePath`: where a machine's command writes its output. Under the home's cache on POSIX
+/// (project-scoped under `/tmp` without a home, or when it is `/`), the user's temp on Windows (the cwd's drive, or
+/// `C:\`, without a home).
+pub fn remote_storage_path(windows: bool, home: Option<&str>, cwd: &str, project_id: &str, id: &str) -> String {
+    let rules = oc_machine::path::Rules { windows };
+    let name = format!("{id}.out");
+    if windows {
+        if let Some(home) = home.filter(|h| !h.is_empty()) {
+            return rules.join(&rules.join(&rules.join(&rules.join(&rules.join(home, "AppData"), "Local"), "Temp"), "opencode-shell"), &name);
+        }
+        let root = rules.root(cwd);
+        let root = if root.len() > 2 { root } else { "C:\\".to_string() };
+        return rules.join(&rules.join(&root, &format!("opencode-shell-{project_id}")), &name);
+    }
+    match home.filter(|h| !h.is_empty() && *h != "/") {
+        Some(home) => rules.join(home, &format!(".cache/opencode/shell/{name}")),
+        None => format!("/tmp/opencode-shell-{project_id}/{name}"),
+    }
+}
+
+/// Copies a machine command's output file into its local mirror: new bytes as they appear while it runs, then all of
+/// them up to the size its exit reports. A read that keeps failing after the exit is recorded as the output error.
+async fn mirror(
+    active: Arc<Active>,
+    machine: crate::environment::MachineEnv,
+    storage: String,
+    out: std::fs::File,
+    mut exited: watch::Receiver<Option<u64>>,
+) {
+    use std::io::Write;
+    const CHUNK: u64 = 4 * 1024 * 1024;
+    const RETRIES: [u64; 4] = [100, 200, 400, 800];
+    let mut out = out;
+    let mut offset = 0u64;
+    let mut failures = 0usize;
+    loop {
+        let total = *exited.borrow();
+        if total.is_some_and(|total| offset >= total) {
+            break;
+        }
+        let length = total.map_or(CHUNK, |total| (total - offset).min(CHUNK));
+        match machine.driver.read(&storage, Some((offset, length))).await {
+            Ok((_, bytes)) if !bytes.is_empty() => {
+                failures = 0;
+                let _ = out.write_all(&bytes);
+                let _ = out.flush();
+                let _counting = active.counting.lock();
+                active.newlines.fetch_add(bytes.iter().filter(|b| **b == b'\n').count() as u64, Ordering::SeqCst);
+                active.size.fetch_add(bytes.len() as u64, Ordering::SeqCst);
+                offset += bytes.len() as u64;
+                continue;
+            }
+            Ok(_) => {
+                // Nothing new although the exit counted more: the machine may not have the last bytes in the file yet,
+                // so the read is tried again a few times before the file is taken as shorter than it said.
+                if total.is_some() {
+                    if failures < RETRIES.len() {
+                        tokio::time::sleep(Duration::from_millis(RETRIES[failures])).await;
+                        failures += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            Err(error) => {
+                if total.is_some() {
+                    let retry = error.is_transient() && failures < RETRIES.len();
+                    if !retry {
+                        let mut recorded = active.error.lock();
+                        if recorded.is_none() {
+                            *recorded = Some(match &error {
+                                oc_machine::driver::FileError::NotFound { .. } => "output file not found".into(),
+                                oc_machine::driver::FileError::WrongKind { .. } => "output path is not a file".into(),
+                                oc_machine::driver::FileError::Failed { cause: Some(cause), .. } => cause.to_string(),
+                                other => other.to_string(),
+                            });
+                        }
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(RETRIES[failures])).await;
+                    failures += 1;
+                    continue;
+                }
+            }
+        }
+        // Wait a little for more output, or for the exit.
+        let _ = tokio::time::timeout(Duration::from_millis(150), exited.changed()).await;
+    }
+}
+
 fn file_size(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-/// `countNewlines`: only for a command whose exit report is missing (still running, or lost with the daemon). Gives
-/// up on files over [`super::daemon::COUNT_NEWLINES_LIMIT`].
-fn count_newlines(path: &Path, size: u64) -> Option<u64> {
-    if size == 0 {
-        return Some(0);
-    }
-    if size > super::daemon::COUNT_NEWLINES_LIMIT {
-        return None;
-    }
-    let bytes = read_range(path, 0, size).unwrap_or_default();
-    Some(bytes.iter().filter(|b| **b == b'\n').count() as u64)
-}
-
-/// `lineStartsOf`: where the last two lines start, read back from the end; a start further back than the scan limit
-/// is unknown.
-fn line_starts_of(path: &Path, size: u64) -> [Option<u64>; 2] {
-    let mut starts: Vec<u64> = Vec::new();
-    let mut end = size;
-    let floor = size.saturating_sub(super::result::LINE_START_SCAN_LIMIT);
-    while end > floor && starts.len() < 2 {
-        let from = floor.max(end.saturating_sub(65536));
-        let chunk = read_range(path, from, end - from).unwrap_or_default();
-        for index in (0..chunk.len()).rev() {
-            if starts.len() >= 2 {
-                break;
-            }
-            if chunk[index] == b'\n' {
-                starts.push(from + index as u64 + 1);
-            }
-        }
-        if chunk.is_empty() {
-            break;
-        }
-        end = from;
-    }
-    let unknown = if floor > 0 { None } else { Some(0) };
-    [starts.get(1).copied().or(unknown), starts.first().copied().or(unknown)]
-}
-
-/// The bounded tail of a daemon command's file: the daemon's line count when it reported one, the file's size, and
-/// why it was killed when nothing of its own tells.
+/// The capture of a daemon command's file: the daemon's line count when it reported one, the file's size, and why it
+/// was killed when nothing of its own tells.
 fn daemon_capture(run: &Run, file: &str, max_lines: usize, max_bytes: usize) -> super::result::Capture {
-    let path = Path::new(file);
-    let size = file_size(path);
-    let before = capture_start(size, max_bytes).saturating_sub(1);
-    let window = read_range(path, before, size - before).unwrap_or_default();
-    let newlines = run.output_lines().or_else(|| count_newlines(path, size));
-    let start = capture_start(size, max_bytes);
-    let partial = start > 0 && window.first() != Some(&b'\n');
-    // Only a single cut-off line needs the line starts.
-    let page = &window[1.min(window.len())..];
-    let newlines_in_page = page.iter().filter(|b| **b == b'\n').count();
-    let single = newlines_in_page == 0 || (newlines_in_page == 1 && page.ends_with(b"\n"));
-    let line_starts = if partial && single { line_starts_of(path, size) } else { [None, None] };
-    let tail = Tail { size, newlines, line_starts, stopped_early: run.output_error() };
-    let mut capture = capture_tail_of(&window, &tail, max_lines, max_bytes, file);
+    let path = PathBuf::from(file);
+    let written = file_size(&path);
+    let read = move |start: u64, length: u64| read_range(&path, start, length).unwrap_or_default();
+    let store = Store {
+        written,
+        newlines: run.output_lines(),
+        error: run.output_error(),
+        running: run.info().status == ShellStatus::Running,
+        read: &read,
+    };
+    let mut capture = super::result::capture(&store, max_lines, max_bytes, file);
     capture.killed = run.killed();
     capture
 }
@@ -915,6 +1247,21 @@ mod page_tests {
 mod tests {
     use super::*;
 
+    /// `remoteStoragePath`: under the machine's own home, else a folder named for the project.
+    #[test]
+    fn a_machine_command_writes_its_output_under_the_machine_home() {
+        let id = "sh_0123456789ab";
+        assert_eq!(remote_storage_path(false, Some("/home/me"), "/work", "prj", id), "/home/me/.cache/opencode/shell/sh_0123456789ab.out");
+        assert_eq!(remote_storage_path(false, None, "/work", "prj", id), "/tmp/opencode-shell-prj/sh_0123456789ab.out");
+        assert_eq!(remote_storage_path(false, Some("/"), "/work", "prj", id), "/tmp/opencode-shell-prj/sh_0123456789ab.out");
+        assert_eq!(
+            remote_storage_path(true, Some("C:\\Users\\me"), "D:\\work", "prj", id),
+            "C:\\Users\\me\\AppData\\Local\\Temp\\opencode-shell\\sh_0123456789ab.out"
+        );
+        assert_eq!(remote_storage_path(true, None, "D:\\work", "prj", id), "D:\\opencode-shell-prj\\sh_0123456789ab.out");
+        assert_eq!(remote_storage_path(true, None, "work", "prj", id), "C:\\opencode-shell-prj\\sh_0123456789ab.out");
+    }
+
     fn invocation(command: &str, cwd: &Path, timeout: u64) -> ShellInvocation {
         ShellInvocation {
             command: command.into(),
@@ -973,12 +1320,32 @@ mod tests {
         std::fs::write(dir.path().join("line.txt"), format!("head\n{}", "x".repeat(200 * 1024))).unwrap();
         let info = service.spawn(&invocation("cat long.txt", dir.path(), 0), Metadata::new(), "p").await.unwrap();
         let capture = service.result(&info, 2000, 51200).await.capture.unwrap();
-        assert!(capture.output.starts_with("7xxx"));
-        assert!(capture.output.contains(&format!("{}\n\n[showing lines 7-10 of 10; full output saved to ", lines[9])));
+        // 2.4.5 (#67159): the start and the end, around a note on what was cut.
+        assert!(capture.output.starts_with(&format!("{}\n{}\n\n[lines 3-8 of 10 cut (60 KB); full output saved to ", lines[0], lines[1])));
+        assert!(capture.output.ends_with(&format!("]\n\n{}\n{}", lines[8], lines[9])));
         let info = service.spawn(&invocation("cat line.txt 1>&2", dir.path(), 0), Metadata::new(), "p").await.unwrap();
         let capture = service.result(&info, 2000, 51200).await.capture.unwrap();
-        assert!(capture.output.starts_with(&format!("{}\n\n", "x".repeat(51200))));
-        assert!(capture.output.contains("[showing the last 50 KB of line 2 (200 KB); full output saved to "));
+        assert!(capture.output.starts_with(&format!("head\n{}\n\n[part of line 2 of 2 cut (150 KB); ", "x".repeat(51200 / 2 - 5))));
+        assert!(capture.output.ends_with(&format!("]\n\n{}", "x".repeat(51200 / 2))));
+        // An evicted command keeps its output file (2.4.5, #67666); an explicit remove deletes it.
+        let first = service.spawn(&invocation("echo first", dir.path(), 0), Metadata::new(), "p").await.unwrap();
+        service.wait(&first.id).await.unwrap();
+        let mut last = first.clone();
+        for index in 0..EXITED_LIMIT {
+            let info = service.spawn(&invocation(&format!("echo {index}"), dir.path(), 0), Metadata::new(), "p").await.unwrap();
+            service.wait(&info.id).await.unwrap();
+            last = info;
+        }
+        for _ in 0..200 {
+            if service.get(&first.id).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(service.get(&first.id).is_err());
+        assert!(Path::new(&first.file).exists());
+        service.remove(&last.id).unwrap();
+        assert!(!Path::new(&last.file).exists());
     }
 
     /// shell.test.ts "passes an unmatched zsh glob through to the command" (#62141).

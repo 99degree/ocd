@@ -118,6 +118,7 @@ async fn open_with(
         credentials: None,
         elicitation,
         pool: Some(pool.clone()),
+        ..Default::default()
     });
     let events: Arc<Mutex<Vec<McpEvent>>> = Arc::default();
     let seen = events.clone();
@@ -167,6 +168,97 @@ async fn shares_one_connection_and_one_tool_list_between_locations() {
     assert_eq!(server.fake.state.lock().tool_calls.len(), 2);
     // A shared connection declares no roots.
     assert_eq!(server.fake.state.lock().capabilities.as_ref().and_then(|c| c.get("roots")), None);
+    a.manager.shutdown().await;
+    b.manager.shutdown().await;
+}
+
+/// `reports needs_auth in every Location when a shared connection's credential is refused` (#66923).
+#[tokio::test]
+async fn reports_needs_auth_in_every_location_when_a_shared_connections_credential_is_refused() {
+    let server = modern::serve_http(Options::default()).await;
+    let pool = McpPool::new();
+    let (_root, d0, d1) = directories();
+    // OAuth is on and there is no credential, so a 401 can only end in a new login.
+    let config = remote(&server.url, json!({"oauth": {}}));
+    let a = open("resources", config.clone(), &pool, &d0).await;
+    let b = open("resources", config, &pool, &d1).await;
+    a.manager.call_tool("resources", "echo", None, None).await.unwrap();
+    assert_eq!(server.fake.state.lock().tool_lists, 1);
+    *server.refuse.lock() = Some(401);
+    a.manager.call_tool("resources", "echo", None, None).await.unwrap_err();
+    for location in [&a, &b] {
+        until("needs_auth", || matches!(location.status("resources"), Some(Status::NeedsAuth { .. }))).await;
+    }
+    assert_eq!(pool.open_slots(), 0);
+    a.manager.shutdown().await;
+    b.manager.shutdown().await;
+}
+
+/// Two Locations sharing a connection to a server with MCP Events, and `a` following an event type on it.
+async fn shared_events() -> (modern::Http, McpPool, tempfile::TempDir, Location, Location, modern::OpenStream) {
+    let server = modern::serve_http(Options { events: true, ..Default::default() }).await;
+    let pool = McpPool::new();
+    let (root, d0, d1) = directories();
+    let a = open("fixture", remote(&server.url, json!({})), &pool, &d0).await;
+    let b = open("fixture", remote(&server.url, json!({})), &pool, &d1).await;
+    assert_eq!(server.fake.state.lock().tool_lists, 1);
+    a.manager.subscribe_events("fixture", "job.finished", None, None).await.unwrap();
+    let stream = server.next_stream().await;
+    stream.notify("active", json!({"cursor": null, "heartbeatMs": 30_000}));
+    until("subscription active", || {
+        a.manager.event_subscriptions().iter().any(|s| s.status == oc_mcp::manager::SubscriptionStatus::Active)
+    })
+    .await;
+    (server, pool, root, a, b, stream)
+}
+
+fn subscription_ended(location: &Location) -> bool {
+    location
+        .manager
+        .event_subscriptions()
+        .iter()
+        .any(|s| matches!(s.status, oc_mcp::manager::SubscriptionStatus::Ended { .. }))
+}
+
+/// `ends a Location's event subscription on disconnect while another Location holds the shared connection` (#67164).
+#[tokio::test]
+async fn ends_a_locations_event_subscription_on_disconnect_while_another_holds_the_shared_connection() {
+    let (server, pool, _root, a, b, stream) = shared_events().await;
+    a.manager.disconnect("fixture").await.unwrap();
+    stream.aborted().await;
+    until("subscription ended", || subscription_ended(&a)).await;
+    assert_eq!(pool.open_slots(), 1);
+    b.manager.call_tool("fixture", "echo", None, None).await.unwrap();
+    // No stream was opened again, and b still holds the shared connection.
+    assert_eq!(server.fake.state.lock().streams.len(), 1);
+    a.manager.shutdown().await;
+    b.manager.shutdown().await;
+}
+
+/// `moves a Location's event subscription on URL replacement while another Location holds the shared connection`
+/// (#67164).
+#[tokio::test]
+async fn moves_a_locations_event_subscription_on_url_replacement_while_another_holds_the_shared_connection() {
+    let (first, _pool, _root, a, b, stream) = shared_events().await;
+    let second = modern::serve_http(Options { events: true, ..Default::default() }).await;
+    a.manager.add("fixture", remote(&second.url, json!({}))).await;
+    a.manager.wait_ready("fixture").await.unwrap();
+    stream.aborted().await;
+    second.next_stream().await;
+    assert_eq!(first.fake.state.lock().streams.len(), 1);
+    b.manager.call_tool("fixture", "echo", None, None).await.unwrap();
+    a.manager.shutdown().await;
+    b.manager.shutdown().await;
+}
+
+/// `ends a Location's event subscription on remove while another Location holds the shared connection` (#67164).
+#[tokio::test]
+async fn ends_a_locations_event_subscription_on_remove_while_another_holds_the_shared_connection() {
+    let (_server, _pool, _root, a, b, stream) = shared_events().await;
+    a.manager.remove("fixture").await.unwrap();
+    stream.aborted().await;
+    until("subscription ended", || subscription_ended(&a)).await;
+    b.manager.call_tool("fixture", "echo", None, None).await.unwrap();
     a.manager.shutdown().await;
     b.manager.shutdown().await;
 }
@@ -236,13 +328,19 @@ async fn connects_on_its_own_when_a_server_refuses_the_pooled_handshake() {
 /// A server that is down, or that refuses this client, would refuse a private connection too.
 #[tokio::test]
 async fn keeps_pooling_a_server_that_was_down_or_refused_when_first_tried() {
-    for (code, attempts, name) in [(503u16, 3usize, "down-503"), (401, 1, "down-401"), (403, 1, "down-403")] {
+    // Each of a 503's three attempts sends the probe, then the legacy handshake its 5xx falls back to (2.4.3).
+    for (code, attempts, name) in [(503u16, 6usize, "down-503"), (401, 1, "down-401"), (403, 1, "down-403")] {
         let server = modern::serve_http(Options::default()).await;
         *server.refuse.lock() = Some(code);
         let pool = McpPool::new();
         let (_root, d0, d1) = directories();
         let a = open(name, remote(&server.url, json!({})), &pool, &d0).await;
-        assert!(matches!(a.status(name), Some(Status::Failed { .. })), "{code}: {:?}", a.status(name));
+        // A 401 at the probe needs a login (2.4.5); the others fail.
+        let refused = match code {
+            401 => matches!(a.status(name), Some(Status::NeedsAuth { .. })),
+            _ => matches!(a.status(name), Some(Status::Failed { .. })),
+        };
+        assert!(refused, "{code}: {:?}", a.status(name));
         // The startup retries transient failures, and nothing tries a private connection afterwards.
         assert_eq!(*server.refused.lock(), attempts, "{code}");
         assert_eq!(ignored(name), Vec::<String>::new());
@@ -416,9 +514,9 @@ async fn asks_every_holder_about_an_elicitation_no_request_claims_and_takes_the_
     impl LinkEvents for Quiet {
         async fn connecting(&self) {}
         async fn connected(&self) {}
-        async fn failed(&self, _: Status, _: bool) {}
+        async fn failed(&self, _: Status, _: Option<oc_mcp::Refusal>) {}
         async fn settled(&self) {}
-        async fn closed(&self, _: String) {}
+        async fn closed(&self, _: Status, _: Option<oc_mcp::link::Snapshot>) {}
         async fn changed(&self, _: oc_mcp::link::Kind) {}
     }
     let server = modern::serve_http(Options::default()).await;
@@ -426,7 +524,7 @@ async fn asks_every_holder_about_an_elicitation_no_request_claims_and_takes_the_
     let (_root, d0, d1) = directories();
     let config: ServerConfig =
         serde_json::from_value(json!({"type": "remote", "url": server.url, "oauth": false, "protocol": "2026-07-28"})).unwrap();
-    let key = oc_mcp::pool::key(&oc_mcp::pool::KeyInput { config: &config, cwd: None, credential: None, client_info: None });
+    let key = oc_mcp::pool::key(&oc_mcp::pool::KeyInput { config: &config, cwd: None, credential: None, client_info: None, skills: false });
     // Each holder knows the server by its own name; the connection carries the first one's.
     let holder = |directory: &Path, name: &str, handler: Arc<Recorder>| {
         let key = key.clone();
@@ -436,6 +534,7 @@ async fn asks_every_holder_about_an_elicitation_no_request_claims_and_takes_the_
                 config: config.clone(),
                 directory: directory.to_path_buf(),
                 shared: false,
+                skills: false,
                 client_info: ClientInfo::default(),
                 auth_provider: oc_mcp::link::no_auth(),
                 elicitation: Some(handler),
@@ -559,4 +658,90 @@ async fn shares_one_local_process_fails_every_holder_when_it_dies_and_closes_it_
     b.manager.call_tool("process", "echo", None, None).await.unwrap();
     b.manager.shutdown().await;
     until("the process to exit", || !alive(second)).await;
+}
+
+/// Kills the processes whose ids a fixture wrote to `pids` (POSIX `kill -9`).
+#[cfg(unix)]
+fn kill(pids: &Path) {
+    for pid in lines(pids) {
+        std::process::Command::new("kill").args(["-9", &pid]).status().unwrap();
+    }
+}
+
+/// #67913: a shared connection empties its catalogs when its process dies, so each Location keeps what the drop
+/// snapshot listed, instructions included, even one that never read its tools before.
+#[cfg(unix)]
+#[tokio::test]
+async fn retains_tools_and_instructions_from_a_shared_pool_snapshot() {
+    let (root, d0, d1) = directories();
+    let pids = root.path().join("pids");
+    let config = local(&[("FAKE_PID_FILE", &pids.display().to_string()), ("FAKE_INSTRUCTIONS", "Use the shared fixture.")], Some(&d0));
+    let pool = McpPool::new();
+    let a = open("fixture", config.clone(), &pool, &d0).await;
+    let b = open("fixture", config, &pool, &d1).await;
+    for place in [&a, &b] {
+        assert_eq!(place.status("fixture"), Some(Status::Connected));
+    }
+    let instructions = a.manager.instructions();
+    assert_eq!(instructions, [("fixture".to_string(), "Use the shared fixture.".to_string())]);
+    assert_eq!(lines(&pids).len(), 1);
+
+    kill(&pids);
+    for place in [&a, &b] {
+        until("the pooled drop", || matches!(place.status("fixture"), Some(Status::Failed { .. }))).await;
+    }
+    for place in [&a, &b] {
+        assert!(!place.manager.tools().is_empty());
+        assert_eq!(place.manager.instructions(), instructions);
+    }
+    a.manager.shutdown().await;
+    b.manager.shutdown().await;
+}
+
+/// An event subscription revives a dropped server when it opens (2.4.5).
+#[cfg(unix)]
+#[tokio::test]
+async fn event_subscriptions_revive_a_dropped_server_when_they_open() {
+    let (root, d0, _) = directories();
+    let pids = root.path().join("pids");
+    let mut config = local(&[("FAKE_PID_FILE", &pids.display().to_string()), ("FAKE_EVENTS", "1")], Some(&d0));
+    if let ServerConfig::Local(local) = &mut config {
+        local.pool = None;
+    }
+    let place = open("fixture", config, &McpPool::new(), &d0).await;
+    assert_eq!(place.status("fixture"), Some(Status::Connected));
+    kill(&pids);
+    until("the dropped connection", || matches!(place.status("fixture"), Some(Status::Failed { .. }))).await;
+
+    place.manager.subscribe_events("fixture", "job.finished", None, None).await.unwrap();
+    until("the revived connection", || place.status("fixture") == Some(Status::Connected)).await;
+    assert_eq!(lines(&pids).len(), 2);
+    place.manager.shutdown().await;
+}
+
+/// #67901: the `subscriptions/listen` a modern connection holds for list changes is reopened after the server ends it,
+/// each list is read again to catch changes missed meanwhile, and later changes still arrive.
+#[tokio::test]
+async fn reopens_a_list_change_listen_the_server_ended_and_keeps_delivering_tool_list_changes() {
+    let server = modern::serve_http(Options { list_changed: true, ..Default::default() }).await;
+    let (_root, d0, _) = directories();
+    let manager = McpManager::new(ManagerOptions { directory: d0.clone(), ..Default::default() });
+    let mut config = remote(&server.url, json!({}));
+    if let ServerConfig::Remote(remote) = &mut config {
+        remote.pool = None;
+    }
+    manager.set_servers(IndexMap::from([("fixture".to_string(), config)])).await;
+    manager.wait_ready("fixture").await.unwrap();
+    assert_eq!(manager.status("fixture"), Some(Status::Connected));
+    until("the listen", || server.listening() == 1).await;
+    let lists = server.fake.state.lock().tool_lists;
+
+    server.close_listens();
+    until("the reopened listen", || server.listening() == 1).await;
+    until("the relist", || server.fake.state.lock().tool_lists == lists + 1).await;
+
+    server.send_tool_list_changed();
+    until("the announced change", || server.fake.state.lock().tool_lists == lists + 2).await;
+    assert_eq!(server.listening(), 1);
+    manager.shutdown().await;
 }

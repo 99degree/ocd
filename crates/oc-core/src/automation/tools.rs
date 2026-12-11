@@ -42,6 +42,20 @@ const KINDS: [Kind; 5] = [Kind::Create, Kind::List, Kind::Pause, Kind::Resume, K
 /// The tools' namespace.
 pub const NAMESPACE: &str = "automation";
 
+/// `registry` as a session in `location` sees it: automations target the server location, not a workspace sandbox,
+/// so a session in a workspace environment gets none of their tools (2.4.5, #67211). The `/automation` command is
+/// left out the same way.
+pub fn confine(mut registry: oc_tools::registry::Registry, location: &oc_schema::types::LocationRef) -> oc_tools::registry::Registry {
+    if location.workspace_id.is_some() {
+        for (id, tool) in registry.list() {
+            if tool.options().namespace.as_deref() == Some(NAMESPACE) {
+                registry.remove(&id);
+            }
+        }
+    }
+    registry
+}
+
 /// `editor.namespace({ name: "automation", description })`
 pub fn namespace() -> Namespace {
     Namespace {
@@ -179,7 +193,10 @@ pub fn summary(view: &Value) -> String {
         let to = &action["to"];
         let target = match to.get("session").and_then(Value::as_str) {
             Some(session) => session.to_string(),
-            None => format!("subagent {}", s(to, "subagent")),
+            None => match to.get("model").and_then(Value::as_str) {
+                Some(model) => format!("subagent {} on {model}", s(to, "subagent")),
+                None => format!("subagent {}", s(to, "subagent")),
+            },
         };
         format!("prompt {target}: {}", Value::from(clip(&s(action, "prompt"))))
     } else if action["type"] == "shell" {
@@ -229,10 +246,7 @@ impl AutomationTool {
     /// `owned(id, sessionID)`: tools act only on automations in the calling session's project.
     async fn owned(&self, id: &str, session_id: &str) -> Result<(), AutomationError> {
         let session = self.caller(session_id).await?;
-        let info = self.automations.get(id).await?;
-        if info.get("projectID").and_then(Value::as_str) != Some(session.project_id.as_str()) {
-            return Err(AutomationError::NotFound(id.to_string()));
-        }
+        self.automations.get_in(id, Some(&session.project_id)).await?;
         Ok(())
     }
 
@@ -288,7 +302,8 @@ impl Tool for AutomationTool {
     }
 
     fn options(&self) -> ToolOptions {
-        ToolOptions::codemode(NAMESPACE)
+        // `list` is safe to repeat (2.4.5).
+        ToolOptions { idempotent: self.kind == Kind::List, ..ToolOptions::codemode(NAMESPACE) }
     }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {

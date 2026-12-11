@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -464,10 +465,19 @@ impl Prepared {
                 .find(|e| e.description.path == path_query || tool_expression(&e.description.path) == trimmed)
                 .copied()
         };
-        let ranked = match exact {
-            Some(e) => vec![e],
-            None => self.rank(&scoped, path_query),
-        };
+        // An exact match is the only result, whatever the offset (2.4.5, #67470).
+        if let Some(e) = exact {
+            return json!({
+                "items": [{
+                    "path": tool_expression(&e.description.path),
+                    "description": e.description.description,
+                    "signature": e.description.signature,
+                }],
+                "remaining": 0,
+                "next": null,
+            });
+        }
+        let ranked = self.rank(&scoped, path_query);
         let items: Vec<Json> = ranked
             .iter()
             .skip(offset)
@@ -572,11 +582,22 @@ pub struct ToolRuntime {
     pub max_tool_calls: Option<usize>,
     pub calls: RefCell<Vec<String>>,
     next_id: Cell<u64>,
+    /// In a session, the running cell's run id and how many calls it made, for the calls' keys (`<runId>:<seq>`).
+    pub run_id: RefCell<Option<Rc<str>>>,
+    pub seq: Cell<u64>,
 }
 
 impl ToolRuntime {
     pub fn new(prepared: Arc<Prepared>, host: Arc<dyn Host>, max_tool_calls: Option<usize>) -> ToolRuntime {
-        ToolRuntime { prepared, host, max_tool_calls, calls: RefCell::new(Vec::new()), next_id: Cell::new(0) }
+        ToolRuntime {
+            prepared,
+            host,
+            max_tool_calls,
+            calls: RefCell::new(Vec::new()),
+            next_id: Cell::new(0),
+            run_id: RefCell::new(None),
+            seq: Cell::new(0),
+        }
     }
 
     pub fn keys(&self, path: &[std::rc::Rc<str>]) -> JsResult<Vec<String>> {
@@ -588,6 +609,14 @@ impl ToolRuntime {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         self.next_id.set(self.next_id.get() + 1);
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The key of the running session cell's next host call (`<runId>:<seq>`); none outside sessions.
+    pub fn next_key(&self) -> Option<String> {
+        let run = self.run_id.borrow().clone()?;
+        let seq = self.seq.get();
+        self.seq.set(seq + 1);
+        Some(format!("{run}:{seq}"))
     }
 
     fn record_call(&self, name: &str) -> JsResult<()> {
@@ -719,7 +748,8 @@ fn tool_work(rt: &Rt, target: ToolTarget, args: Vec<HostValue>) -> LocalBoxFutur
             Some(_) => (tools.host.decode_input(&name, raw_input).map_err(invalid)?, None),
         };
         tools.record_call(&name)?;
-        let invocation = ToolInvocation { id: tools.next_call_id(), name: name.clone(), input: input.clone() };
+        let invocation =
+            ToolInvocation { id: tools.next_call_id(), key: tools.next_key(), name: name.clone(), input: input.clone() };
         let host = tools.host.clone();
         host.tool_before(&invocation).await.map_err(tool_error)?;
         let mut guard = AfterGuard { host: host.clone(), call: Some(invocation.clone()) };
@@ -727,7 +757,7 @@ fn tool_work(rt: &Rt, target: ToolTarget, args: Vec<HostValue>) -> LocalBoxFutur
             Some(request) => Ok(Some(tools.prepared.search(&request))),
             None => match host.call(&name, input).await {
                 Ok(value) => Ok(if def.as_ref().unwrap().output.is_none() { None } else { value }),
-                Err(ToolCallError::Failure(m)) => Err(Thrown::ToolFailure(m.into())),
+                Err(ToolCallError::Failure(m)) => Err(Thrown::tool_failure(m)),
                 Err(ToolCallError::InvalidOutput(m)) => Err(tool_runtime_error(
                     DiagnosticKind::InvalidToolOutput,
                     format!("Invalid output from tool '{name}': {m}"),
@@ -738,7 +768,6 @@ fn tool_work(rt: &Rt, target: ToolTarget, args: Vec<HostValue>) -> LocalBoxFutur
         let call = guard.call.take().unwrap();
         let result = match &outcome {
             Ok(v) => CallResult::Success(v.clone()),
-            Err(Thrown::ToolFailure(m)) => CallResult::Failure(m.to_string()),
             Err(Thrown::ToolRuntime(e)) => CallResult::Failure(e.message.clone()),
             Err(_) => CallResult::Failure(String::new()),
         };
@@ -751,7 +780,8 @@ fn tool_work(rt: &Rt, target: ToolTarget, args: Vec<HostValue>) -> LocalBoxFutur
 /// the jobs already queued, like I/O. A defect is located at `site`, the call that started the work.
 pub fn start_tool(rt: &Rt, target: ToolTarget, args: Vec<HostValue>, made: Resolving, site: Option<Loc>) {
     let work = tool_work(rt, target, args);
-    rt.runner.host(Box::pin(async move {
+    let cancel = crate::session::cancel_call(rt, &made);
+    rt.runner.host_call(Box::pin(async move {
         let outcome = work.await;
         Box::new(move || {
             let rt = crate::interp::rt();
@@ -760,10 +790,10 @@ pub fn start_tool(rt: &Rt, target: ToolTarget, args: Vec<HostValue>, made: Resol
                     let value = from_json(&rt, value.as_ref());
                     made.resolve(&rt, value)
                 }
-                Err(error) => made.reject(&rt, locate(error, site)),
+                Err(error) => made.reject_delivered(&rt, locate(error, site)),
             }
         }) as Box<dyn FnOnce()>
-    }));
+    }), cancel);
 }
 
 /// The built-in `search`: arguments cross as host copies (promises in them awaited where the call is, as `await`
@@ -824,7 +854,7 @@ pub fn host_to_json(value: &HostValue) -> Result<Option<Json>, Thrown> {
                 Vec::new(),
             ));
         }
-        HostValue::Array(items) | HostValue::Set(items) => Json::Array(
+        HostValue::Array(items) | HostValue::WithRaw(items, _) | HostValue::Set(items) => Json::Array(
             items.iter().map(|item| Ok(host_to_json(item)?.unwrap_or(Json::Null))).collect::<Result<_, Thrown>>()?,
         ),
         HostValue::Map(_) | HostValue::RegExp { .. } => Json::Object(Map::new()),
@@ -859,7 +889,7 @@ fn object_fields(fields: &[(String, HostValue)], out: &mut Vec<(String, Json)>) 
 
 fn tool_error(e: ToolCallError) -> Thrown {
     match e {
-        ToolCallError::Failure(m) | ToolCallError::InvalidOutput(m) => Thrown::ToolFailure(m.into()),
+        ToolCallError::Failure(m) | ToolCallError::InvalidOutput(m) => Thrown::tool_failure(m),
     }
 }
 

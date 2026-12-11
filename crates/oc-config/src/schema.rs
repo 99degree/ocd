@@ -90,7 +90,15 @@ literal_enum!(
     CacheFormat { Anthropic = "anthropic", Alibaba = "alibaba" }
 );
 literal_enum!(
-    /// `ConfigPolicy.Action`: `provider.use` (a provider ID), `tool.use` (`<tool>:<input>`), `integration.connect`
+    /// `Model.MediaInput`: where a System One decision host reads media.
+    MediaInput { Assets = "assets", State = "state", Root = "root" }
+);
+literal_enum!(
+    /// `ConfigPolicy.Action`: `provider.use` (a provider ID), `tool.use` (`<tool>:<input>`), `experimental.tool.auto`
+    /// (as `tool.use`; `deny` asks every time: no Allow always, never approved unattended) and
+    /// `experimental.permission.save` (as `tool.use`; `deny` turns off Allow always and ignores saved approvals, 2.4.5
+    /// #67687), `experimental.server.pair` (resource `*`; `deny` turns remote access off: pairing, paired devices,
+    /// connections from other machines and the remote access tunnel, 2.4.6 #68919), `integration.connect`
     /// (an integration ID: which integrations are listed and connectable), `integration.use`
     /// (`<integration>#<account>`, or the bare integration ID for connectionless use), and `mcp.use`, `skill.use`,
     /// `plugin.use` (an MCP server name, skill ID or plugin target), and `websearch.use` (a web search provider ID,
@@ -98,6 +106,9 @@ literal_enum!(
     PolicyAction {
         ProviderUse = "provider.use",
         ToolUse = "tool.use",
+        ExperimentalToolAuto = "experimental.tool.auto",
+        ExperimentalPermissionSave = "experimental.permission.save",
+        ExperimentalServerPair = "experimental.server.pair",
         IntegrationConnect = "integration.connect",
         IntegrationUse = "integration.use",
         McpUse = "mcp.use",
@@ -1319,10 +1330,21 @@ pub struct Compatibility {
     /// `cache_control`, and `alibaba` skips tool definitions.
     #[serde(rename = "cacheFormat", skip_serializing_if = "Option::is_none")]
     pub cache_format: Option<CacheFormat>,
+    /// Anthropic Messages: drop prior thinking blocks without a signature instead of sending them with an empty
+    /// one. Unset detects from the provider (2.4.5, #68062).
+    #[serde(rename = "requireSignature", skip_serializing_if = "Option::is_none")]
+    pub require_signature: Option<bool>,
     #[serde(rename = "supportsThinkingBlockBinding", skip_serializing_if = "Option::is_none")]
     pub supports_thinking_block_binding: Option<bool>,
     #[serde(rename = "supportsEffortUpdates", skip_serializing_if = "Option::is_none")]
     pub supports_effort_updates: Option<bool>,
+    /// Anthropic Messages and Google Interactions: accepts system updates mid-conversation. Overrides model-ID
+    /// detection.
+    #[serde(rename = "supportsSystemUpdates", skip_serializing_if = "Option::is_none")]
+    pub supports_system_updates: Option<bool>,
+    /// System One: where the decision host reads media. Unset keeps the route default.
+    #[serde(rename = "mediaInput", skip_serializing_if = "Option::is_none")]
+    pub media_input: Option<MediaInput>,
 }
 
 impl Decode for Compatibility {
@@ -1337,14 +1359,17 @@ impl Decode for Compatibility {
             supports_prompt_cache_key: opt(o, "supportsPromptCacheKey")?,
             stream_usage: opt(o, "streamUsage")?,
             cache_format: opt(o, "cacheFormat")?,
+            require_signature: opt(o, "requireSignature")?,
             supports_thinking_block_binding: opt(o, "supportsThinkingBlockBinding")?,
             supports_effort_updates: opt(o, "supportsEffortUpdates")?,
+            supports_system_updates: opt(o, "supportsSystemUpdates")?,
+            media_input: opt(o, "mediaInput")?,
         })
     }
 }
 
 /// `Provider.Compatibility`: provider defaults inherited by its models. Model-version features
-/// (`supportsThinkingBlockBinding`, `supportsEffortUpdates`) stay model-only.
+/// (`supportsThinkingBlockBinding`, `supportsEffortUpdates`, `supportsSystemUpdates`) stay model-only.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(transparent)]
 pub struct ProviderCompatibility(pub Compatibility);
@@ -1354,6 +1379,7 @@ impl Decode for ProviderCompatibility {
         let mut decoded = Compatibility::decode(value)?;
         decoded.supports_thinking_block_binding = None;
         decoded.supports_effort_updates = None;
+        decoded.supports_system_updates = None;
         Some(ProviderCompatibility(decoded))
     }
 }
@@ -1373,8 +1399,11 @@ impl Compatibility {
             supports_prompt_cache_key,
             stream_usage,
             cache_format,
+            require_signature,
             supports_thinking_block_binding,
-            supports_effort_updates
+            supports_effort_updates,
+            supports_system_updates,
+            media_input
         );
     }
 }
@@ -1754,15 +1783,15 @@ pub struct Experimental {
     /// Flag: OpenCode Console watches (`oc_core::console_watches`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console_watches: Option<bool>,
-    /// Flag: models.dev's recommended API per model (2.4.1; accepted, not ported yet).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recommended_api: Option<bool>,
-    /// Flag: service tiers as model speeds (2.4.1; accepted, not ported yet).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_speeds: Option<bool>,
     /// Flag: the full Code Mode work in progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_codemode: Option<bool>,
+    /// Opt-in-only flag: Code Mode top-level declarations kept across execute calls (2.4.6; needs `full_codemode`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codemode_repl: Option<bool>,
+    /// Flag: `agent()` and `llm()` in Code Mode scripts (2.4.3; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codemode_agents: Option<bool>,
     /// Flag: machine-qualified tool paths (2.4.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machines: Option<bool>,
@@ -1772,12 +1801,27 @@ pub struct Experimental {
     /// Flag: the per-project personal config dir (2.4.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_overlay: Option<bool>,
-    /// Opt-in-only, local-only flag: `opencode:///api/...` from Code Mode (2.4.1; never on in an ocd build).
+    /// Local-only flag: `opencode:///api/...` from Code Mode (never on in an ocd build).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opencode_api: Option<bool>,
+    /// Flag: skills from MCP servers (2.4.3; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_skills: Option<bool>,
+    /// Flag: subagents and background jobs in compaction checkpoints (2.4.3; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction_jobs: Option<bool>,
     /// Flag: the SQLite full-text index of sessions (2.4.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sqlite_fts: Option<bool>,
+    /// Local-only flag: Sign in with Google (AI Ultra) (2.4.5; never on in an ocd build).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub google_ai_plan: Option<bool>,
+    /// Flag: the browser stream tunnel (2.4.3; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_stream_tunnel: Option<bool>,
+    /// Flag: videos in the TUI (2.4.6; accepted, not ported: nothing reads it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rich_media: Option<bool>,
     /// Settings for the generate_video tool: `false` turns the tool off, `{model}` sets its preferred model
     /// (accepted; video generation is not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1797,6 +1841,10 @@ pub struct Experimental {
     /// (accepted; ocd never unloads idle locations).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location_idle_timeout: Option<IdleTimeout>,
+    /// Iroh relay server URLs for machine connections, or `false` (2.4.6; accepted and ignored: ocd has no iroh
+    /// transport).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_relays: Option<MachineRelays>,
     /// Deprecated: use top-level policies. Ordered policies controlling access to configured resources.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policies: Option<Vec<Policy>>,
@@ -1810,14 +1858,19 @@ impl Experimental {
             "media_blob" => self.media_blob,
             "artifacts" => self.artifacts,
             "console_watches" => self.console_watches,
-            "recommended_api" => self.recommended_api,
-            "model_speeds" => self.model_speeds,
             "full_codemode" => self.full_codemode,
+            "codemode_repl" => self.codemode_repl,
+            "codemode_agents" => self.codemode_agents,
             "machines" => self.machines,
             "home_memory" => self.home_memory,
             "project_overlay" => self.project_overlay,
             "opencode_api" => self.opencode_api,
+            "mcp_skills" => self.mcp_skills,
+            "compaction_jobs" => self.compaction_jobs,
             "sqlite_fts" => self.sqlite_fts,
+            "google_ai_plan" => self.google_ai_plan,
+            "browser_stream_tunnel" => self.browser_stream_tunnel,
+            "rich_media" => self.rich_media,
             _ => None,
         }
     }
@@ -1834,19 +1887,25 @@ impl Decode for Experimental {
             media_blob: opt(o, "media_blob")?,
             artifacts: opt(o, "artifacts")?,
             console_watches: opt(o, "console_watches")?,
-            recommended_api: opt(o, "recommended_api")?,
-            model_speeds: opt(o, "model_speeds")?,
             full_codemode: opt(o, "full_codemode")?,
+            codemode_repl: opt(o, "codemode_repl")?,
+            codemode_agents: opt(o, "codemode_agents")?,
             machines: opt(o, "machines")?,
             home_memory: opt(o, "home_memory")?,
             project_overlay: opt(o, "project_overlay")?,
             opencode_api: opt(o, "opencode_api")?,
+            mcp_skills: opt(o, "mcp_skills")?,
+            compaction_jobs: opt(o, "compaction_jobs")?,
             sqlite_fts: opt(o, "sqlite_fts")?,
+            google_ai_plan: opt(o, "google_ai_plan")?,
+            browser_stream_tunnel: opt(o, "browser_stream_tunnel")?,
+            rich_media: opt(o, "rich_media")?,
             video_generate: opt(o, "video_generate")?,
             part_rows: opt(o, "part_rows")?,
             image_generate: opt(o, "image_generate")?,
             subagent_depth: opt_with(o, "subagent_depth", non_negative_int)?,
             location_idle_timeout: opt(o, "location_idle_timeout")?,
+            machine_relays: opt(o, "machine_relays")?,
             policies: opt(o, "policies")?,
         })
     }
@@ -1892,6 +1951,99 @@ impl Decode for IdleTimeout {
             Value::Bool(false) => Some(IdleTimeout::Never(false)),
             _ => Duration::decode(value).map(IdleTimeout::After),
         }
+    }
+}
+
+/// `experimental.machine_relays` (2.4.6): `Schema.Union([Schema.Array(Machine.RelayUrl), Schema.Literal(false)])`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum MachineRelays {
+    Off(bool),
+    Urls(Vec<String>),
+}
+
+impl Decode for MachineRelays {
+    fn decode(value: &Value) -> Option<Self> {
+        match value {
+            Value::Bool(false) => Some(MachineRelays::Off(false)),
+            Value::Array(items) => items
+                .iter()
+                .map(|v| v.as_str().filter(|s| is_relay_url(s)).map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+                .map(MachineRelays::Urls),
+            _ => None,
+        }
+    }
+}
+
+/// `Machine.RelayUrl`'s check (`isRelayUrl`, kept identical to the worker's `join::is_valid_relay_url`): an
+/// `http://` or `https://` URL without spaces, controls or backslashes, whose authority is a host (IPv4, a bracketed
+/// IPv6 or DNS labels whose last isn't numeric) with an optional port from 1 to 65535 and no user info.
+pub fn is_relay_url(value: &str) -> bool {
+    if value.is_empty() || value.chars().any(|c| c <= '\x20' || c == '\x7f' || c == '\\') {
+        return false;
+    }
+    let Some(rest) = value.strip_prefix("https://").or_else(|| value.strip_prefix("http://")) else { return false };
+    let authority = match rest.find(['/', '?', '#']) {
+        Some(end) => &rest[..end],
+        None => rest,
+    };
+    relay_authority(authority) && url::Url::parse(value).is_ok()
+}
+
+fn relay_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    let octet = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 3
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && (s.len() == 1 || !s.starts_with('0'))
+            && s.parse::<u16>().is_ok_and(|n| n <= 255)
+    };
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() == 4 && parts.iter().all(|p| octet(p)) {
+        return true;
+    }
+    let domain = host.strip_suffix('.').unwrap_or(host);
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    let label = |l: &str| {
+        let b = l.as_bytes();
+        !b.is_empty()
+            && b.len() <= 63
+            && b[0].is_ascii_alphanumeric()
+            && b[b.len() - 1].is_ascii_alphanumeric()
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+    };
+    let labels: Vec<&str> = domain.split('.').collect();
+    if !labels.iter().all(|l| label(l)) {
+        return false;
+    }
+    let last = labels[labels.len() - 1];
+    let numeric = last.bytes().all(|b| b.is_ascii_digit())
+        || ((last.starts_with("0x") || last.starts_with("0X")) && last[2..].bytes().all(|b| b.is_ascii_hexdigit()));
+    !numeric
+}
+
+fn relay_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u64>().is_ok_and(|n| (1..=65_535).contains(&n))
+}
+
+fn relay_authority(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if authority.starts_with('[') {
+        let Some(close) = authority.find(']') else { return false };
+        let tail = &authority[close + 1..];
+        return tail.is_empty() || tail.strip_prefix(':').is_some_and(relay_port);
+    }
+    match authority.rfind(':') {
+        None => relay_host(authority),
+        Some(colon) => relay_host(&authority[..colon]) && relay_port(&authority[colon + 1..]),
     }
 }
 

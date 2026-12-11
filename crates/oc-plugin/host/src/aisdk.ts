@@ -50,6 +50,12 @@ export class InitError extends Error {
 // -------------------------------------------------------------------------------------------
 
 const DEFAULT_TIMEOUT_MS = 300_000
+/** `Provider.LONG_HEADER_TIMEOUT_MS` (2.4.5, #67243): the `headerTimeout` default for model families that can send no
+ * response headers for minutes (Gemini thinking before a large tool call, DeepSeek queueing a request). */
+const LONG_HEADER_TIMEOUT_MS = 600_000
+const longHeaderFamilies = ["gemini", "deepseek"]
+/** `Provider.DEFAULT_CHUNK_TIMEOUT_MS`: some providers, such as DeepSeek, ask clients to allow at least 15 minutes. */
+const DEFAULT_CHUNK_TIMEOUT_MS = 900_000
 const HEADER_TIMEOUT_MESSAGE = "Response headers timed out"
 
 const isRecord = (value: unknown): value is Record<string, any> =>
@@ -75,11 +81,15 @@ function timeout(value: unknown): number | false | undefined {
   return undefined
 }
 
-function timeouts(settings: Record<string, unknown>) {
+/** `Provider.timeouts(settings, family)`: the model's catalog `family` (`gemini-pro`, `deepseek-flash`, ...) picks the
+ * `headerTimeout` default. */
+function timeouts(settings: Record<string, unknown>, family?: string) {
   return {
     timeout: timeout(settings.timeout),
-    headerTimeout: timeout(settings.headerTimeout) ?? DEFAULT_TIMEOUT_MS,
-    chunkTimeout: timeout(settings.chunkTimeout) ?? DEFAULT_TIMEOUT_MS,
+    headerTimeout:
+      timeout(settings.headerTimeout) ??
+      (longHeaderFamilies.some((prefix) => family?.startsWith(prefix)) ? LONG_HEADER_TIMEOUT_MS : DEFAULT_TIMEOUT_MS),
+    chunkTimeout: timeout(settings.chunkTimeout) ?? DEFAULT_CHUNK_TIMEOUT_MS,
   }
 }
 
@@ -180,13 +190,20 @@ async function throughMiddleware(store: Middleware, send: Fetch, input: any, ini
     headers,
     body: bytes ? new TextDecoder().decode(bytes) : null,
   }
-  const sent = await store.io.request("aisdk.http.request", { stream: store.stream, request: wire })
-  const response = await send(sent.url, {
-    ...init,
-    method: sent.method,
-    headers: sent.headers,
-    body: sent.body === null || sent.body === undefined ? undefined : sent.body,
-  })
+  const { response: answer, ...sent } = await store.io.request("aisdk.http.request", { stream: store.stream, request: wire })
+  // A `session.http.request` hook may answer itself (2.4.5, #67635): nothing is sent, and `http.response` still runs.
+  const response = answer
+    ? new Response([204, 205, 304].includes(answer.status ?? 200) ? null : (answer.body ?? null), {
+        status: answer.status ?? 200,
+        statusText: answer.statusText ?? "",
+        headers: answer.headers ?? {},
+      })
+    : await send(sent.url, {
+        ...init,
+        method: sent.method,
+        headers: sent.headers,
+        body: sent.body === null || sent.body === undefined ? undefined : sent.body,
+      })
   if (!store.response) return response
   const text = [204, 205, 304].includes(response.status) ? null : await response.text()
   const received = await store.io.request("aisdk.http.response", {
@@ -254,7 +271,7 @@ function prepareOptions(model: any, pkg: string) {
     body: projected.body,
   }
   const customFetch = settings.fetch
-  const limits = timeouts(settings)
+  const limits = timeouts(settings, typeof model.family === "string" ? model.family : undefined)
   const certificate = tls(settings)
   options.fetch = async (input: any, init?: any) => {
     const opts = { ...(init ?? {}) }
@@ -331,7 +348,7 @@ async function loadSDKFactory(io: BridgeIO, name: string) {
 // Packages upstream bundles in its binary, at the versions it pins (packages/core/package.json);
 // ocd installs exactly those versions on first use.
 const PINNED: Record<string, string> = {
-  "gitlab-ai-provider": "gitlab-ai-provider@6.24.0",
+  "gitlab-ai-provider": "gitlab-ai-provider@6.25.1",
 }
 
 const pinned = (io: BridgeIO, name: string) => importInstalled(io, PINNED[name]!, name)

@@ -27,12 +27,13 @@ pub fn capability(rt: &Rt, site: Option<Loc>) -> JsResult<Resolving> {
 // A `resolve`/`reject` handed to an executor or thenable: calling it settles the capability.
 fn resolving_functions(rt: &Rt, resolving: &Resolving) -> (Value, Value) {
     let (r1, r2) = (resolving.clone(), resolving.clone());
-    let resolve = fn_(&rt.builtins.function, "resolve", 1, move |rt, _, _, args| {
+    // Anonymous, as the spec makes them (2.4.5).
+    let resolve = fn_(&rt.builtins.function, "", 1, move |rt, _, _, args| {
         r1.resolve(rt, arg(&args, 0));
         NResult::ok(Value::Undefined)
     });
-    let reject = fn_(&rt.builtins.function, "reject", 1, move |rt, _, _, args| {
-        r2.reject(rt, Thrown::Value(arg(&args, 0)));
+    let reject = fn_(&rt.builtins.function, "", 1, move |rt, _, _, args| {
+        r2.reject(rt, Thrown::value(arg(&args, 0)));
         NResult::ok(Value::Undefined)
     });
     (Value::Object(resolve), Value::Object(reject))
@@ -87,7 +88,7 @@ fn invoke_static(rt: &Rt, site: Site, name: &'static str, args: Vec<Value>) -> N
     match name {
         "resolve" => NResult::Ready(rt.runner.promise_resolve(rt, arg(&args, 0)).map(Value::Object)),
         "reject" => NResult::Ready(capability(rt, node).map(|made| {
-            made.reject(rt, Thrown::Value(arg(&args, 0)));
+            made.reject(rt, Thrown::value(arg(&args, 0)));
             Value::Object(made.promise)
         })),
         "withResolvers" => NResult::Ready(capability(rt, node).map(|made| {
@@ -99,13 +100,16 @@ fn invoke_static(rt: &Rt, site: Site, name: &'static str, args: Vec<Value>) -> N
         })),
         "try" => {
             let f = arg(&args, 0);
-            if f.js_typeof() != "function" {
-                return NResult::err(type_error(format!("Promise.try expects a function, received {}.", describe_value(&f))));
-            }
             let made = match capability(rt, node) {
                 Ok(m) => m,
                 Err(e) => return NResult::err(e),
             };
+            // 2.4.3: a non-function rejects the returned promise rather than throwing.
+            if f.js_typeof() != "function" {
+                let message = format!("Promise.try expects a function, received {}.", describe_value(&f));
+                made.reject(rt, super::errors::locate(type_error(message), node));
+                return NResult::ok(Value::Object(made.promise));
+            }
             let rt = rt.clone();
             NResult::future(async move {
                 let rest = args.get(1..).map(|s| s.to_vec()).unwrap_or_default();
@@ -161,8 +165,8 @@ async fn combinator(rt: &Rt, name: &'static str, iterable: Value, site: Site) ->
             }
             if name == "any" {
                 let reasons = state.borrow().reasons.clone();
-                let error = create_aggregate_error_value(rt, reasons, "All promises were rejected", None);
-                made.reject(rt, Thrown::Value(Value::Object(error)));
+                let error = create_aggregate_error_value(rt, reasons, Some("All promises were rejected"), None);
+                made.reject(rt, Thrown::value(Value::Object(error)));
                 return;
             }
             let values = state.borrow().values.clone();
@@ -244,7 +248,8 @@ async fn combinator(rt: &Rt, name: &'static str, iterable: Value, site: Site) ->
     }
     .await;
     if let Err(error) = outcome {
-        made.reject(rt, error);
+        // Thrown inside the call, so it carries the caller's stack (psychoscript runs the combinators in its prelude).
+        made.reject(rt, super::stack::seen_thrown(error));
     }
     Ok(Value::Object(made.promise))
 }
@@ -344,7 +349,13 @@ fn chain_finally(rt: &Rt, source: &Obj, cleanup: Option<Value>, site: Option<Loc
 }
 
 fn construct_promise(rt: &Rt, site: Site, executor: Value) -> NResult {
-    if !matches!(&executor, Value::Object(o) if o.closure().is_some()) {
+    // 2.4.3: any callable a callback may be (bound and native functions too).
+    if !super::callback::is_supported_callback(&executor) {
+        if executor.js_typeof() == "function" {
+            return NResult::err(type_error(
+                "new Promise(...) cannot use this callable as an executor; wrap it in an arrow function, e.g. (resolve, reject) => fn(resolve, reject).",
+            ));
+        }
         return NResult::err(type_error(
             "new Promise(...) expects an executor function (e.g. new Promise((resolve, reject) => { ... })).",
         ));

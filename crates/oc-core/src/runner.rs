@@ -30,6 +30,9 @@ use crate::permission::evaluate;
 use crate::retry::{Policy, MAX_STEPS_PROMPT};
 use crate::step::{self, Outcome, StepError, ToolCall, ToolRun, ToolRunner};
 
+/// How many times a step trims older media and retries after a media-count or payload-too-large rejection.
+const MAX_MEDIA_RECOVERIES: u32 = 4;
+
 pub const CONTINUE_AFTER_OUTPUT_LIMIT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
 
 pub struct Engine {
@@ -73,6 +76,11 @@ pub struct Selected {
     pub sources: Arc<Vec<Source>>,
     pub skills: Vec<oc_config::sources::Skill>,
     pub mcp: Arc<oc_mcp::manager::McpManager>,
+    /// Web search is unavailable for this request (the model policy hid `websearch`).
+    pub websearch_disabled: bool,
+    /// The model the session selected before any hook routed it (`id`, `modelID`), when one could be found: what
+    /// the tool policy read.
+    pub policy_model: Option<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -90,19 +98,24 @@ pub struct Loaded {
     pub policy_model: (String, String),
 }
 
-/// `modelTools({model, websearch})` (`tool/model-policy.ts`, 2.4.1 #64515): the built-in tools hidden for a request
-/// with `model`: `edit` and `write` for GPT-5+, which edits with `patch`, `patch` for every other model, and
-/// `websearch` while web search is unavailable. (`full_codemode` also hides `glob`, `grep` and `webfetch`, which ocd
-/// leaves unregistered under that flag.)
-pub fn model_hidden_tools(model: &oc_ai::catalog::types::ModelInfo, websearch_disabled: bool) -> Vec<&'static str> {
+/// `modelTools({model, websearch, fullCodeMode})` (`tool/model-policy.ts`, 2.4.1 #64515, 2.4.5): the built-in tools
+/// hidden for a request with `model`: `edit` and `write` for GPT-5+, which edits with `patch`, `patch` for every other
+/// model, `websearch` while web search is unavailable, and `glob`, `grep` and `webfetch` where full Code Mode applies
+/// (programs search and fetch through shell and their `fetch` global).
+pub fn model_hidden_tools(model: Option<(&str, &str)>, websearch_disabled: bool, full_codemode: bool) -> Vec<&'static str> {
     let mut hidden = Vec::new();
     if websearch_disabled {
         hidden.push("websearch");
     }
-    if oc_tools::tools::patch::uses_patch(&model.id, &model.model_id) {
-        hidden.extend(["edit", "write"]);
-    } else {
-        hidden.push("patch");
+    if full_codemode {
+        hidden.extend(oc_tools::tools::code_mode::HIDDEN);
+    }
+    if let Some((id, model_id)) = model {
+        if oc_tools::tools::patch::uses_patch(id, model_id) {
+            hidden.extend(["edit", "write"]);
+        } else {
+            hidden.push("patch");
+        }
     }
     hidden
 }
@@ -166,7 +179,6 @@ impl Engine {
     pub fn install(self: &Arc<Self>) {
         let driver: Arc<dyn Driver> = Arc::new(ExecutionDriver { engine: self.clone(), report: Default::default() });
         if self.app.coordinator.set(crate::coordinator::Coordinator::new(driver)).is_ok() {
-            crate::plan::spawn(self.app.clone());
             self.goal_spawn();
             // The warming plugin pings through this engine and learns of request ends and deletions from the bus.
             self.app.plugins.warming.set_generator(Arc::new(crate::warming::EngineGenerator(Arc::downgrade(self))));
@@ -197,10 +209,17 @@ impl Engine {
             // Hourly retention sweeps (`tool-output.ts`, `shell.ts`).
             let data = self.app.global.data.clone();
             let shell = Arc::downgrade(&self.shell);
+            let me = self.me.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
                 loop {
                     tick.tick().await;
+                    // The Code Mode snapshot sweep repeats hourly while a location has full Code Mode on.
+                    if let Some(engine) = me.upgrade()
+                        && engine.locations.lock().values().any(|l| full_codemode(&l.entries))
+                    {
+                        engine.sweep_codemode_snapshots();
+                    }
                     let d = data.clone();
                     let _ = tokio::task::spawn_blocking(move || oc_tools::tool_output::cleanup(&d)).await;
                     // Keeps the files of commands the process daemon still runs.
@@ -209,6 +228,12 @@ impl Engine {
                 }
             });
         }
+    }
+
+    /// `CodeModeSnapshotSweep.sweep`: deletes the Code Mode snapshots no running call or job refers to.
+    fn sweep_codemode_snapshots(&self) {
+        let (db, cache) = (self.app.db.clone(), self.app.global.cache.clone());
+        tokio::task::spawn_blocking(move || crate::codemode_snapshots::sweep(&db, &cache));
     }
 
     pub async fn location(&self, directory: &str) -> anyhow::Result<Arc<Location>> {
@@ -244,6 +269,12 @@ impl Engine {
             }
         };
         self.app.plugins.ensure(&loc);
+        // `CodeModeSnapshotSweep.node`: a location with full Code Mode boots one snapshot sweep (2.4.5).
+        if inserted && full_codemode(&loc.entries) {
+            self.sweep_codemode_snapshots();
+        }
+        self.search_build_check(&loc);
+        self.home_memory_check(&loc);
         // The goal plugin's activation pauses goals an earlier process left active.
         if inserted && self.app.plugins.builtin_enabled(&loc.key, crate::goal::PLUGIN_ID) {
             self.goal_scan();
@@ -379,8 +410,8 @@ impl Engine {
         Ok(Some(crate::console_watches::Console { key, server, headers }))
     }
 
-    /// Check the Console config again every minute while signed in, and on every `credential.switched` for
-    /// `opencode`; a changed document reloads the location's config.
+    /// Check the Console config again every 5 minutes plus up to a minute of jitter while signed in, and on every
+    /// `credential.switched` for `opencode`; a changed document reloads the location's config.
     fn console_watch(&self, directory: &str) {
         let mut consoles = self.consoles.lock();
         if consoles.contains_key(directory) {
@@ -393,16 +424,20 @@ impl Engine {
             directory.to_string(),
             tokio::spawn(async move {
                 loop {
-                    let connected = crate::console_config::snapshot(&key).connection.is_some();
-                    tokio::select! {
-                        _ = tokio::time::sleep(crate::console_config::POLL), if connected => {}
-                        event = events.recv() => match event {
-                            Ok(event)
-                                if event.kind == "credential.switched"
-                                    && event.data.get("integrationID").and_then(serde_json::Value::as_str) == Some(crate::console_config::INTEGRATION_ID) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-                            _ => continue,
-                        },
+                    let mut connected = crate::console_config::snapshot(&key).connection.is_some();
+                    // Other events leave the wait as it is.
+                    let wake = tokio::time::Instant::now() + crate::console_config::next_poll();
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(wake), if connected => break,
+                            event = events.recv() => match event {
+                                Ok(event)
+                                    if event.kind == "credential.switched"
+                                        && event.data.get("integrationID").and_then(serde_json::Value::as_str) == Some(crate::console_config::INTEGRATION_ID) => break,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                                _ => connected = crate::console_config::snapshot(&key).connection.is_some(),
+                            },
+                        }
                     }
                     let Some(engine) = me.upgrade() else { return };
                     let reloaded = engine.console_refresh(&key).await;
@@ -480,6 +515,7 @@ impl Engine {
         if let Some(mcp) = mcp {
             mcp.shutdown().await;
         }
+        crate::mcp_skills::unregister(directory);
         self.app.plugins.close(directory).await;
         self.models.close_location(directory);
     }
@@ -506,6 +542,8 @@ impl Engine {
         crate::reference::refresh(&self.app, crate::reference::list(&next, &self.app.global));
         self.locations.lock().insert(directory.to_string(), next.clone());
         self.app.plugins.ensure_reload(&next);
+        self.search_build_check(&next);
+        self.home_memory_check(&next);
         let key = next.directory.display().to_string();
         let mcp = self.mcps.lock().await.get(&key).cloned();
         if let Some(mcp) = mcp {
@@ -519,6 +557,29 @@ impl Engine {
         Ok(next)
     }
 
+    /// `opencode.home-memory`: a location with `home_memory` on prepares the personal workspace and keeps the hourly
+    /// maintenance tick going while some loaded location has it.
+    fn home_memory_check(&self, location: &Location) {
+        if !crate::home_memory::active(&self.app, location) {
+            return;
+        }
+        let me = self.me.clone();
+        crate::home_memory::HomeMemory::activate(&self.app, move || {
+            let Some(engine) = me.upgrade() else { return false };
+            let locations: Vec<Arc<Location>> = engine.locations.lock().values().cloned().collect();
+            locations.iter().any(|l| crate::home_memory::active(&engine.app, l))
+        });
+    }
+
+    /// `opencode.config.session-search`: a location with `sqlite_fts` on lets the session search build go.
+    fn search_build_check(&self, location: &Location) {
+        if self.app.plugins.builtin_enabled(&location.key, crate::session_search::CONFIG_PLUGIN_ID)
+            && oc_config::flag::enabled(&location.entries, "sqlite_fts")
+        {
+            self.app.search_build.start();
+        }
+    }
+
     /// The MCP manager for a location (started lazily, events forwarded to the bus).
     pub async fn mcp(&self, location: &Location) -> Arc<oc_mcp::manager::McpManager> {
         let key = location.directory.display().to_string();
@@ -530,10 +591,51 @@ impl Engine {
         // statuses come before what the location boot publishes next.
         let bus = self.app.bus.clone();
         let loc = oc_schema::types::LocationRef { directory: key.clone(), workspace_id: None };
+        // `mcp_skills` is read once, when the Location's MCP service starts, as upstream's layer does.
+        let skills = oc_config::flag::enabled(&location.entries, "mcp_skills");
+        let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel::<String>();
         let sink: oc_mcp::manager::EventSink = Arc::new(move |ev: &oc_mcp::types::McpEvent| {
+            if let oc_mcp::types::McpEvent::SkillsChanged { server } = ev {
+                let _ = changed.send(server.clone());
+            }
             bus.publish(ev.event_type(), ev.payload(), Some(loc.clone()));
         });
-        let m = crate::mcp::manager(self.models.credential_store(), self.app.global.locks(), &self.app.forms, location, &self.app.version, &self.app.plugins, &self.app.mcp_pool, sink).await;
+        let m = crate::mcp::manager(
+            self.models.credential_store(),
+            self.app.global.locks(),
+            &self.app.forms,
+            location,
+            &self.app.version,
+            &self.app.plugins,
+            &self.app.mcp_pool,
+            Some(Arc::new(crate::mcp::McpSaved(self.app.db.clone()))),
+            skills,
+            sink,
+        )
+        .await;
+        if skills {
+            // `opencode.mcp.skill`: a reload lists the skills again and publishes `skill.updated` when what clients
+            // see changed; `mcp.skills.changed` is handled in arrival order.
+            let (app, key) = (self.app.clone(), location.key.clone());
+            let reload: crate::mcp_skills::Reload = Arc::new(move || {
+                let (app, key) = (app.clone(), key.clone());
+                Box::pin(async move {
+                    if app.plugins.domain_changed(&key, "skill").await {
+                        app.bus.publish("skill.updated", serde_json::json!({}), Some(oc_schema::types::LocationRef { directory: key, workspace_id: None }));
+                    }
+                })
+            });
+            let registry = crate::mcp_skills::McpSkills::new(reload);
+            registry.attach(&m);
+            crate::mcp_skills::register(&location.key, registry.clone());
+            tokio::spawn(async move {
+                while let Some(server) = changes.recv().await {
+                    registry.changed(&server).await;
+                }
+            });
+        } else {
+            drop(changes);
+        }
         // `Credential.Event.Switched` for a server's integration (an OAuth login through the
         // integration API) brings that server back online with the new credential.
         let mut events = self.app.bus.subscribe();
@@ -608,9 +710,25 @@ impl Engine {
         mcp.flush().await;
         let registry = self.artifact_registry(&location, self.base_registry(&location, &mcp).await).await;
         let registry = self.post_registry(&location.key, self.app.plugins.tools(&location.key, registry).await);
-        let snapshot = registry.snapshot(&permissions);
+        let registry = crate::automation::tools::confine(registry, &session.location);
+        let mut snapshot = registry.snapshot(&permissions);
+        // `mode.full`: the flag, and Code Mode available to this agent.
+        snapshot.full = full_codemode(&location.entries) && snapshot.execute_enabled;
+        // `mode.agents`: the `codemode_agents` flag, and the plugin that runs agent() and llm().
+        snapshot.agents = crate::codemode_agents::enabled(&self.app, &location.entries, &location.key);
+        crate::codemode_agents::shape(&self.app, &mut snapshot, &session);
+        // `modelTools` (`tool/model-policy.ts`): the tools the session's model doesn't get leave the snapshot before
+        // the catalog is built, so they are neither offered, listed, counted nor run. The policy reads the model the
+        // session selected, before a hook routes it (Copilot Auto keeps `edit` and `write` whatever model it picks). An
+        // agent that can't run `execute` (such as explore) keeps every tool direct and gets the flag-off policy.
+        let websearch_disabled = self.websearch_disabled(&location).await;
+        let policy_model = self.policy_model(&session, &agent, &location).await;
+        let hidden = model_hidden_tools(policy_model.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), websearch_disabled, snapshot.full);
+        snapshot.direct.retain(|(name, _)| !hidden.contains(&name.as_str()));
+        snapshot.codemode.retain(|(name, _)| !hidden.contains(&name.as_str()));
         let skills = self.app.plugins.skills(&location, &self.app.global, &self.app.version).await;
-        let mut sources = self.sources(&session, &location, &permissions, &skills)?;
+        let (cwd, cwd_instructions) = self.session_cwd(&session, &location).await;
+        let mut sources = self.sources(&session, &location, &permissions, &skills, cwd.as_ref(), cwd_instructions)?;
         // MCP guidance comes first ("most to least shared").
         let summaries = instructions::mcp_summaries(mcp.instructions(), &mcp.tools(), &permissions);
         sources.insert(0, instructions::mcp_source(summaries));
@@ -618,7 +736,49 @@ impl Engine {
         sources.insert(1, crate::reference::source(&references));
         // CodeMode catalog is the most shared source.
         sources.insert(0, crate::codemode::instruction_source(&snapshot));
-        Ok(Selected { session, location, agents, agent, permissions, snapshot, sources: Arc::new(sources), skills, mcp })
+        sources.insert(
+            1,
+            crate::codemode_agents::instruction_source(
+                snapshot.agents && snapshot.execute_enabled,
+                !oc_tools::policy::is_action_denied("subagent", &permissions),
+            ),
+        );
+        // Last: it changes whenever the user switches agents, so the sources above stay cached.
+        sources.push(instructions::agent_source(&agent));
+        Ok(Selected {
+            session,
+            location,
+            agents,
+            agent,
+            permissions,
+            snapshot,
+            sources: Arc::new(sources),
+            skills,
+            mcp,
+            websearch_disabled,
+            policy_model,
+        })
+    }
+
+    /// The model the tool policy reads: the one the session selected (its own, its agent's, the configured one or a
+    /// fallback), else `Model.Info.default` of the session's or agent's model reference.
+    async fn policy_model(&self, session: &SessionInfo, agent: &Agent, location: &Location) -> Option<(String, String)> {
+        let catalog = self.models.catalog_at(&location.entries, Some(&location.key)).await.ok();
+        let selected = catalog.as_ref().and_then(|catalog| {
+            let config_model = oc_config::fold::model(&location.entries).map(|m| ModelRef {
+                id: m.model.clone(),
+                provider_id: m.provider_id.clone(),
+                variant: m.variant.clone(),
+            });
+            let session_model = session.model.clone().or_else(|| agent_model(catalog, agent));
+            let fallbacks = crate::models::Fallbacks::of(&self.app.db, &session.id);
+            crate::models::selected_model(catalog, session_model.as_ref(), config_model.as_ref(), &fallbacks)
+                .and_then(|r| catalog.model(&r.provider_id, &r.id).cloned())
+        });
+        match selected {
+            Some(model) => Some((model.id.clone(), model.model_id.clone())),
+            None => session.model.as_ref().or(agent.model.as_ref()).map(|r| (r.id.clone(), r.id.clone())),
+        }
     }
 
     /// The tools the `post` built-in plugins register after the configured plugins' transforms: the
@@ -670,6 +830,14 @@ impl Engine {
         if !video_models || video_off {
             registry.remove(oc_tools::tools::video_generate::NAME);
         }
+        // `opencode.tool.classify` (2.4.6, #68644) registers `classify` only while a decision model is available.
+        let decision_models = match self.models.catalog_at(&location.entries, Some(key)).await {
+            Ok(catalog) => !catalog.available_models_of(&["decision".to_string()]).is_empty(),
+            Err(_) => false,
+        };
+        if !decision_models {
+            registry.remove(oc_tools::tools::classify::NAME);
+        }
         // Built-in tool plugins removed by configuration (`-opencode.tool.read`, `-*`, ...).
         if let Some(enabled) = self.app.plugins.enabled(key) {
             for (id, tool) in registry.list() {
@@ -679,12 +847,17 @@ impl Engine {
             }
         }
         // `experimental.full_codemode` (off in releases unless turned on): shell, read, edit, write, patch and
-        // websearch register as Code Mode tools, and grep, glob and webfetch don't register at all.
+        // websearch register as Code Mode tools. The model policy hides grep, glob and webfetch where Code Mode
+        // applies (`modelTools`); an agent that can't run `execute` keeps them.
         if full_codemode(&location.entries) {
-            for (id, tool) in registry.list() {
-                if oc_tools::tools::code_mode::HIDDEN.contains(&id.as_str()) && tool.options().namespace.is_none() {
-                    registry.remove(&id);
-                } else if let Some(variant) = oc_tools::tools::code_mode::variant(&tool) {
+            let shell = oc_tools::shell::select::resolve(
+                oc_tools::shell::select::Priority::Compat,
+                oc_config::fold::shell(&location.entries),
+                Some(&self.app.global.bin),
+            );
+            let shell = oc_tools::shell::select::name(&shell);
+            for (_, tool) in registry.list() {
+                if let Some(variant) = oc_tools::tools::code_mode::variant(&tool, Some(&shell)) {
                     let _ = registry.add(variant);
                 }
             }
@@ -695,6 +868,48 @@ impl Engine {
         {
             let _ = registry.namespace(crate::automation::tools::namespace());
             crate::plugins::insert_tools(&mut registry, crate::automation::PLUGIN_ID, crate::automation::tools::tools(&self.automations));
+        }
+        // `opencode.tool.cancel` adds `cancel` only with `full_codemode` (2.4.5).
+        if full_codemode(&location.entries)
+            && self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::cancel_tool::PLUGIN_ID))
+        {
+            crate::plugins::insert_tools(&mut registry, crate::cancel_tool::PLUGIN_ID, vec![crate::cancel_tool::CancelTool::new(&self.app)]);
+        }
+        // `opencode.tool.cd` adds `cd`, and `opencode.tool.machine` the `machine` tools, while `machines` is on (2.4.5).
+        // The machine tools are registered even with no machines, so adding the first one mid-session leaves the tool
+        // catalog as it was.
+        if oc_config::flag::enabled(&location.entries, "machines") {
+            let enabled = |id: &str| self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == id));
+            if enabled(oc_tools::tools::machine::CD_PLUGIN_ID) {
+                crate::plugins::insert_tools(&mut registry, oc_tools::tools::machine::CD_PLUGIN_ID, vec![Arc::new(oc_tools::tools::machine::CdTool)]);
+            }
+            if enabled(oc_tools::tools::machine::MACHINE_PLUGIN_ID) {
+                let _ = registry.namespace(oc_tools::tools::machine::namespace());
+                crate::plugins::insert_tools(
+                    &mut registry,
+                    oc_tools::tools::machine::MACHINE_PLUGIN_ID,
+                    oc_tools::tools::machine::machine_tools(self.app.machines()),
+                );
+            }
+        }
+        // `opencode.tool.session-interrupt` adds `opencode.session.interrupt`, a Code Mode tool (2.4.6, #68976: without
+        // `full_codemode` too).
+        if self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::session_interrupt_tool::PLUGIN_ID))
+        {
+            let tool = crate::session_interrupt_tool::SessionInterruptTool::new(&self.app);
+            crate::plugins::insert_tools(&mut registry, crate::session_interrupt_tool::PLUGIN_ID, vec![tool]);
+        }
+        // `opencode.tool.session-search` adds `opencode.session.search` and `read` while `sqlite_fts` is on.
+        if oc_config::flag::enabled(&location.entries, "sqlite_fts")
+            && self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::session_search::tools::PLUGIN_ID))
+        {
+            crate::plugins::insert_tools(&mut registry, crate::session_search::tools::PLUGIN_ID, crate::session_search::tools::tools(&self.app.db));
+        }
+        // `opencode.tool.codemode-agents` adds `structured_output` only with `codemode_agents` (2.4.5). Each request
+        // shows it only to a child that must answer with a schema (`select`).
+        if crate::codemode_agents::enabled(&self.app, &location.entries, key) {
+            let tool = crate::codemode_agents::StructuredOutputTool::shared(&self.app);
+            crate::plugins::insert_tools(&mut registry, crate::codemode_agents::PLUGIN_ID, vec![tool]);
         }
         // `opencode.tools.mcp-events` always adds `list_mcp_events`.
         if self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::mcp_events::PLUGIN_ID)) {
@@ -718,6 +933,10 @@ impl Engine {
                 input_schema: t.input_schema.clone(),
                 output_schema: t.output_schema.clone(),
                 codemode: t.codemode != Some(false),
+                // MCP only defines `idempotentHint` for tools that write; a read-only tool is safe to repeat too.
+                idempotent: ["readOnlyHint", "idempotentHint"]
+                    .iter()
+                    .any(|key| t.raw.get("annotations").and_then(|a| a.get(*key)) == Some(&serde_json::Value::Bool(true))),
             })));
         }
         registry
@@ -729,6 +948,8 @@ impl Engine {
         location: &Location,
         permissions: &[oc_schema::types::PermissionRule],
         all_skills: &[oc_config::sources::Skill],
+        cwd: Option<&instructions::Cwd>,
+        cwd_instructions: Source,
     ) -> anyhow::Result<Vec<Source>> {
         let g = &self.app.global;
         let skills: Vec<instructions::SkillSummary> = all_skills
@@ -765,17 +986,22 @@ impl Engine {
             Some(vec![])
         };
         let discovery = discovery.map(|files| console.into_iter().chain(files).collect());
+        // `MachineInstructions`: the machines a tool path can name, while `machines` is on at this server's own
+        // Location.
+        let machines = if machines_on(&location.entries, session) { instructions::machine_entries(&self.app.machines().list()) } else { Vec::new() };
         let mut list = vec![
             instructions::skill_source(skills),
-            instructions::machine_source(),
+            instructions::machine_source(machines),
             instructions::discovery_source(discovery),
             instructions::date_source(),
-            instructions::environment_source(
+            instructions::environment_source_at(
+                cwd,
                 &session.location.directory,
                 &location.project.canonical.display().to_string(),
                 matches!(location.project.vcs, Some(crate::project::Vcs::Git { .. })),
                 &g.tmp.display().to_string(),
             ),
+            cwd_instructions,
         ];
         let entries: Vec<(String, Option<String>)> = self.app.db.with(|c| {
             let mut s = c.prepare("SELECT key, value FROM instruction_entry WHERE session_id = ? ORDER BY key")?;
@@ -786,6 +1012,75 @@ impl Engine {
             list.push(instructions::entry_source(&key, value.and_then(|v| serde_json::from_str(&v).ok())));
         }
         Ok(list)
+    }
+
+    /// `SessionCwd.current` as the model writes it (`SessionCwd.describe`), and `SessionCwdInstructions.load`: the
+    /// working directory's own AGENTS.md (or the CLAUDE.md standing in for it), unless discovery already covers it.
+    async fn session_cwd(&self, session: &SessionInfo, location: &Location) -> (Option<instructions::Cwd>, Source) {
+        let removed = || instructions::cwd_source(Some(Vec::new()));
+        if !machines_on(&location.entries, session) {
+            return (None, removed());
+        }
+        let Some(cwd) = self.app.db.session_cwd(&session.id).ok().flatten().and_then(|p| oc_tools::environment::Place::from_json(&p)) else {
+            return (None, removed());
+        };
+        let described = instructions::Cwd {
+            path: oc_tools::environment::format_in(&cwd.environment, &cwd.absolute),
+            machine: (!cwd.is_local()).then(|| cwd.environment.clone()),
+        };
+        if oc_config::discovery::Options::from_env().project == Some(false) {
+            return (Some(described), removed());
+        }
+        let names = oc_tools::tools::read::instruction_filenames(oc_config::discovery::instructions_claude());
+        const MAX_BYTES: u64 = 512 * 1024;
+        let directory = std::path::Path::new(&session.location.directory);
+        if cwd.is_local() {
+            let absolute = std::path::Path::new(&cwd.absolute);
+            let covered = absolute == directory
+                || (oc_tools::util::contains(&location.project.canonical, absolute) && oc_tools::util::contains(absolute, directory));
+            if covered {
+                return (Some(described), removed());
+            }
+            let found = names.iter().find_map(|name| {
+                let path = absolute.join(name);
+                let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file() && m.len() <= MAX_BYTES)?;
+                let _ = meta;
+                let content = std::fs::read(&path).ok()?;
+                Some(instructions::File { path: path.display().to_string(), content: String::from_utf8_lossy(&content).into_owned() })
+            });
+            return (Some(described), instructions::cwd_source(Some(found.into_iter().collect())));
+        }
+        let machines = self.app.machines();
+        let stored = || crate::instruction_state::current(&self.app.bus, &session.id).ok().flatten().is_some_and(|v| v.contains_key("core/cwd-instructions"));
+        let Some(driver) = machines.get(&cwd.environment) else { return (Some(described), removed()) };
+        // Do not wait on an offline machine just to probe for AGENTS.md before the model calls a tool.
+        if machines.ready(&cwd.environment).is_err() {
+            let source = if stored() { instructions::cwd_source(None) } else { removed() };
+            return (Some(described), source);
+        }
+        let rules = oc_machine::path::Rules { windows: driver.rules().windows };
+        let mut unavailable = false;
+        let mut found = None;
+        for name in names {
+            let target = rules.join(&cwd.absolute, name);
+            match driver.read(&target, Some((0, MAX_BYTES + 1))).await {
+                Ok((info, bytes)) if info.size <= MAX_BYTES && bytes.len() as u64 <= MAX_BYTES => {
+                    found = Some(instructions::File {
+                        path: oc_machine::path::format(&cwd.environment, &target),
+                        content: String::from_utf8_lossy(&bytes).into_owned(),
+                    });
+                    break;
+                }
+                Ok(_) => {}
+                Err(oc_machine::driver::FileError::Failed { .. }) => unavailable = true,
+                Err(_) => {}
+            }
+        }
+        // On a transient error, keep what was loaded before; otherwise nothing blocks the first step.
+        if found.is_none() && unavailable && stored() {
+            return (Some(described), instructions::cwd_source(None));
+        }
+        (Some(described), instructions::cwd_source(Some(found.into_iter().collect())))
     }
 
     /// `context.load`
@@ -802,34 +1097,32 @@ impl Engine {
             variant: m.variant.clone(),
         });
         let session_model = sel.session.model.clone().or_else(|| agent_model(&catalog, &sel.agent));
-        let resolved = self
+        let mut resolved = self
             .models
             .resolve_for_session(Some(&sel.location.key), &catalog, &sel.session.id, session_model.as_ref(), config_model.as_ref(), kind, &sel.agent.id)
             .await
             .map_err(|e| crate::errors::StepFailed(SessionError::new("provider.no-route", e.to_string())))?;
+        crate::thinking_signature::apply(&mut resolved);
         let messages = history_for_runner(&self.app.bus, &sel.session.id, &resolved.model_ref())?;
         let rendered = crate::instruction_state::initial_keyed(&self.app.bus, &sel.session.id, &sel.sources)?;
         let initial = crate::instructions::join(&rendered);
-        let websearch_disabled = self.websearch_disabled(&sel).await;
+        // `select` applied the model policy; without a model it could find, the request's model stands in.
+        let websearch_disabled = sel.websearch_disabled;
+        let policy_model = sel.policy_model.clone().unwrap_or_else(|| (resolved.model.id.clone(), resolved.model.model_id.clone()));
         let mut sel = sel;
-        // `modelTools` (`tool/model-policy.ts`, 2.4.1): the tools the session's model doesn't get leave the request's
-        // snapshot, so they are neither offered, counted nor run. The policy reads the model the session selected,
-        // before a hook routes it (Copilot Auto keeps `edit` and `write` whatever model it picks).
-        let selected = crate::models::selected_model(&catalog, session_model.as_ref(), config_model.as_ref())
-            .and_then(|r| catalog.model(&r.provider_id, &r.id).cloned());
-        let policy = selected.as_ref().unwrap_or(&resolved.model);
-        let hidden = model_hidden_tools(policy, websearch_disabled);
-        let policy_model = (policy.id.clone(), policy.model_id.clone());
-        sel.snapshot.direct.retain(|(name, _)| !hidden.contains(&name.as_str()));
-        sel.snapshot.codemode.retain(|(name, _)| !hidden.contains(&name.as_str()));
+        if sel.policy_model.is_none() {
+            let hidden = model_hidden_tools(Some((&policy_model.0, &policy_model.1)), websearch_disabled, sel.snapshot.full);
+            sel.snapshot.direct.retain(|(name, _)| !hidden.contains(&name.as_str()));
+            sel.snapshot.codemode.retain(|(name, _)| !hidden.contains(&name.as_str()));
+        }
         Ok(Loaded { sel, resolved, messages, initial, rendered, websearch_disabled, policy_model })
     }
 
     /// `opencode.tool.websearch`'s hook: `websearch.default()` fails with `WebSearch.Disabled`, or there are no
     /// providers (policy can remove every one, and the model shouldn't be offered a tool that can't search).
-    async fn websearch_disabled(&self, sel: &Selected) -> bool {
-        let Some(websearch) = self.app.plugins.websearch_for(&sel.location.key) else { return false };
-        if let Some(selection) = crate::plugins::config_websearch_selection(&sel.location.entries) {
+    async fn websearch_disabled(&self, location: &Location) -> bool {
+        let Some(websearch) = self.app.plugins.websearch_for(&location.key) else { return false };
+        if let Some(selection) = crate::plugins::config_websearch_selection(&location.entries) {
             websearch.set_config_selection(Some(selection));
         }
         matches!(websearch.default_provider().await, Err(oc_tools::websearch::WebSearchError::Disabled))
@@ -900,13 +1193,12 @@ impl Engine {
         if step_limit {
             messages.push(LlmMessage::assistant(vec![ContentPart::text(MAX_STEPS_PROMPT)]));
         }
-        crate::prompt::unsupported_parts(&mut messages, &model.capabilities().input, &model.model.provider_id);
-        crate::prompt::bound_images(&mut messages);
+        crate::prompt::unsupported_parts(&mut messages, &model.capabilities().input, &model.model.provider_id, Some(model.language_model.route.api_name()));
+        crate::prompt::bound_media(&mut messages, crate::media_limit::bounds(&loaded.sel.session.id, model).as_ref());
         let mut req = LLMRequest::new(model.language_model.clone());
         req.system = crate::prompt::system_request(system, &loaded.initial, &loaded.rendered);
         req.messages = messages;
-        let freeform = model.capabilities().freeform.clone().unwrap_or_default();
-        req.tools = defs.into_iter().map(|d| ToolEntry::Tool(request_tool(d, &freeform))).collect();
+        req.tools = defs.into_iter().map(|d| ToolEntry::Tool(request_tool(d))).collect();
         if step_limit {
             req.tool_choice = Some(ToolChoice::from_str("none"));
         }
@@ -1018,19 +1310,13 @@ impl Engine {
             project: loaded.sel.location.project.clone(),
             mcp: loaded.sel.mcp.clone(),
             full_codemode: full_codemode(entries),
+            environments: environments(&self.app, entries, &loaded.sel.session),
             skills: Arc::new(
                 loaded
                     .sel
                     .skills
                     .iter()
-                    .map(|s| oc_tools::host::SkillInfo {
-                        id: s.id.clone(),
-                        name: s.name.clone(),
-                        description: s.description.clone(),
-                        path: s.path.clone(),
-                        content: s.content.clone(),
-                        files: s.files.clone(),
-                    })
+                    .map(crate::host::skill_info)
                     .collect(),
             ),
         })
@@ -1038,15 +1324,32 @@ impl Engine {
 
     /// `drain`: `Effect.fn("SessionRunner.drain", { root: true })`, so each drain is one turn under a trace of its
     /// own, whatever woke it (`oc_util::trace::root`); the work it forks keeps that trace.
-    pub async fn drain(self: &Arc<Self>, session_id: &str, force: bool, promotable: Scope, cancel: CancellationToken) -> Result<(), DrainError> {
+    ///
+    /// `continued` (`{_tag: "Continue", step: 1}`, #67880): the drain enters inside a turn a restart interrupted, so
+    /// it promotes steers only and a prompt queued meanwhile waits for the turn's idle boundary.
+    pub async fn drain(
+        self: &Arc<Self>,
+        session_id: &str,
+        force: bool,
+        promotable: Scope,
+        continued: bool,
+        cancel: CancellationToken,
+    ) -> Result<(), DrainError> {
         // Boxed: the turn's future is large and is not built on the execution task's stack.
-        oc_util::trace::root(Box::pin(self.drain_turn(session_id, force, promotable, cancel))).await
+        oc_util::trace::root(Box::pin(self.drain_turn(session_id, force, promotable, continued, cancel))).await
     }
 
-    async fn drain_turn(self: &Arc<Self>, session_id: &str, mut force: bool, promotable: Scope, cancel: CancellationToken) -> Result<(), DrainError> {
+    async fn drain_turn(
+        self: &Arc<Self>,
+        session_id: &str,
+        mut force: bool,
+        promotable: Scope,
+        continued: bool,
+        cancel: CancellationToken,
+    ) -> Result<(), DrainError> {
         let bus = &self.app.bus;
         let locks = &self.app.sessions.locks;
-        let mut continuing = false;
+        let mut continuing = continued;
         let mut step: u32 = 1;
         let mut entering = true;
         // Whether a step ran in this drain: only drains that ran the model reach the idle hook.
@@ -1086,15 +1389,21 @@ impl Engine {
                         } else if n.kind == "move" {
                             self.app.model_transport.close(session_id);
                             let p = &n.payload;
+                            let from = self.app.sessions.get(session_id).ok().map(|s| s.location);
+                            let to: oc_schema::types::LocationRef = serde_json::from_value(p["location"].clone())?;
                             bus.commit(vec![
                                 Durable1::from(SessionEvent::InboxDelivered { session_id: session_id.into(), inbox_id: n.id.clone() }),
                                 Durable1::from(SessionEvent::Moved {
                                     session_id: session_id.into(),
-                                    location: serde_json::from_value(p["location"].clone())?,
+                                    location: to.clone(),
                                     project_id: p["projectID"].as_str().unwrap_or_default().into(),
                                     subpath: p["subpath"].as_str().map(str::to_string),
                                 }),
                             ])?;
+                            // What the session left behind in its source location is settled there (#68080).
+                            if let Some(from) = from {
+                                self.app.settle_moved(session_id, &from, &to);
+                            }
                         }
                     }
                     next
@@ -1130,6 +1439,8 @@ impl Engine {
                         }
                         .await;
                         match result {
+                            // A completed compaction shrank the history, so the media caps learned for it lapse.
+                            Ok(crate::compaction::CompactOutcome::Completed) => crate::media_limit::clear_session(session_id),
                             Ok(_) => {}
                             Err(e) if e.downcast_ref::<crate::compaction::Interrupted>().is_some() || cancel.is_cancelled() => {
                                 fail(SessionError::new("aborted", "Compaction cancelled"))?;
@@ -1196,6 +1507,12 @@ impl Engine {
         if self.goal_enabled(&session) {
             self.goal_idle(session_id, &background).await;
         }
+        // opencode.provider.claude-agent (2.4.3): a finished subagent is rarely messaged again, so its local agent CLI
+        // process stops without waiting for the idle timer. Background work, its own or a descendant's, wakes it
+        // again, so its process stays until none is left.
+        if background.is_empty() && session.parent_id.is_some() && self.app.plugins.builtin_enabled(&key, crate::claude_agent::PLUGIN_ID) {
+            self.app.plugins.claude.registry.retire(session_id);
+        }
         if self.app.plugins.has_hook(&key, "session.experimental.idle", None) {
             let event = serde_json::json!({ "sessionID": session_id, "background": background });
             self.app.plugins.trigger(&key, "session.experimental.idle", event).await.map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1229,6 +1546,9 @@ impl Engine {
         let mut initial = Some(first);
         let mut recover_continuation = true;
         let mut recover_overflow = true;
+        let mut recover_signature = true;
+        // Trims after a media-count or payload-too-large rejection (`MAX_MEDIA_RECOVERIES`, 2.4.6 #68824).
+        let mut media_recoveries = MAX_MEDIA_RECOVERIES;
         loop {
             let loaded = match initial.take() {
                 Some(l) => l,
@@ -1240,6 +1560,7 @@ impl Engine {
             match self.compact(&loaded, crate::compaction::Trigger::Auto, cancel.clone()).await {
                 Ok(crate::compaction::CompactOutcome::Failed(e)) => return Err(DrainError::Failed(crate::errors::StepFailed(e).into())),
                 Ok(crate::compaction::CompactOutcome::Completed) => {
+                    crate::media_limit::clear_session(&session_id);
                     assistant = oc_schema::id::message();
                     continue;
                 }
@@ -1317,6 +1638,17 @@ impl Engine {
                     let key = session_id.clone();
                     Some(Arc::new(move || app.coordinator.get().and_then(|c| c.interruption(&key))))
                 },
+                stop_reason: {
+                    let app = self.app.clone();
+                    let key = session_id.clone();
+                    let stop: step::StopReason = Arc::new(move || {
+                        let (app, key) = (app.clone(), key.clone());
+                        Box::pin(async move {
+                            app.stop_execution(&key, crate::coordinator::Reason::User).await;
+                        })
+                    });
+                    Some(stop)
+                },
                 recover_overflow: {
                     let this = self.clone();
                     let loaded_ref = &loaded;
@@ -1332,6 +1664,49 @@ impl Engine {
                         })
                     })
                 },
+                recover_media: {
+                    let loaded_ref = &loaded;
+                    let session_id = session_id.clone();
+                    let remaining = media_recoveries;
+                    Box::new(move |failure: &oc_ai::AIError, request: &oc_ai::LLMRequest| {
+                        if remaining == 0 {
+                            return false;
+                        }
+                        let (counts, bytes) = crate::prompt::measure_media(&request.messages);
+                        if failure.classification() == Some(oc_ai::error::FailureClassification::MediaLimit) {
+                            let detail = [Some(failure.message.as_str()), failure.body.as_deref()]
+                                .into_iter()
+                                .flatten()
+                                .filter(|v| !v.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            return crate::media_limit::record_count_failure(&session_id, &loaded_ref.resolved, &detail, counts);
+                        }
+                        crate::media_limit::record_payload_failure(&session_id, &loaded_ref.resolved, bytes)
+                    })
+                },
+                recover_signature: {
+                    let loaded_ref = &loaded;
+                    let enabled = recover_signature;
+                    Box::new(move || {
+                        if enabled {
+                            crate::thinking_signature::reject(&loaded_ref.resolved);
+                        }
+                        enabled
+                    })
+                },
+                // The daemon ticket's handoff is not modelled; with `full_codemode`, a planned Code Mode handoff.
+                handing_off: full_codemode(&loaded.sel.location.entries).then(|| {
+                    let app = self.app.clone();
+                    let handing_off: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || app.server_handoff.active());
+                    handing_off
+                }),
+                // `codemode_agents`: a child that must answer with a schema ends its turn once `structured_output`
+                // accepts the result.
+                ends_turn_tool: (oc_config::flag::enabled(&loaded.sel.location.entries, "codemode_agents")
+                    && crate::codemode_agents::session_marker(&loaded.sel.session.id, loaded.sel.session.metadata.as_ref())
+                        .is_some_and(|m| m.structured))
+                .then(|| crate::codemode_agents::OUTPUT_TOOL.to_string()),
             })
             .await;
             match outcome {
@@ -1344,6 +1719,14 @@ impl Engine {
                 }
                 Ok(Outcome::Retry { error, decision, fresh_assistant }) => {
                     crate::retry::wait(&self.app.bus, &session_id, &assistant, decision, error, &cancel).await?;
+                    // Stopped while waiting, an assistant the retry would have reused has no terminal yet; a shutdown
+                    // leaves it for the resumed turn (#68113).
+                    if cancel.is_cancelled()
+                        && !fresh_assistant
+                        && self.app.coordinator.get().and_then(|c| c.interruption(&session_id)) != Some(crate::coordinator::Reason::Shutdown)
+                    {
+                        self.app.bus.commit_one(settle_assistant(&session_id, &assistant))?;
+                    }
                     // A failure after output started keeps that message; the retry streams into a new one and history
                     // replays the failed one cut at its last local call that ran (no continuation prompt since 2.3.0).
                     if fresh_assistant {
@@ -1374,9 +1757,12 @@ impl Engine {
                 }
                 Ok(Outcome::Compacted) => {
                     recover_overflow = false;
+                    crate::media_limit::clear_session(&session_id);
                     assistant = oc_schema::id::message();
                 }
+                Ok(Outcome::TrimMedia) => media_recoveries -= 1,
                 Ok(Outcome::RecoverFull) => recover_continuation = false,
+                Ok(Outcome::RequireSignature) => recover_signature = false,
                 Err(StepError::Interrupted) => return Err(DrainError::Interrupted),
                 Err(StepError::Failed(f)) => return Err(DrainError::Failed(f.into())),
                 Err(StepError::Defect(e)) => return Err(DrainError::Failed(e)),
@@ -1431,8 +1817,16 @@ fn settle_stale(bus: &Bus, session: &str) -> anyhow::Result<()> {
             }
         }
     }
-    for (_, m) in &msgs {
+    // `SessionHistory.incompleteAssistants`: the assistants since the latest completed compaction that never
+    // published a terminal.
+    let since = msgs
+        .iter()
+        .filter(|(_, m)| matches!(m, Message::Compaction(c) if matches!(c.status, CompactionStatus::Completed { .. })))
+        .map(|(seq, _)| *seq)
+        .max();
+    for (seq, m) in &msgs {
         let Message::Assistant(a) = m else { continue };
+        let orphan = a.time.completed.is_none() && since.is_none_or(|since| *seq >= since);
         for item in &a.content {
             let oc_schema::message::AssistantContent::Tool { id, name, executed, state, .. } = item else { continue };
             let metadata = match state {
@@ -1458,8 +1852,28 @@ fn settle_stale(bus: &Bus, session: &str) -> anyhow::Result<()> {
                 native: None,
             })?;
         }
+        // `settleAssistant` (2.4.5, #68113): its row must not stay open.
+        if orphan {
+            bus.commit_one(settle_assistant(session, &a.id))?;
+        }
     }
     Ok(())
+}
+
+/// `settleAssistant`: the terminal of an assistant whose step never published one (`Step interrupted`).
+fn settle_assistant(session: &str, assistant: &str) -> SessionEvent {
+    SessionEvent::StepFailed {
+        session_id: session.into(),
+        assistant_message_id: assistant.into(),
+        error: SessionError::new("aborted", "Step interrupted"),
+        finish: None,
+        raw_finish: None,
+        native: None,
+        cost: None,
+        tokens: None,
+        snapshot: None,
+        files: None,
+    }
 }
 
 /// What an automation's work needs from a location (`automation.ts` runs it under `instances.provide` or
@@ -1505,6 +1919,7 @@ impl Engine {
         let mcp = self.mcp(&location).await;
         let registry = self.artifact_registry(&location, self.base_registry(&location, &mcp).await).await;
         let registry = self.post_registry(&location.key, self.app.plugins.tools(&location.key, registry).await);
+        let registry = crate::automation::tools::confine(registry, &session.location);
         let entries = &location.entries;
         let config = ToolConfig {
             tool_output_max_lines: oc_config::fold::tool_output(entries).and_then(|t| t.max_lines).map(|v| v as usize),
@@ -1572,6 +1987,10 @@ impl Engine {
             namespaces: env.registry.namespaces().to_vec(),
             execute_enabled: true,
             registered: env.registry.list(),
+            // Automation code runs with full Code Mode's globals when the flag is on (2.4.5).
+            full: full_codemode(&env.location.entries),
+            // Automation code gets no agent() or llm(): its checks run without a session turn.
+            agents: false,
         };
         let host: Arc<dyn oc_tools::ToolHost> = Arc::new(crate::host::CoreHost {
             app: self.app.clone(),
@@ -1580,9 +1999,15 @@ impl Engine {
             location: Some(env.location.key.clone()),
             engine: Some(self.me.clone()),
             blocking_parent: None,
+            durable: false,
+            // `Tool.check` runs automation code (`context.automation`).
+            automation: true,
+            environments: environments(&self.app, &env.location.entries, session),
         });
         let ctx = ToolContext {
             codemode: false,
+            parent_call_id: None,
+            calls: None,
             session_id: session.id.clone(),
             message_id: message_id.to_string(),
             call_id: String::new(),
@@ -1598,7 +2023,7 @@ impl Engine {
             config: env.config.clone(),
             host,
         };
-        let hooks: Arc<dyn oc_tools::registry::ExecuteHooks> = Arc::new(CoreHooks {
+        let core_hooks = Arc::new(CoreHooks {
             snapshot: snapshot.clone(),
             repair: self.app.plugins.builtin_enabled(&env.location.key, oc_tools::repair::PLUGIN_ID),
             plan: (agent == "plan").then(|| PlanHooks { dir: crate::agent::plan_dir(&self.app.global.home).display().to_string() }),
@@ -1606,7 +2031,12 @@ impl Engine {
             key: env.location.key.clone(),
             notes: Default::default(),
             in_program: Default::default(),
+            nested: Default::default(),
         });
+        // `tool.call` reaches only the check's tools.
+        let mut ctx = ctx;
+        ctx.calls = Some(Arc::new(NestedCalls { hooks: core_hooks.clone() }));
+        let hooks: Arc<dyn oc_tools::registry::ExecuteHooks> = core_hooks;
         crate::codemode::check(&snapshot, code, bindings, limits, ctx, hooks).await
     }
 }
@@ -1627,6 +2057,8 @@ struct LocalTools {
     mcp: Arc<oc_mcp::manager::McpManager>,
     /// `experimental.full_codemode` at the session's location: slow `execute` calls move to the background.
     full_codemode: bool,
+    /// The paired machines and the session's cwd at this step, while `machines` is on.
+    environments: Option<oc_tools::environment::Environments>,
 }
 
 impl LocalTools {
@@ -1638,8 +2070,27 @@ impl LocalTools {
             location: Some(self.key.clone()),
             engine: Some(Arc::downgrade(&self.engine)),
             blocking_parent,
+            durable: self.full_codemode,
+            automation: false,
+            environments: self.environments.clone(),
         })
     }
+}
+
+/// `machines` is on and the session is on this server's own Location (no workspace).
+fn machines_on(entries: &[oc_config::schema::Entry], session: &SessionInfo) -> bool {
+    session.location.workspace_id.is_none() && oc_config::flag::enabled(entries, "machines")
+}
+
+/// What a session's tools reach other environments through: the paired machines and the session's cwd, read once
+/// per step (`Environment.CurrentWorkingDirectory`), so a `cd` takes effect from the next step. Only while `machines`
+/// is on and the session is on this server's own Location (no workspace).
+fn environments(app: &App, entries: &[oc_config::schema::Entry], session: &SessionInfo) -> Option<oc_tools::environment::Environments> {
+    if !machines_on(entries, session) {
+        return None;
+    }
+    let cwd = app.db.session_cwd(&session.id).ok().flatten().and_then(|place| oc_tools::environment::Place::from_json(&place));
+    Some(oc_tools::environment::Environments { machines: app.machines(), cwd })
 }
 
 #[async_trait]
@@ -1650,6 +2101,8 @@ impl ToolRunner for LocalTools {
         let host = self.host(None);
         let ctx = ToolContext {
             codemode: false,
+            parent_call_id: None,
+            calls: None,
             session_id: self.session.id.clone(),
             message_id: self.message_id.clone(),
             call_id: call.id.clone(),
@@ -1675,8 +2128,12 @@ impl ToolRunner for LocalTools {
             key: self.key.clone(),
             notes: Default::default(),
             in_program: Default::default(),
+            nested: Default::default(),
         });
         let hooks: Arc<dyn oc_tools::registry::ExecuteHooks> = core_hooks.clone();
+        // `tool.call` (2.4.3) reaches every tool this request offers, directly or inside Code Mode.
+        let mut ctx = ctx;
+        ctx.calls = Some(Arc::new(NestedCalls { hooks: core_hooks.clone() }));
         // `Snapshot.execute` (core/src/tool.ts): before hook, availability for this request, then the tool.
         let (mut name, mut input) = (call.name.clone(), call.input);
         let execute_enabled = self.snapshot.execute_enabled;
@@ -1722,23 +2179,51 @@ impl ToolRunner for LocalTools {
                             let execute: crate::codemode_job::Execute = Box::new(move |ctx| {
                                 Box::pin(async move { oc_tools::registry::execute_tool(tool.as_ref(), &id, input, ctx, hooks.as_ref()).await })
                             });
-                            crate::codemode_job::run(self.engine.app.clone(), job, ctx, output, execute).await
+                            let options = crate::codemode_job::Options::default();
+                            crate::codemode_job::run(self.engine.app.clone(), job, ctx, output, options, execute).await
                         } else {
                             oc_tools::registry::execute_tool(tool.as_ref(), &id, input, ctx, hooks.as_ref()).await
                         }
                     } else if real == oc_codemode::execute_tool::NAME && execute_enabled {
-                        let tool = crate::codemode::ExecuteTool(self.snapshot.clone(), hooks.clone(), self.full_codemode);
-                        if self.full_codemode {
+                        let durable = |job: Option<String>| {
+                            self.full_codemode.then(|| crate::codemode_runs::Durable { app: self.engine.app.clone(), job })
+                        };
+                        let agents = self.snapshot.agents.then(|| crate::codemode_agents::Setup {
+                            app: self.engine.app.clone(),
+                            engine: Arc::downgrade(&self.engine),
+                        });
+                        let mut tool =
+                            crate::codemode::ExecuteTool(self.snapshot.clone(), hooks.clone(), self.full_codemode, durable(None), agents);
+                        // Decoded as the tool will and prepared before a job starts, so bad code or invalid input fails
+                        // on this call and starts no job (2.4.5).
+                        let prepared = || {
+                            oc_tools::Tool::validate(&tool, &input).is_empty()
+                                && input
+                                    .get("code")
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(|code| oc_codemode::input_blocks::prepare(code).is_ok())
+                        };
+                        if self.full_codemode && prepared() {
+                            let options =
+                                if self.snapshot.full { crate::codemode_job::Options::of(&input) } else { Default::default() };
                             // `CodeModeJob.Current`: only a session drain hands a slow script to the background.
                             let id = crate::codemode_job::id();
+                            // Inside the job the run is the job (`CodeModeJob.RunID`).
+                            tool.3 = durable(Some(id.clone()));
                             let mut ctx = ctx;
                             ctx.host = self.host(Some(id.clone()));
+                            // `runDurable` saves the run as it starts: before the receipt of a script started in the
+                            // background, and before a foreground script's wait.
+                            if !ctx.codemode && ctx.parent_call_id.is_none() {
+                                let data = serde_json::json!({ "runID": id });
+                                ctx.host.tool_durable(&ctx.session_id, &ctx.message_id, &ctx.call_id, data).await;
+                            }
                             let output = crate::codemode_job::Output { max_lines, max_bytes, data: data.clone() };
                             let hooks = hooks.clone();
                             let execute: crate::codemode_job::Execute = Box::new(move |ctx| {
                                 Box::pin(async move { oc_tools::registry::execute_tool(&tool, &real, input, ctx, hooks.as_ref()).await })
                             });
-                            crate::codemode_job::run(self.engine.app.clone(), id, ctx, output, execute).await
+                            crate::codemode_job::run(self.engine.app.clone(), id, ctx, output, options, execute).await
                         } else {
                             oc_tools::registry::execute_tool(&tool, &real, input, ctx, hooks.as_ref()).await
                         }
@@ -1815,6 +2300,9 @@ struct CoreHooks {
     notes: parking_lot::Mutex<HashMap<String, Misplaced>>,
     /// Top-level calls that ran as Code Mode calls.
     in_program: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// Calls a tool made through `context.tool.call` (2.4.3), running now: their hook events' `info` is the called
+    /// tool's registration wherever the request offers it.
+    nested: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
 /// A top-level call to a name that is not one of the request's direct tools but resolves to a registered tool
@@ -1847,19 +2335,85 @@ impl Misplaced {
     }
 }
 
+/// Every tool a request offers, directly or inside Code Mode (`reachable` in upstream's `Tool.snapshot`).
+fn reachable(snapshot: &Snapshot) -> impl Iterator<Item = &(String, Arc<dyn oc_tools::Tool>)> {
+    // Without Code Mode its tools are direct tools already.
+    snapshot.direct.iter().chain(snapshot.codemode.iter().filter(|_| snapshot.execute_enabled))
+}
+
+/// `Tool.Context.tool` (2.4.3, #66919): `calls` in upstream's `Tool` service, over the request's tools and hooks.
+struct NestedCalls {
+    hooks: Arc<CoreHooks>,
+}
+
+/// Keeps a call listed among [`CoreHooks::nested`] while it runs.
+struct NestedCall<'a>(&'a CoreHooks, String);
+
+impl Drop for NestedCall<'_> {
+    fn drop(&mut self) {
+        self.0.nested.lock().remove(&self.1);
+    }
+}
+
+#[async_trait]
+impl oc_tools::ToolCalls for NestedCalls {
+    async fn call(
+        &self,
+        parent: &ToolContext,
+        name: &str,
+        input: serde_json::Value,
+    ) -> Result<oc_tools::ToolResult, oc_tools::ToolError> {
+        let snapshot = &self.hooks.snapshot;
+        // `CodeModeTool.find`: a registry ID, else a Code Mode path.
+        let found = reachable(snapshot)
+            .find(|(id, _)| id == name)
+            .or_else(|| reachable(snapshot).find(|(_, tool)| crate::codemode::qualified_name(tool.as_ref()) == name))
+            .cloned();
+        let Some((id, tool)) = found else {
+            return Err(oc_tools::ToolError::new(format!("No tool named \"{name}\" is available to this call.")));
+        };
+        let mut ctx = parent.clone();
+        ctx.call_id = oc_schema::id::ascending("call");
+        // Its permission requests show on the call the model made.
+        let _nested = crate::permission::nested(&ctx.call_id, &parent.call_id);
+        // The call the transcript shows, which tools such as shell record their work under, as in Code Mode.
+        ctx.parent_call_id = Some(parent.parent_call_id.clone().unwrap_or_else(|| parent.call_id.clone()));
+        // Progress belongs to the outer call, and a stop is its to handle.
+        ctx.progress = Arc::new(|_| {});
+        ctx.stop = oc_tools::Stop::none();
+        self.hooks.nested.lock().insert(ctx.call_id.clone());
+        let _listed = NestedCall(&self.hooks, ctx.call_id.clone());
+        // A plugin may rename the call to another tool the request offers.
+        let (mut hooked, mut input) = (id.clone(), input);
+        oc_tools::registry::ExecuteHooks::before(self.hooks.as_ref(), &mut hooked, &mut input, &ctx).await?;
+        let (name, tool) = if hooked == id {
+            (id, tool)
+        } else {
+            match reachable(snapshot).find(|(id, _)| *id == hooked) {
+                Some((id, tool)) => (id.clone(), tool.clone()),
+                None => return Err(oc_tools::ToolError::new(format!("Tool is not available for this request: {hooked}"))),
+            }
+        };
+        oc_tools::registry::execute_tool(tool.as_ref(), &name, input, ctx, self.hooks.as_ref()).await
+    }
+}
+
 impl CoreHooks {
-    /// The `info` the `tool.execute.*` hooks get (2.4.1): the registration of the tool `name` runs as, a direct tool
-    /// for a top-level call or a Code Mode tool for a program's, or the `execute` tool's; none for an unknown name.
     /// The hook events' `info` (2.4.1): the registration of the tool a call names. A call from inside Code Mode
     /// names a Code Mode tool; a top-level call names `execute` or a direct tool, so a model's top-level call to a
-    /// Code Mode tool has none (upstream `Tool.snapshot`'s `initial`).
-    fn info(&self, name: &str, codemode: bool) -> Option<serde_json::Value> {
-        if codemode {
+    /// Code Mode tool has none (upstream `Tool.snapshot`'s `initial`). A call made through `context.tool.call`
+    /// (2.4.3) names any tool the request offers.
+    fn info(&self, name: &str, ctx: &ToolContext) -> Option<serde_json::Value> {
+        if self.nested.lock().contains(&ctx.call_id) {
+            let (_, tool) = reachable(&self.snapshot).find(|(id, _)| id == name)?;
+            return Some(crate::plugins::tool_json(name, tool.as_ref()));
+        }
+        if ctx.codemode {
             let tool = self.snapshot.codemode_tool(name)?;
             return Some(crate::plugins::tool_json(name, tool.as_ref()));
         }
         if name == oc_codemode::execute_tool::NAME {
-            let tool = crate::codemode::ExecuteTool(self.snapshot.clone(), Arc::new(oc_tools::registry::NoHooks), false);
+            let tool = crate::codemode::ExecuteTool(self.snapshot.clone(), Arc::new(oc_tools::registry::NoHooks), false, None, None);
             return Some(crate::plugins::tool_json(name, &tool));
         }
         let tool = self.snapshot.direct_tool(name)?;
@@ -1902,7 +2456,7 @@ impl oc_tools::registry::ExecuteHooks for CoreHooks {
             return Ok(());
         }
         let mut event = serde_json::json!({ "tool": tool });
-        if let Some(info) = self.info(tool, ctx.codemode) {
+        if let Some(info) = self.info(tool, ctx) {
             event["info"] = info;
         }
         event["codemode"] = ctx.codemode.into();
@@ -1965,7 +2519,7 @@ impl oc_tools::registry::ExecuteHooks for CoreHooks {
             return;
         }
         let mut event = serde_json::json!({ "tool": tool });
-        if let Some(info) = self.info(tool, ctx.codemode) {
+        if let Some(info) = self.info(tool, ctx) {
             event["info"] = info;
         }
         event["codemode"] = ctx.codemode.into();
@@ -2088,8 +2642,8 @@ impl Driver for ExecutionDriver {
         }
     }
 
-    async fn drain(&self, key: &str, force: bool, scope: Scope, cancel: CancellationToken) -> Result<(), DrainError> {
-        let r = self.engine.drain(key, force, scope, cancel).await;
+    async fn drain(&self, key: &str, force: bool, scope: Scope, continued: bool, cancel: CancellationToken) -> Result<(), DrainError> {
+        let r = self.engine.drain(key, force, scope, continued, cancel).await;
         if let Err(DrainError::Failed(e)) = &r {
             tracing::error!(sessionID = key, error = %e, "Failed to drain Session");
         }
@@ -2156,44 +2710,39 @@ pub(crate) fn request_cache(model: &oc_ai::catalog::ResolvedModel) -> Option<oc_
     Some(oc_ai::CachePolicy::Object(oc_ai::CachePolicyObject { ttl: Some(ttl.to_string()), ..Default::default() }))
 }
 
-/// A tool definition as the model request carries it: `freeform` only when the model lists that format
-/// (`SessionModelRequest.prepare`), so other models get the tool's JSON form.
-pub(crate) fn request_tool(definition: oc_tools::ToolDefinition, supported: &[oc_schema::FreeformFormat]) -> ToolDefinition {
-    let freeform = definition.freeform.filter(|f| supported.contains(&f.format()));
-    ToolDefinition::new(definition.name, definition.description, definition.input_schema).with_freeform(freeform)
+/// A tool definition as the model request carries it (`SessionModelRequest.prepare`). Its declared `freeform`
+/// format goes along: the AI package matches it against the formats the model takes, so other models get the
+/// tool's JSON form.
+pub(crate) fn request_tool(definition: oc_tools::ToolDefinition) -> ToolDefinition {
+    ToolDefinition::new(definition.name, definition.description, definition.input_schema).with_freeform(definition.freeform)
 }
 
 #[cfg(test)]
 mod freeform_tests {
     use super::*;
-    use oc_schema::{Freeform, FreeformFormat};
+    use oc_schema::Freeform;
     use serde_json::{json, Value};
 
-    /// session-model-request-hooks.test.ts "advertises only supported freeform formats without removing tools or
-    /// changing the shared definitions" (2.3.0).
+    /// session-model-request-hooks.test.ts "passes declared freeform formats through for the AI package to match
+    /// against the model" (2.4.3).
     #[test]
-    fn advertises_only_supported_freeform_formats() {
+    fn passes_declared_freeform_formats_through() {
         let input_schema = json!({ "type": "object", "properties": { "value": { "type": "string" } }, "required": ["value"] });
-        let formats =
-            [Freeform::Text, Freeform::Regex { pattern: "[0-9]+".into() }, Freeform::Lark { grammar: "start: \"x\"".into() }];
+        let formats = [Freeform::text(), Freeform::regex("[0-9]+"), Freeform::lark("start: \"x\"")];
         let definitions: Vec<oc_tools::ToolDefinition> = formats
             .iter()
             .map(|f| oc_tools::ToolDefinition::new(f.format().as_str(), "", input_schema.clone()).with_freeform(Some(f.clone())))
             .collect();
-        let cases: [&[FreeformFormat]; 4] = [&[], &[], &[FreeformFormat::Text, FreeformFormat::Lark], &[FreeformFormat::Regex]];
-        for supported in cases {
-            let tools: Vec<(String, Value, Option<Freeform>)> = definitions
-                .iter()
-                .cloned()
-                .map(|d| request_tool(d, supported))
-                .map(|t| (t.name, Value::Object(t.input_schema), t.freeform))
-                .collect();
-            let expected: Vec<(String, Value, Option<Freeform>)> = formats
-                .iter()
-                .map(|f| (f.format().as_str().to_string(), input_schema.clone(), supported.contains(&f.format()).then(|| f.clone())))
-                .collect();
-            assert_eq!(tools, expected);
-        }
+        // Whatever formats the model lists, the request carries each tool's declared one.
+        let tools: Vec<(String, Value, Option<Freeform>)> = definitions
+            .iter()
+            .cloned()
+            .map(request_tool)
+            .map(|t| (t.name, Value::Object(t.input_schema), t.freeform))
+            .collect();
+        let expected: Vec<(String, Value, Option<Freeform>)> =
+            formats.iter().map(|f| (f.format().as_str().to_string(), input_schema.clone(), Some(f.clone()))).collect();
+        assert_eq!(tools, expected);
         // The shared definitions keep their encoding.
         assert!(definitions.iter().all(|d| d.freeform.is_some()));
     }

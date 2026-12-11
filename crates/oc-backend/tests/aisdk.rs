@@ -271,6 +271,22 @@ async fn plugin_aisdk_and_http_hooks() {
 }
 
 #[tokio::test]
+async fn an_http_request_hook_answer_skips_the_aisdk_provider() {
+    require_bun!();
+    // 2.4.5 (#67635): the hook's `response` is the answer; the provider is not called and `http.response` still runs.
+    let s = setup(json!([fixture("v245-plugin")]), "fixture/m1", vec![]).await;
+    let session = s.h.session().await;
+    s.run(&session, "answer locally").await;
+    let text = s.content(&session).into_iter().rfind(|c| c["type"] == "text").expect("text");
+    assert_eq!(text["text"], "answered by plugin", "{text}");
+    assert!(s.mock.requests.lock().iter().all(|(_, b)| !b.to_string().contains("answer locally")), "the provider was called");
+    let key = format!("{}response", oc_plugin::storage::namespace("fixture.v245"));
+    let response = s.h.app.db.kv_get(&key).unwrap().expect("http.response ran");
+    assert_eq!(response["status"], 200);
+    s.h.app.plugins.shutdown().await;
+}
+
+#[tokio::test]
 async fn provider_errors_and_initialization_failures() {
     require_bun!();
     let s = setup(json!([]), "fixture/m1", vec![Turn::Status(400)]).await;
@@ -279,6 +295,8 @@ async fn provider_errors_and_initialization_failures() {
     let messages = s.messages(&session);
     let failed = messages.iter().filter(|m| m["type"] == "assistant").last().expect("assistant");
     assert_eq!(failed["error"]["message"], "bad request from mock", "{failed}");
+    // The SDK streamed nothing, so the step never started streaming (2.4.5 starts it with the first event).
+    assert!(failed["time"].get("streamed").is_none(), "{failed}");
 
     // A package that cannot be loaded fails model initialization.
     let r = s.h.post(&format!("/api/session/{session}/model"), json!({ "model": { "providerID": "broken", "id": "m1" } })).await;

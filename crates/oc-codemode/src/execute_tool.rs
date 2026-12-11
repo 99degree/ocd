@@ -15,12 +15,68 @@ pub const NAME: &str = "execute";
 pub const DESCRIPTION: &str = concat!(
     "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.\n",
     "Write plain JavaScript and send it exactly as written: no code fence, and no JSON or other wrapper around it.\n",
+    "Each call is a fresh program; nothing carries over from earlier calls.\n",
     "`fetch` is available for HTTP requests. Imports, direct filesystem access, and timers are unavailable: there is no `setTimeout` or sleep. All other external access goes through `tools`.\n",
     "Inside `execute`, the only callable tools are those explicitly listed in the Code Mode catalog instructions or returned by the `search` function. Ignore tools shown outside the Code Mode catalog. They are not available in the Code Mode runtime.\n",
     "Call tools through `tools` using only exact paths and signatures from the catalog. Do not infer or normalize tool names; preserve bracket notation such as `tools.<namespace>[\"tool-name\"](input)`.\n",
     "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.\n",
-    "Await every call whose completion matters; pending calls are interrupted when execution ends. Run independent calls concurrently with `Promise.allSettled`."
+    "Await every call whose completion matters; pending calls are interrupted when execution ends. Do as much as you can in one script: start independent calls together with `Promise.allSettled`, and run dependent steps in order."
 );
+
+/// The description with `full_codemode` (2.4.5): the runtime also has Bun's file APIs, a script runs as a job that
+/// moves to the background after its timeout, and input blocks are described (`description(true)`).
+pub const FULL_DESCRIPTION: &str = concat!(
+    "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose their results.\n",
+    "Write plain JavaScript and send it exactly as written: no code fence, and no JSON or other wrapper around it.\n",
+    "Each call is a fresh program; nothing carries over from earlier calls.\n",
+    "`fetch` is available for HTTP requests, and Bun's file APIs (`Bun.file`, `Bun.write`, `Bun.Glob`) for files, in place of Node's `fs`. Imports and timers are unavailable: there is no `setTimeout` or sleep. All other external access goes through `tools`.\n",
+    "Inside `execute`, the only callable tools are those explicitly listed in the Code Mode catalog instructions or returned by the `search` function. Ignore tools shown outside the Code Mode catalog. They are not available in the Code Mode runtime.\n",
+    "Call tools through `tools` using only exact paths and signatures from the catalog. Do not infer or normalize tool names; preserve bracket notation such as `tools.<namespace>[\"tool-name\"](input)`.\n",
+    "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.\n",
+    "Await every call whose completion matters; pending calls are interrupted when execution ends. Do as much as you can in one script: start independent calls together with `Promise.allSettled`, and run dependent steps in order.\n",
+    "A script still running after its timeout (2 minutes by default) moves to the background and keeps running; with `background: true` it starts there. Its result arrives later as a <background-result> message that wakes this session, even after your turn ends. Meanwhile, do other work or end your turn. Don't poll, sleep, or run it again.\n",
+    "Put multi-line text in an input block and read it as `inputs.<name>`; nothing in it needs escaping. Pick a tag that doesn't appear in the text. To end the text with a newline, leave an empty line before the closing tag.\n",
+    "// @input: readme <<'END'\n",
+    "Run `npm run ${task}` from C:\\work\\app\n",
+    "END\n",
+    "await tools.write({ path: \"README.md\", content: inputs.readme })\n",
+    "A multi-line command works the same way: `tools.shell({ command: inputs.cmd })`."
+);
+
+/// The model-facing description: [`FULL_DESCRIPTION`] with `full_codemode`, else [`DESCRIPTION`].
+pub fn description(full: bool) -> &'static str {
+    if full { FULL_DESCRIPTION } else { DESCRIPTION }
+}
+
+/// The default wait of a full Code Mode script before it moves to the background (`BLOCK_TIMEOUT`, 2 minutes).
+pub const BLOCK_TIMEOUT_MS: u64 = 2 * 60 * 1_000;
+
+/// `FullInput` (2.4.5): `CodeMode.Input` with the shell tool's `timeout` (a positive integer, in ms) and `background`,
+/// only with `full_codemode`, where every script runs as a job.
+pub fn full_input_schema() -> Json {
+    json!({
+        "type": "object",
+        "properties": {
+            "code": { "type": "string" },
+            "timeout": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "description": format!("Optional time in milliseconds to wait for the script before moving it to the background (default {BLOCK_TIMEOUT_MS}). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead.")
+            },
+            "background": {
+                "type": "boolean",
+                "description": "Start the script in the background and return its job ID at once, for work you don't need to wait on."
+            }
+        },
+        "required": ["code"],
+        "additionalProperties": false
+    })
+}
+
+/// The input schema: [`full_input_schema`] with `full_codemode`, else [`input_schema`].
+pub fn input_schema_for(full: bool) -> Json {
+    if full { full_input_schema() } else { input_schema() }
+}
 
 /// `{ code: string }` (`CodeMode.Input`).
 pub fn input_schema() -> Json {
@@ -135,6 +191,12 @@ fn parsed_json(parsed: &crate::stdlib::json::Parsed) -> Json {
 /// The text output of an execution: the value (strings verbatim, else compact JSON) or the error message plus
 /// suggestions not already contained, then `Warnings:` and `Logs:` sections.
 pub fn format_result(result: &ExecResult) -> String {
+    format_result_with(result, &[])
+}
+
+/// [`format_result`] with the execution's progress rows: a script stopped by a tool failure also names the call that
+/// failed and what already ran (2.4.3, #67075).
+pub fn format_result_with(result: &ExecResult, calls: &[ExecuteCall]) -> String {
     let output = match result {
         ExecResult::Success { value, .. } => format_value(value),
         ExecResult::Failure { error, .. } => {
@@ -143,6 +205,9 @@ pub fn format_result(result: &ExecResult) -> String {
                 if !error.message.contains(hint.as_str()) {
                     parts.push(hint.clone());
                 }
+            }
+            if error.kind == crate::interp::errors::DiagnosticKind::ToolFailure {
+                parts.extend(failed_call(calls));
             }
             js_trim(&parts.join("\n")).to_string()
         }
@@ -164,6 +229,63 @@ pub fn format_result(result: &ExecResult) -> String {
         _ => Some(output),
     };
     [output, warnings, logs].into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
+/// `failedCall`: which call failed and what already ran, since a script's earlier calls aren't undone. Only when one
+/// of several calls failed: the row is then the one that stopped the script, and a single call needs no pointing out.
+fn failed_call(calls: &[ExecuteCall]) -> Vec<String> {
+    let failed: Vec<&ExecuteCall> = calls.iter().filter(|call| call.status == CallStatus::Error).collect();
+    if failed.len() != 1 || calls.len() < 2 {
+        return Vec::new();
+    }
+    let call = failed[0];
+    let input = crate::data::stringify(&Json::Object(call.input.clone().unwrap_or_default()), "");
+    let units = crate::data::marked_units(&input);
+    let shown = if units.len() > 300 { format!("{}…", crate::data::marked_string(head_units(&units, 300))) } else { input };
+    let completed = calls.iter().filter(|call| call.status == CallStatus::Completed).count();
+    let mut lines = vec![String::new(), format!("Failed call: {}({shown})", call.tool)];
+    if completed > 0 {
+        lines.push(format!("Other calls completed: {completed}. A failed script doesn't undo them."));
+    }
+    lines
+}
+
+/// `TextBoundary.head`: the first `limit` UTF-16 code units, without a high surrogate whose pair the limit cut off.
+fn head_units(units: &[u16], limit: usize) -> &[u16] {
+    if units.len() <= limit {
+        return units;
+    }
+    let cut = if (0xD800..=0xDBFF).contains(&units[limit - 1]) { limit - 1 } else { limit };
+    &units[..cut]
+}
+
+// Rows are display only, since the tools already got the full input: each string keeps a head, and once one script's
+// rows hold the budget, long strings keep a short preview (2.4.3, #66816).
+const ROW_STRING_CHARS: usize = 16_000;
+const ROW_BUDGET_CHARS: usize = 1_000_000;
+const ROW_PREVIEW_CHARS: usize = 200;
+
+/// `capInput`: a row's input with each string capped, counting what the script's rows already hold in `shown`.
+fn cap_input(input: Map<String, Json>, shown: &mut usize) -> Map<String, Json> {
+    fn cap(value: Json, shown: &mut usize) -> Json {
+        match value {
+            Json::String(text) => {
+                let limit = if *shown < ROW_BUDGET_CHARS { ROW_STRING_CHARS } else { ROW_PREVIEW_CHARS };
+                let units = crate::data::marked_units(&text);
+                *shown += units.len().min(limit);
+                if units.len() > limit {
+                    // `value.slice(0, limit)`: a cut pair keeps its lone half, as JavaScript's slice does.
+                    Json::String(format!("{}… [{} more chars]", crate::data::marked_string(&units[..limit]), units.len() - limit))
+                } else {
+                    Json::String(text)
+                }
+            }
+            Json::Array(items) => Json::Array(items.into_iter().map(|item| cap(item, shown)).collect()),
+            Json::Object(fields) => Json::Object(fields.into_iter().map(|(key, item)| (key, cap(item, shown))).collect()),
+            other => other,
+        }
+    }
+    input.into_iter().map(|(key, value)| (key, cap(value, shown))).collect()
 }
 
 fn js_trim(s: &str) -> &str {
@@ -190,6 +312,32 @@ pub fn display_input(input: Option<&Json>) -> Option<Map<String, Json>> {
     }
 }
 
+/// `String(value)` for what a fetch `init.method` may hold.
+pub fn js_string(value: &HostValue) -> String {
+    match value {
+        HostValue::Undefined => "undefined".into(),
+        HostValue::Null => "null".into(),
+        HostValue::Bool(b) => b.to_string(),
+        HostValue::Number(n) => crate::number::to_string(*n),
+        HostValue::String(s) | HostValue::Url(s) => s.clone(),
+        HostValue::Array(items) | HostValue::WithRaw(items, _) => items
+            .iter()
+            .map(|item| match item {
+                HostValue::Undefined | HostValue::Null => String::new(),
+                item => js_string(item),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        HostValue::RegExp { source, flags } => format!("/{source}/{flags}"),
+        HostValue::Error { name, message, .. } => match (name.is_empty(), message.is_empty()) {
+            (_, true) => name.clone(),
+            (true, false) => message.clone(),
+            (false, false) => format!("{name}: {message}"),
+        },
+        _ => "[object Object]".into(),
+    }
+}
+
 /// What to show for a `fetch` call: its method (uppercased, default GET) and URL.
 pub fn fetch_display(args: &[HostValue]) -> Map<String, Json> {
     let url = match args.first() {
@@ -200,12 +348,11 @@ pub fn fetch_display(args: &[HostValue]) -> Map<String, Json> {
         Some(HostValue::Bool(b)) => b.to_string(),
         Some(_) => "[object Object]".into(),
     };
-    let method = args
-        .get(1)
-        .and_then(|init| init.field("method"))
-        .and_then(|m| m.as_str())
-        .map(|m| m.to_uppercase())
-        .unwrap_or_else(|| "GET".into());
+    // `String(init.method).toUpperCase()` whenever a method is given, even one that isn't a string (2.4.5, #68313).
+    let method = match args.get(1).and_then(|init| init.field("method")) {
+        None | Some(HostValue::Undefined) => "GET".into(),
+        Some(m) => js_string(m).to_uppercase(),
+    };
     let mut out = Map::new();
     out.insert("method".into(), Json::String(method));
     out.insert("url".into(), Json::String(url));
@@ -216,17 +363,20 @@ pub fn fetch_display(args: &[HostValue]) -> Map<String, Json> {
 /// `tool_before`/`tool_after`/`extension_before`/`extension_after` hooks and forward `rows()` as progress.
 #[derive(Default)]
 pub struct ProgressRows {
-    inner: Mutex<(Vec<ExecuteCall>, Vec<(u64, usize)>)>,
+    inner: Mutex<(Vec<ExecuteCall>, Vec<(u64, usize)>, usize)>,
 }
 
 impl ProgressRows {
     pub fn new() -> Self {
         Self::default()
     }
-    fn start(&self, id: u64, entry: ExecuteCall) -> Vec<ExecuteCall> {
+    fn start(&self, id: u64, mut entry: ExecuteCall) -> Vec<ExecuteCall> {
         let mut inner = self.inner.lock().unwrap();
         let index = inner.0.len();
         inner.1.push((id, index));
+        if let Some(input) = entry.input.take() {
+            entry.input = Some(cap_input(input, &mut inner.2));
+        }
         inner.0.push(entry);
         inner.0.clone()
     }
@@ -269,6 +419,11 @@ impl ProgressRows {
             _ => None,
         }
     }
+    /// `extension.before` for a call the host shows under a tool name of its own (Code Mode's `Bun` calls show as the
+    /// file tool they stand in for).
+    pub fn extension_row(&self, id: u64, tool: String, input: Map<String, Json>) -> Vec<ExecuteCall> {
+        self.start(id, ExecuteCall { tool, status: CallStatus::Running, input: Some(input) })
+    }
     pub fn rows(&self) -> Vec<ExecuteCall> {
         self.inner.lock().unwrap().0.clone()
     }
@@ -277,7 +432,7 @@ impl ProgressRows {
 /// Assembles the execute tool's output from an execution result, progress rows, and collected files.
 pub fn output(result: &ExecResult, tool_calls: Vec<ExecuteCall>, files: Vec<ExecuteFile>) -> ExecuteOutput {
     ExecuteOutput {
-        output: format_result(result),
+        output: format_result_with(result, &tool_calls),
         tool_calls,
         error: if result.ok() { None } else { Some(true) },
         files,
@@ -374,6 +529,11 @@ mod tests {
     fn display_inputs() {
         assert_eq!(display_input(Some(&json!({}))), None);
         assert_eq!(display_input(Some(&json!(5))).unwrap()["input"], json!(5));
+        let method = |m: HostValue| fetch_display(&[HostValue::str("https://x"), HostValue::Object(vec![("method".into(), m)])])["method"].clone();
+        assert_eq!(method(HostValue::Number(200.0)), "200");
+        assert_eq!(method(HostValue::Null), "NULL");
+        assert_eq!(method(HostValue::Object(vec![])), "[OBJECT OBJECT]");
+        assert_eq!(method(HostValue::Undefined), "GET");
         let d = fetch_display(&[HostValue::str("https://x"), HostValue::Object(vec![("method".into(), HostValue::str("post"))])]);
         assert_eq!(Json::Object(d), json!({"method": "POST", "url": "https://x"}));
     }

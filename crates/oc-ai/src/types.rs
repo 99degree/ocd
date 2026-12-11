@@ -335,6 +335,10 @@ pub struct Compatibility {
     pub supports_thinking_block_binding: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_effort_updates: Option<bool>,
+    /// Anthropic Messages: accepts system messages mid-conversation (`capabilities.systemUpdates`).
+    /// Overrides model-ID detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_system_updates: Option<bool>,
     /// `"assets" | "state" | "root"`: where a System One decision host reads media (models.dev
     /// `compatibility.media_input`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +367,7 @@ impl Compatibility {
             require_signature,
             supports_thinking_block_binding,
             supports_effort_updates,
+            supports_system_updates,
             media_input
         )
     }
@@ -742,7 +747,8 @@ pub struct ToolDefinition {
     pub input_schema: Object,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Object>,
-    /// Raw-text wire encoding for a tool with exactly one required string parameter (`LLM.Freeform`).
+    /// Raw-text wire encoding for a tool with exactly one required string parameter, or the one its `field` names
+    /// among others (`LLM.Freeform`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeform: Option<Freeform>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -772,14 +778,16 @@ impl ToolDefinition {
         self
     }
 
-    /// `ToolDefinition.freeformField`: the parameter a freeform call fills, the input schema's only property when it
-    /// is a required string.
-    pub fn freeform_field(schema: &Object) -> Option<String> {
-        let properties = schema.get("properties").and_then(Value::as_object)?;
-        if properties.len() != 1 {
+    /// `ToolDefinition.freeformField`: the parameter a freeform call fills, when it is a required string: the one the
+    /// format's `field` names, otherwise the input schema's only property.
+    pub fn freeform_field(schema: &Object, freeform: Option<&Freeform>) -> Option<String> {
+        let empty = Object::new();
+        let properties = schema.get("properties").and_then(Value::as_object).unwrap_or(&empty);
+        let named = freeform.and_then(Freeform::field);
+        if named.is_none() && properties.len() != 1 {
             return None;
         }
-        let (name, property) = properties.iter().next()?;
+        let (name, property) = properties.iter().find(|(name, _)| named.unwrap_or(name.as_str()) == name.as_str())?;
         if property.as_object()?.get("type").and_then(Value::as_str) != Some("string") {
             return None;
         }
@@ -1018,6 +1026,16 @@ impl FinishReasonDetails {
     }
     pub fn raw(normalized: FinishReason, raw: Option<String>) -> Self {
         Self { normalized, raw, category: None, explanation: None }
+    }
+    /// `detail` (2.4.5, #67401): the provider's human-readable explanation, `<explanation> (<category>)`, or
+    /// whichever of the two it gave.
+    pub fn detail(&self) -> Option<String> {
+        let explanation = self.explanation.as_deref().filter(|s| !s.is_empty());
+        let category = self.category.as_deref().filter(|s| !s.is_empty());
+        match (explanation, category) {
+            (Some(e), Some(c)) => Some(format!("{e} ({c})")),
+            (e, c) => e.or(c).map(str::to_string),
+        }
     }
 }
 

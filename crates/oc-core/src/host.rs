@@ -25,10 +25,106 @@ pub struct CoreHost {
     /// The background Code Mode job the tools run inside (`Job.BlockingParent`): their own waits don't hold the
     /// session.
     pub blocking_parent: Option<String>,
+    /// `full_codemode` at the session's location: direct durable calls save their data (`session.tool.durable`).
+    pub durable: bool,
+    /// The calls run inside an automation's code.
+    pub automation: bool,
+    /// The paired machines and the session's cwd, while `machines` is on and the session is on this server's own
+    /// Location; `None` keeps every path on this server.
+    pub environments: Option<oc_tools::environment::Environments>,
+}
+
+impl CoreHost {
+    /// Injects instruction files not already in the session's history as one synthetic message: each a local path
+    /// read here, or a file already read elsewhere (a paired machine's, `gpu:/work/AGENTS.md`) with its content.
+    fn inject_instructions(&self, session_id: &str, paths: Vec<(String, Option<String>)>) -> Result<(), String> {
+        let session = self.app.sessions.get(session_id).map_err(|e| e.to_string())?;
+        // Dedupe against paths already loaded into current history.
+        let loaded: Vec<String> = self
+            .app
+            .db
+            .session_messages(session_id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter_map(|(_, m)| match m {
+                oc_schema::Message::Synthetic { metadata: Some(meta), .. } => meta
+                    .get("instruction")
+                    .and_then(|i| i.get("paths"))
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let files: Vec<crate::instructions::File> = paths
+            .into_iter()
+            .filter(|(p, _)| !loaded.contains(p))
+            .filter_map(|(p, content)| match content {
+                Some(content) => Some(crate::instructions::File { path: p, content }),
+                None => std::fs::read_to_string(&p).ok().map(|content| crate::instructions::File { path: p, content }),
+            })
+            .collect();
+        if files.is_empty() {
+            return Ok(());
+        }
+        let project = crate::project::get(&self.app.bus, &session.project_id)
+            .ok()
+            .flatten()
+            .and_then(|p| p.get("canonical").and_then(Value::as_str).map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(&session.location.directory));
+        let (text, description, metadata) = crate::discovery::nested_synthetic(&files, &project);
+        self.app
+            .bus
+            .commit_one(oc_schema::event::SessionEvent::Synthetic {
+                session_id: session_id.into(),
+                text,
+                description: Some(description),
+                metadata: metadata.as_object().cloned(),
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The MCP skills of the session's Location, while `mcp_skills` is on.
+    fn mcp_skills(&self) -> Option<Arc<crate::mcp_skills::McpSkills>> {
+        crate::mcp_skills::active(&self.app.plugins, self.location.as_deref()?)
+    }
+}
+
+/// A registered skill as tools see it.
+pub fn skill_info(skill: &oc_config::sources::Skill) -> SkillInfo {
+    SkillInfo {
+        id: skill.id.clone(),
+        name: skill.name.clone(),
+        description: skill.description.clone(),
+        path: skill.path.clone(),
+        content: skill.content.clone(),
+        files: skill.files.clone(),
+        origin: skill.origin.as_ref().map(|o| SkillOrigin { server: o.server.clone(), version: o.version.clone() }),
+    }
 }
 
 #[async_trait]
 impl ToolHost for CoreHost {
+    async fn tool_durable(&self, session_id: &str, message_id: &str, call_id: &str, data: Value) {
+        if !self.durable {
+            return;
+        }
+        let event = oc_schema::event::SessionEvent::ToolDurable {
+            session_id: session_id.into(),
+            assistant_message_id: message_id.into(),
+            id: call_id.into(),
+            data,
+        };
+        if let Err(error) = self.app.bus.commit_one(event) {
+            tracing::warn!(sessionID = session_id, callID = call_id, error = %error, "failed to save a durable call's data");
+        }
+    }
+
+    fn automation(&self) -> bool {
+        self.automation
+    }
+
     fn websearch(&self) -> Option<Arc<oc_tools::websearch::WebSearch>> {
         self.app.plugins.websearch_for(self.location.as_deref()?)
     }
@@ -102,49 +198,20 @@ impl ToolHost for CoreHost {
     }
 
     async fn load_instructions(&self, session_id: &str, paths: Vec<PathBuf>) -> Result<(), String> {
-        let session = self.app.sessions.get(session_id).map_err(|e| e.to_string())?;
-        // Dedupe against paths already loaded into current history.
-        let loaded: Vec<String> = self
-            .app
-            .db
-            .session_messages(session_id)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter_map(|(_, m)| match m {
-                oc_schema::Message::Synthetic { metadata: Some(meta), .. } => meta
-                    .get("instruction")
-                    .and_then(|i| i.get("paths"))
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect::<Vec<_>>()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        let files: Vec<crate::instructions::File> = paths
-            .into_iter()
-            .map(|p| p.display().to_string())
-            .filter(|p| !loaded.contains(p))
-            .filter_map(|p| std::fs::read_to_string(&p).ok().map(|content| crate::instructions::File { path: p, content }))
-            .collect();
-        if files.is_empty() {
-            return Ok(());
-        }
-        let project = crate::project::get(&self.app.bus, &session.project_id)
-            .ok()
-            .flatten()
-            .and_then(|p| p.get("canonical").and_then(Value::as_str).map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from(&session.location.directory));
-        let (text, description, metadata) = crate::discovery::nested_synthetic(&files, &project);
-        self.app
-            .bus
-            .commit_one(oc_schema::event::SessionEvent::Synthetic {
-                session_id: session_id.into(),
-                text,
-                description: Some(description),
-                metadata: metadata.as_object().cloned(),
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        self.inject_instructions(session_id, paths.into_iter().map(|p| (p.display().to_string(), None)).collect())
+    }
+
+    async fn load_instruction_files(&self, session_id: &str, files: Vec<(String, String)>) -> Result<(), String> {
+        self.inject_instructions(session_id, files.into_iter().map(|(path, content)| (path, Some(content))).collect())
+    }
+
+    fn environments(&self) -> Option<oc_tools::environment::Environments> {
+        self.environments.clone()
+    }
+
+    /// `SessionCwd.write`: kept in the session's metadata under `$opencode_experimental_cwd`.
+    async fn set_cwd(&self, session_id: &str, cwd: Option<oc_tools::environment::Place>) -> Result<(), String> {
+        self.app.db.session_cwd_set(session_id, cwd.map(|c| c.to_json()).as_ref()).map_err(|e| e.to_string())
     }
 
     async fn get_skill(&self, id: &str) -> Result<Option<SkillInfo>, String> {
@@ -153,6 +220,42 @@ impl ToolHost for CoreHost {
 
     async fn list_skills(&self) -> Result<Vec<SkillInfo>, String> {
         Ok(self.skills.as_ref().clone())
+    }
+
+    /// `Skill.resolve`: a listed skill, or an MCP skill named by `<server>:<SKILL.md uri>` that its server confirms.
+    async fn resolve_skill(&self, id: &str) -> Result<Option<SkillInfo>, String> {
+        if let Some(known) = self.skills.iter().find(|s| s.id == id) {
+            return Ok(Some(known.clone()));
+        }
+        let Some(mcp) = self.mcp_skills() else { return Ok(None) };
+        let taken = |id: &str| self.skills.iter().any(|s| s.origin.is_none() && s.id == id);
+        let Some(found) = mcp.resolve(id, &taken).await.map_err(|e| e.to_string())? else { return Ok(None) };
+        // The policy plugin runs after `opencode.mcp.skill`, so a skill it denies isn't registered.
+        let key = self.location.as_deref().unwrap_or_default();
+        if !crate::policy::skill_allowed(&self.app.plugins.policies_at(key), &found) {
+            return Ok(None);
+        }
+        Ok(mcp.skill(&found).map(|s| skill_info(&s)))
+    }
+
+    async fn skill_instructions(&self, skill: &SkillInfo) -> Result<String, String> {
+        match (&skill.origin, self.mcp_skills()) {
+            (Some(_), Some(mcp)) if skill.content.is_empty() => Ok(skill.introduce(mcp.content(&skill.id).await.map_err(|e| e.to_string())?)),
+            _ => Ok(skill.introduce(skill.content.clone())),
+        }
+    }
+
+    async fn skill_file(&self, skill: &SkillInfo, file: &str) -> Result<Vec<u8>, SkillFileError> {
+        let Some(mcp) = skill.origin.as_ref().and(self.mcp_skills()) else {
+            if file == "SKILL.md" {
+                return Ok(skill.content.clone().into_bytes());
+            }
+            return skill.files.iter().find(|(path, _)| path == file).map(|(_, text)| text.clone().into_bytes()).ok_or(SkillFileError::NotFound);
+        };
+        mcp.read_file(&skill.id, file).await.map_err(|error| match error {
+            crate::mcp_skills::ReadError::Load(error) => SkillFileError::Load(error.to_string()),
+            _ => SkillFileError::NotFound,
+        })
     }
 
     async fn mcp_servers(&self) -> Result<Vec<String>, String> {
@@ -254,9 +357,7 @@ impl ToolHost for CoreHost {
     }
 
     async fn session_interrupt(&self, session_id: &str) -> Result<(), String> {
-        if let Some(c) = self.app.coordinator.get() {
-            c.interrupt(session_id, Some(crate::coordinator::Reason::User), false).await;
-        }
+        self.app.stop_execution(session_id, crate::coordinator::Reason::User).await;
         Ok(())
     }
 
@@ -301,6 +402,16 @@ impl ToolHost for CoreHost {
         Ok(())
     }
 
+    fn open_worker(&self, session_id: &str) -> bool {
+        crate::codemode_agents::is_open_worker(session_id)
+    }
+
+    async fn notices_dropped(&self, session_id: &str, worker: bool) -> bool {
+        crate::codemode_agents::is_stopping(session_id)
+            || (worker && !crate::codemode_agents::is_open_worker(session_id))
+            || self.app.sessions.get(session_id).is_ok_and(|s| crate::codemode_agents::is_closed_worker(&s.id, s.metadata.as_ref()))
+    }
+
     async fn job_complete_background(&self, notification_id: &str) -> Result<(), String> {
         self.app.jobs.complete_background(notification_id);
         Ok(())
@@ -310,7 +421,7 @@ impl ToolHost for CoreHost {
         if !matches!(recovery, JobRecovery::Subagent { .. }) {
             return Err("not a subagent".into());
         }
-        crate::job::start_subagent(&self.app, recovery, None);
+        crate::job::start_subagent(&self.app, recovery, None, false);
         Ok(())
     }
 
@@ -367,11 +478,18 @@ impl ToolHost for CoreHost {
         engine.generate_image(&key, &request).await.map_err(|e| e.to_string())
     }
 
-    async fn video_start(&self, session_id: &str, request: Value) -> Result<String, String> {
+    async fn generate_decisions(&self, request: Value) -> Result<Value, String> {
+        let engine = self.engine.as_ref().and_then(std::sync::Weak::upgrade).ok_or("decisions are unavailable")?;
+        let key = self.location.clone().ok_or("decisions are unavailable")?;
+        engine.generate_decisions(&key, &request).await.map_err(|e| e.to_string())
+    }
+
+    async fn video_start(&self, session_id: &str, request: Value, name: Option<String>) -> Result<String, String> {
         let engine = self.engine.as_ref().and_then(std::sync::Weak::upgrade).ok_or("video generation is unavailable")?;
         let location = self.app.sessions.get(session_id).map_err(|e| e.to_string())?.location;
         let input = crate::video::tool_input(&request).map_err(|e| e.to_string())?;
-        engine.videos.start(input, Some(location)).await.map_err(|e| e.to_string())
+        let label = crate::video::Label { session_id: Some(session_id.to_string()), name };
+        engine.videos.start(input, Some(location), label).await.map_err(|e| e.to_string())
     }
 
     async fn video_track(&self, track: oc_tools::host::VideoTrack) -> Result<(), String> {

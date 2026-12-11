@@ -10,6 +10,7 @@ use oc_schema::ToolContent;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::environment::Place;
 use crate::file_access::{self, Kind};
 use crate::host::{JobBlockResult, JobRecovery, JobStart, JobStatus, ShellInvocation, SyntheticMessage};
 use crate::shell::result::{self as shell_result, Output};
@@ -19,8 +20,6 @@ use crate::shell::{parse, select};
 use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 2 * 60 * 1_000;
-/// The default timeout of a `tools.shell` call in a Code Mode program (`full_codemode`, 2.3.1 #64335).
-pub const CODE_MODE_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
 /// How long a call the user interrupted waits for its stopped command to exit before settling with the output so
 /// far (`INTERRUPT_WAIT`).
 pub const INTERRUPT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -44,7 +43,7 @@ pub fn description(shell: Option<&str>) -> String {
 }
 
 /// [`description`] for the direct tool or, with `code_mode`, for `tools.shell` (`full_codemode`), which has no
-/// background parameter.
+/// timeout or background parameter (2.4.5).
 pub fn description_for(shell: Option<&str>, code_mode: bool) -> String {
     let mut parts = vec!["Execute a shell command and return its output.".to_string()];
     if let Some(shell) = shell {
@@ -56,35 +55,29 @@ pub fn description_for(shell: Option<&str>, code_mode: bool) -> String {
             "Prefer dedicated tools over shell commands when possible.",
             "When output is large, the full result is saved to a file and a truncated preview is returned.",
             "Rely on automatic truncation unless filtering the output is more useful.",
-            "Commands still running after their timeout move to the background.",
         ]
         .map(String::from),
     );
-    // Code Mode has no background parameter.
-    if !code_mode {
+    // Code Mode has no timeout or background parameter.
+    if code_mode {
+        parts.push("Commands run until they exit.".into());
+    } else {
+        parts.push("Commands still running after their timeout move to the background.".into());
         parts.push("Background commands return immediately, and you will be notified when they complete.".into());
     }
     parts.push("The current session ID is available in the OPENCODE_SESSION_ID environment variable.".into());
     parts.join(" ")
 }
 
-/// The input and output schemas of `tools.shell` (`CodeModeInput`): no `background`, and the timeout's default is
-/// [`CODE_MODE_TIMEOUT_MS`].
-pub fn code_mode_definition() -> ToolDefinition {
-    let mut definition = super::definition("shell", description_for(None, true), include_str!("../../schemas/shell.json"));
+/// The input and output schemas of `tools.shell` (`CodeModeInput`, 2.4.5): no `timeout` or `background`. `shell` is
+/// the compatible shell's name.
+pub fn code_mode_definition(shell: Option<&str>) -> ToolDefinition {
+    let mut definition = super::definition("shell", description_for(shell, true), include_str!("../../schemas/shell.json"));
     if let Some(properties) = definition.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
         properties.shift_remove("background");
-        if let Some(timeout) = properties.get_mut("timeout") {
-            timeout["description"] = json!(timeout_description(CODE_MODE_TIMEOUT_MS));
-        }
+        properties.shift_remove("timeout");
     }
     definition
-}
-
-fn timeout_description(foreground: u64) -> String {
-    format!(
-        "Optional timeout in milliseconds (default {foreground}). When it expires, a foreground command moves to the background and a background command is stopped."
-    )
 }
 
 /// A finished command's result as its call or job reports it (`Output`).
@@ -96,16 +89,14 @@ pub struct ShellOutput {
     /// Seconds from the command's start to its end (or to now, for a command still running).
     wall_time_seconds: f64,
     /// The output file, when the output was cut or the command runs on in the background.
-    output_path: Option<String>,
+    full_output_path: Option<String>,
     pid: Option<u32>,
 }
 
 fn result_messages(output: &ShellOutput, timeout: Option<u64>) -> Vec<String> {
     let notice = if output.running { Some(BACKGROUND_INSTRUCTION.to_string()) } else { shell_result::notice(&output.base, timeout) };
-    let mut out = Vec::new();
-    if !output.base.output.is_empty() {
-        out.push(output.base.output.clone());
-    }
+    // A command that printed nothing reads as `noOutput` (2.4.5, #68162).
+    let mut out = vec![if output.base.output.is_empty() { shell_result::no_output(output.base.exit).to_string() } else { output.base.output.clone() }];
     if let Some(n) = notice {
         out.push(n);
     }
@@ -132,8 +123,8 @@ fn structured(output: &ShellOutput) -> Value {
     if let Some(killed) = &output.base.killed {
         value.insert("killed".into(), json!(killed));
     }
-    if let Some(path) = &output.output_path {
-        value.insert("outputPath".into(), json!(path));
+    if let Some(path) = &output.full_output_path {
+        value.insert("fullOutputPath".into(), json!(path));
     }
     if let Some(pid) = output.pid {
         value.insert("pid".into(), json!(pid));
@@ -187,7 +178,7 @@ fn background_result(info: &oc_schema::message::ShellInfo, now: u64, timeout: Op
         shell_id: Some(info.id.clone()),
         running: true,
         wall_time_seconds: wall_time_seconds(info.time.started, now),
-        output_path: Some(info.file.clone()),
+        full_output_path: Some(info.file.clone()),
         pid: info.pid,
     }
 }
@@ -230,13 +221,29 @@ struct Input {
     background: Option<bool>,
 }
 
+/// Appends `dirname(rg)` to the `PATH` variable, whatever its case, with the platform's delimiter.
+pub fn append_path(env: &mut HashMap<String, String>, rg: &std::path::Path) {
+    let key = env.keys().find(|name| name.eq_ignore_ascii_case("PATH")).cloned().unwrap_or_else(|| "PATH".into());
+    let dir = rg.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let delimiter = if cfg!(windows) { ";" } else { ":" };
+    let joined = [env.get(&key).cloned().unwrap_or_default(), dir].into_iter().filter(|v| !v.is_empty()).collect::<Vec<_>>().join(delimiter);
+    env.insert(key, joined);
+}
+
 pub struct ShellTool {
     service: Arc<ShellService>,
+    ripgrep: Option<Arc<crate::ripgrep::Ripgrep>>,
 }
 
 impl ShellTool {
     pub fn new(service: Arc<ShellService>) -> Self {
-        Self { service }
+        Self { service, ripgrep: None }
+    }
+
+    /// The rg the grep and glob tools use; when one is already there its folder ends the command's `PATH`.
+    pub fn with_ripgrep(mut self, ripgrep: Arc<crate::ripgrep::Ripgrep>) -> Self {
+        self.ripgrep = Some(ripgrep);
+        self
     }
 
     /// Compatible shell for this context (`ShellSelect.resolve({priority:"compat"})`).
@@ -304,6 +311,100 @@ impl ShellTool {
     }
 }
 
+impl ShellTool {
+    /// [`ShellTool::prepare`] with `machines` on: the command runs in the environment of its resolved working
+    /// directory, possibly a paired machine, whose paths follow that machine's own rules and home.
+    async fn prepare_at(
+        &self,
+        invocation: &mut ShellInvocation,
+        ctx: &ToolContext,
+        leaf: &str,
+        requested: (&str, &file_access::Target),
+        working: &Place,
+    ) -> Result<u64, ToolError> {
+        // Resolved before the hooks ran; only a hook that moved the working directory needs it resolved again. It
+        // always resolves from a base, so a moved path is a plain path on the machine the command was asked for.
+        let target = if invocation.cwd == requested.0 {
+            requested.1.clone()
+        } else {
+            let base = if requested.1.environment() == working.environment { working.clone() } else { place_of(requested.1) };
+            file_access::resolve_at(ctx, &invocation.cwd, Some(Kind::Directory), Some(&base))
+                .await
+                .map_err(|failed| failed.into_tool_error(leaf))?
+        };
+        invocation.cwd = target.path();
+        let timeout = invocation.timeout;
+        let scanned = match &target.machine {
+            None => parse::scan(&invocation.command, &invocation.shell, &invocation.cwd, &ctx.global.home),
+            Some(_) => parse::scan_remote(&invocation.command, &invocation.shell, &invocation.cwd),
+        };
+        let parsed = match scanned {
+            Ok(parsed) => parsed,
+            Err(opaque) => {
+                unanalyzable(ctx, &invocation.command, &opaque, leaf).await?;
+                return working_directory_at(&target).await.map(|()| timeout).map_err(|e| workdir_error(leaf, e));
+            }
+        };
+        // Directory arguments are relative to the command's working directory on the same machine.
+        let base = place_of(&target);
+        let mut directories = Vec::new();
+        for dir in &parsed.directories {
+            let resolved = file_access::resolve_at(ctx, dir, Some(Kind::Directory), Some(&base))
+                .await
+                .map_err(|failed| failed.into_tool_error(leaf))?;
+            directories.push(resolved);
+        }
+        let mut targets = vec![&target];
+        targets.extend(directories.iter());
+        file_access::authorize_external(ctx, &targets, None).await.map_err(super::perm(leaf))?;
+        if !parsed.commands.is_empty() {
+            super::assert(
+                ctx,
+                "shell",
+                parsed.commands.iter().map(|c| c.resource.clone()).collect(),
+                Some(parsed.commands.iter().map(|c| c.save.clone()).collect()),
+                None,
+            )
+            .await
+            .map_err(super::perm(leaf))?;
+        }
+        working_directory_at(&target).await.map_err(|e| workdir_error(leaf, e))?;
+        Ok(timeout)
+    }
+}
+
+/// A target as a place, the base its sibling paths resolve from.
+fn place_of(target: &file_access::Target) -> Place {
+    Place { absolute: target.path(), environment: target.environment().to_string() }
+}
+
+/// [`working_directory`] in the target's environment: a machine's is asked of the machine.
+async fn working_directory_at(target: &file_access::Target) -> Result<(), crate::environment::Failed> {
+    let Some(machine) = &target.machine else {
+        return working_directory(&target.absolute).map_err(|message| crate::environment::Failed { message, machine: false });
+    };
+    let abs = target.path();
+    match machine.type_following(&abs).await {
+        Ok(None) => Err(plain(format!("Working directory does not exist on {}: {abs}", machine.id))),
+        Ok(Some(oc_machine::wire::FileType::Directory)) => Ok(()),
+        Ok(Some(_)) => Err(plain(format!("Working directory is not a directory: {abs}"))),
+        Err(error) => Err(crate::environment::Failed::file(&error)),
+    }
+}
+
+/// A working directory that can't be used: a machine's failure says why, anything else is the call's cause.
+fn workdir_error(leaf: &str, failed: crate::environment::Failed) -> ToolError {
+    if failed.machine {
+        return failed.into_tool_error(leaf);
+    }
+    ToolError::with_cause(leaf, ErrorCause::Error(failed.message))
+}
+
+/// A failure whose message is the tool's own, as [`working_directory`]'s is.
+fn plain(message: String) -> crate::environment::Failed {
+    crate::environment::Failed { message, machine: false }
+}
+
 /// Approval can outlive the directory, so validate it immediately before spawning.
 fn working_directory(path: &std::path::Path) -> Result<(), String> {
     let abs = path.to_string_lossy();
@@ -327,7 +428,8 @@ pub fn unverifiable_message(reason: &str) -> String {
 /// a pattern.
 async fn unanalyzable(ctx: &ToolContext, command: &str, opaque: &parse::OpaqueError, leaf: &str) -> Result<(), ToolError> {
     let rules = ctx.host.permission_rules(&ctx.session_id, &ctx.agent).await;
-    if rules.iter().any(|rule| rule.effect == oc_schema::types::Effect::Deny && crate::util::wildcard::matches("shell", &rule.action)) {
+    // 2.4.3 `PermissionPolicy.hasDeny`: a deny a later blanket rule overrides doesn't count.
+    if crate::policy::has_deny("shell", &rules) {
         return Err(ToolError::with_cause(leaf, ErrorCause::Error(unverifiable_message(&opaque.reason))));
     }
     super::assert(ctx, "external_directory", vec!["*".into()], None, None).await.map_err(super::perm(leaf))?;
@@ -361,7 +463,7 @@ pub fn job(service: Arc<ShellService>, started: oc_schema::message::ShellInfo, m
         let output = ShellOutput {
             base: shell_result::output(&result),
             wall_time_seconds: wall_time_seconds(result.info.time.started, completed),
-            output_path: truncated.then(|| result.info.file.clone()),
+            full_output_path: truncated.then(|| result.info.file.clone()),
             ..Default::default()
         };
         let text = result_messages(&output, timeout.map(|t| t.load(Ordering::SeqCst))).join("\n\n");
@@ -396,9 +498,17 @@ pub fn job_notice(shell_id: &str, job: &crate::host::JobInfo, command: &str, set
 fn spawn_notifier(ctx: &ToolContext, job_id: String, shell_id: String, command: String, settled: tokio::sync::watch::Receiver<Option<ShellOutput>>) {
     let host = ctx.host.clone();
     let session_id = ctx.session_id.clone();
+    let worker = host.open_worker(&session_id);
     tokio::spawn(async move {
         let Ok(Some(info)) = host.job_wait(&job_id).await else { return };
         if info.status == JobStatus::Running {
+            return;
+        }
+        // A Code Mode worker being torn down or closed gets no notice; its row is acknowledged (2.4.5).
+        if host.notices_dropped(&session_id, worker).await {
+            if let Some(id) = &info.notification_id {
+                let _ = host.job_complete_background(id).await;
+            }
             return;
         }
         let output = if info.status == JobStatus::Completed {
@@ -462,10 +572,40 @@ impl Tool for ShellTool {
         };
         let leaf = format!("Unable to execute command: {}", input.command);
         let background = input.background == Some(true);
-        // A foreground timeout of 0 falls back to the default, so a call can't block until the command exits.
-        let timeout = if background { input.timeout.unwrap_or(0) } else { input.timeout.filter(|t| *t > 0).unwrap_or(DEFAULT_TIMEOUT_MS) };
-        let shell = Self::compatible_shell(&ctx);
-        let base_env: HashMap<String, String> = if ctx.workspace_id.is_some() {
+        // A background command's timeout stops it. A Code Mode command has no timeout and runs until it exits: only
+        // the script's own timeout moves the script, with the command, to the background (2.4.5).
+        let stops = background || ctx.codemode;
+        // A direct call's foreground timeout of 0 falls back to the default, so it can't block until the command exits.
+        let timeout = if stops { input.timeout.unwrap_or(0) } else { input.timeout.filter(|t| *t > 0).unwrap_or(DEFAULT_TIMEOUT_MS) };
+        // An automation's code has nobody to hear how a backgrounded command ends. There a timeout stops the command
+        // and fails the call, and the command gets no job (2.4.3, #65626).
+        let automation = ctx.host.automation();
+        let timeout_backgrounds = !stops && !automation;
+        // With `machines` on, the command runs in the environment of its resolved working directory: the session's
+        // cwd by default, which may be on a paired machine (2.4.5).
+        let environments = ctx.host.environments();
+        let placed = match &environments {
+            None => None,
+            Some(envs) => {
+                let working = envs.cwd.clone().unwrap_or_else(|| Place::local(ctx.directory.to_string_lossy()));
+                let cwd = input.workdir.clone().unwrap_or_else(|| working.absolute.clone());
+                let base = input.workdir.is_none().then_some(&working);
+                let target = tokio::select! {
+                    biased;
+                    _ = stopped() => return Err(ToolError::new("Command interrupted by the user before it started.")),
+                    target = file_access::resolve_at(&ctx, &cwd, Some(Kind::Directory), base) => {
+                        target.map_err(|failed| failed.into_tool_error(leaf.clone()))?
+                    }
+                };
+                Some((cwd, target, working))
+            }
+        };
+        let machine = placed.as_ref().and_then(|(_, target, _)| target.machine.clone());
+        let shell = match &machine {
+            Some(machine) => machine.shell(),
+            None => Self::compatible_shell(&ctx),
+        };
+        let base_env: HashMap<String, String> = if ctx.workspace_id.is_some() || machine.is_some() {
             HashMap::new()
         } else {
             match ctx.host.session_environment(&ctx.session_id).await {
@@ -475,7 +615,10 @@ impl Tool for ShellTool {
         };
         let mut invocation = ShellInvocation {
             command: input.command.clone(),
-            cwd: input.workdir.clone().unwrap_or_else(|| ctx.directory.to_string_lossy().into_owned()),
+            cwd: match &placed {
+                Some((cwd, _, _)) => cwd.clone(),
+                None => input.workdir.clone().unwrap_or_else(|| ctx.directory.to_string_lossy().into_owned()),
+            },
             timeout,
             shell,
             env: base_env,
@@ -489,14 +632,24 @@ impl Tool for ShellTool {
             invocation.env.insert("AI_AGENT".into(), "opencode".into());
         }
         invocation.env.insert("OPENCODE_SESSION_ID".into(), ctx.session_id.clone());
+        // The rg the grep and glob tools use, if already there (the shell never downloads it), appended so an rg
+        // already on the user's PATH still wins (2.4.5, #67392). Only in the server's own environment.
+        if let Some(rg) = self.ripgrep.as_ref().filter(|_| ctx.workspace_id.is_none() && machine.is_none()).and_then(|r| r.installed()) {
+            append_path(&mut invocation.env, &rg);
+        }
         // Asking for permission can take a while; a stop then ends the call before any command starts.
         let final_timeout = tokio::select! {
             biased;
             _ = stopped() => return Err(ToolError::new("Command interrupted by the user before it started.")),
-            prepared = self.prepare(&mut invocation, &ctx, &leaf) => prepared?,
+            prepared = async {
+                match &placed {
+                    None => self.prepare(&mut invocation, &ctx, &leaf).await,
+                    Some((cwd, target, working)) => self.prepare_at(&mut invocation, &ctx, &leaf, (cwd, target), working).await,
+                }
+            } => prepared?,
         };
-        // A foreground timeout moves the command to the background instead of stopping it.
-        if !background {
+        // A direct foreground timeout moves the command to the background instead of stopping it.
+        if timeout_backgrounds {
             invocation.timeout = 0;
         }
 
@@ -509,20 +662,57 @@ impl Tool for ShellTool {
                 assistant_message_id: ctx.message_id.clone(),
                 call_id: ctx.call_id.clone(),
             }),
-            waited: !background,
+            waited: timeout_backgrounds,
         };
-        let info = self
-            .service
-            .create(&invocation, meta(vec![("sessionID", json!(ctx.session_id))]), &placement)
-            .await
-            .map_err(|m| ToolError::with_cause(leaf.clone(), ErrorCause::Error(m)))?;
+        // The call in the transcript that started the command, so clients can tell whose it is (2.4.3, #66402), and
+        // (2.4.5, #67039) whether it started in the background.
+        let mut fields = vec![
+            ("sessionID", json!(ctx.session_id)),
+            ("callID", json!(ctx.parent_call_id.as_deref().unwrap_or(&ctx.call_id))),
+        ];
+        if background {
+            fields.push(("background", json!(true)));
+        }
+        let metadata = meta(fields);
+        let working_local = placed.as_ref().is_none_or(|(_, _, working)| working.is_local());
+        let created = match &machine {
+            // On a paired machine, its worker writes the output file there.
+            Some(machine) => self.service.spawn_remote(&invocation, metadata, &ctx.project_id, machine).await,
+            // A local command while the session's cwd is on a machine: its output path says it is this server's.
+            None if !working_local => self.service.spawn_prefixed(&invocation, metadata, &ctx.project_id, crate::environment::LOCAL).await,
+            None => self.service.create(&invocation, metadata, &placement).await,
+        };
+        let info = created.map_err(|m| ToolError::with_cause(leaf.clone(), ErrorCause::Error(m)))?;
         ctx.progress(meta(vec![("shellID", json!(info.id))]));
+        // A direct durable call saves what a restarted server needs to know about it (`full_codemode` only).
+        if !ctx.codemode && ctx.parent_call_id.is_none() {
+            let data = json!({
+                "shellID": info.id,
+                "command": input.command,
+                "timeout": final_timeout,
+                "background": background,
+                "automation": automation,
+                "timeoutBackgrounds": timeout_backgrounds,
+            });
+            ctx.host.tool_durable(&ctx.session_id, &ctx.message_id, &ctx.call_id, data).await;
+        }
         // Settled or not, the call ends here unless it is dropped (interrupted) first.
         let mut interrupted = StopOnDrop { service: self.service.clone(), id: info.id.clone(), armed: true, job: None };
-        let ended = self.started(info, background, final_timeout, leaf, listener.as_ref(), &mut interrupted, ctx).await;
+        let mode = Mode { background, timeout_backgrounds, automation };
+        let ended = self.started(info, mode, final_timeout, leaf, listener.as_ref(), &mut interrupted, ctx).await;
         interrupted.armed = false;
         ended
     }
+}
+
+/// How a started command's call waits.
+#[derive(Clone, Copy)]
+struct Mode {
+    background: bool,
+    /// Its timeout moves it to the background (a direct foreground command), rather than stopping it.
+    timeout_backgrounds: bool,
+    /// Started by an automation's code: no job, and the call waits until the command exits.
+    automation: bool,
 }
 
 impl ShellTool {
@@ -531,7 +721,7 @@ impl ShellTool {
     async fn started(
         &self,
         info: oc_schema::message::ShellInfo,
-        background: bool,
+        mode: Mode,
         final_timeout: u64,
         leaf: String,
         listener: Option<&crate::tool::StopListener>,
@@ -549,6 +739,23 @@ impl ShellTool {
         let final_timeout = Arc::new(AtomicU64::new(final_timeout));
         let ShellJob { run, settled: settled_rx } =
             job(self.service.clone(), info.clone(), ctx.config.max_lines(), ctx.config.max_bytes(), Some(final_timeout.clone()));
+        if mode.automation {
+            // The command runs until it exits (or its timeout stops it); an interrupt drops the run, which stops it.
+            let ran = tokio::select! {
+                ran = run => ran,
+                _ = ctx.cancel.cancelled() => return Err(ToolError::interrupted()),
+            };
+            let output = settled_rx.borrow().clone();
+            let timeout = Some(final_timeout.load(Ordering::SeqCst));
+            return match (ran, output) {
+                (Ok(_), Some(output)) if output.base.timeout == Some(true) => {
+                    Err(ToolError::new(result_messages(&output, timeout).join("\n\n")))
+                }
+                (Ok(_), Some(output)) => Ok(tool_result(output, timeout)),
+                (Err(m), _) => Err(ToolError::with_cause(leaf, ErrorCause::Error(m))),
+                (Ok(_), None) => Err(ToolError::with_cause(leaf, ErrorCause::Error("Command failed".into()))),
+            };
+        }
         let job = ctx
             .host
             .job_start(JobStart {
@@ -567,15 +774,16 @@ impl ShellTool {
             return Err(self.cancelled(&ctx, &info, &job.id).await);
         }
 
-        if background {
+        if mode.background {
             let _ = ctx.host.job_background(&job.id).await;
             spawn_notifier(&ctx, job.id.clone(), info.id.clone(), info.command.clone(), settled_rx);
             return Ok(tool_result(background_result(&info, crate::util::now_ms(), None), None));
         }
 
-        // Past its timeout, a foreground command moves to the background (#63699).
+        // Past its timeout, a direct foreground command moves to the background (#63699). Any other timeout stops the
+        // command, which the shell service does.
         let limit = final_timeout.load(Ordering::SeqCst);
-        let deadline = (limit > 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(limit));
+        let deadline = (mode.timeout_backgrounds && limit > 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(limit));
         let expired = || async move {
             match deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -706,7 +914,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&result.metadata).unwrap(), r#"{"status":"running","truncated":false,"shellID":"sh_1","pid":4242}"#);
         assert_eq!(
             serde_json::to_string(&result.output).unwrap(),
-            r#"{"shellID":"sh_1","exitCode":null,"outputPath":"/d/sh_1.out","pid":4242,"wallTimeSeconds":2.5,"output":"Command moved to the background (shell ID: sh_1).\nPID: 4242\nOutput is streaming to: /d/sh_1.out"}"#
+            r#"{"shellID":"sh_1","exitCode":null,"fullOutputPath":"/d/sh_1.out","pid":4242,"wallTimeSeconds":2.5,"output":"Command moved to the background (shell ID: sh_1).\nPID: 4242\nOutput is streaming to: /d/sh_1.out"}"#
         );
         let without = tool_result(background_result(&info(None), 500, None), None);
         assert_eq!(
@@ -740,12 +948,12 @@ mod tests {
         let output = ShellOutput {
             base: Output { output: "y".into(), truncated: true, signal: Some("SIGTERM".into()), ..Default::default() },
             wall_time_seconds: 0.25,
-            output_path: Some("/d/sh_1.out".into()),
+            full_output_path: Some("/d/sh_1.out".into()),
             ..Default::default()
         };
         assert_eq!(
             serde_json::to_string(&tool_result(output, None).output).unwrap(),
-            r#"{"exitCode":null,"signal":"SIGTERM","outputPath":"/d/sh_1.out","wallTimeSeconds":0.25,"output":"y"}"#
+            r#"{"exitCode":null,"signal":"SIGTERM","fullOutputPath":"/d/sh_1.out","wallTimeSeconds":0.25,"output":"y"}"#
         );
     }
 

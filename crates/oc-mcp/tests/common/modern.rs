@@ -41,7 +41,16 @@ pub struct Options {
     pub event_pages: Option<Vec<Vec<Value>>>,
     /// The first this many `events/stream` requests fail with -32603 "Temporary failure".
     pub failed_opens: usize,
+    /// The `instructions` the server gives.
+    pub instructions: Option<String>,
+    /// Offers MCP Skills (with resources): `deploy`, or these folders (`path`, `base`), and the unlisted
+    /// `billing/disputes` that `skills/get` confirms.
+    pub skills: Option<Vec<(String, String)>>,
 }
+
+pub const SKILL: &str = "---\nname: deploy\ndescription: Deploy the app\n---\n# Deploy\n\nRun scripts/run.sh.\n";
+pub const SKILL_FILES: [(&str, &str); 2] = [("SKILL.md", SKILL), ("scripts/run.sh", "echo run")];
+pub const DISPUTES: &str = "---\nname: disputes\ndescription: Handle disputes\n---\n# Disputes\n";
 
 impl Options {
     pub fn from_env() -> Options {
@@ -55,6 +64,8 @@ impl Options {
             events_list_changed: flag("FAKE_EVENTS_LIST_CHANGED"),
             pid_file: std::env::var("FAKE_PID_FILE").ok(),
             wire_log: std::env::var("FAKE_WIRE_LOG").ok(),
+            instructions: std::env::var("FAKE_INSTRUCTIONS").ok(),
+            skills: flag("FAKE_SKILLS").then(Vec::new),
             ..Default::default()
         }
     }
@@ -76,6 +87,12 @@ pub struct State {
     /// `subscriptions/listen` params, in order.
     pub listens: Vec<Value>,
     pub cancelled: Vec<Value>,
+    /// Serves every skill file with its last character changed.
+    pub tampered: bool,
+    /// Answers `resources/read` without `ttlMs` and `cacheScope`, even on 2026-07-28.
+    pub uncached: bool,
+    /// Skill folders listed instead of the configured ones, as by a server whose skills changed.
+    pub skills: Option<Vec<(String, String)>>,
 }
 
 /// What the server sends back for one message.
@@ -137,6 +154,10 @@ impl Fake {
         if self.options.list_changed {
             capabilities["tools"] = json!({"listChanged": true});
         }
+        if self.options.skills.is_some() {
+            capabilities["resources"] = json!({});
+            capabilities["extensions"] = json!({(oc_mcp::skills::SKILLS_EXTENSION): {}});
+        }
         if self.options.events_list_changed {
             capabilities["extensions"] = json!({"io.modelcontextprotocol/events": {"listChanged": true}});
         } else if self.options.events {
@@ -177,11 +198,12 @@ impl Fake {
             "server/discover" => {
                 let capabilities = params.get("_meta").and_then(|m| m.get("io.modelcontextprotocol/clientCapabilities")).cloned();
                 self.state.lock().capabilities = capabilities;
-                Reply::Message(self.result(
-                    &id,
-                    json!({"supportedVersions": ["2026-07-28"], "capabilities": self.capabilities(), "ttlMs": 0, "cacheScope": "private"}),
-                    true,
-                ))
+                let mut result =
+                    json!({"supportedVersions": ["2026-07-28"], "capabilities": self.capabilities(), "ttlMs": 0, "cacheScope": "private"});
+                if let Some(instructions) = &self.options.instructions {
+                    result["instructions"] = json!(instructions);
+                }
+                Reply::Message(self.result(&id, result, true))
             }
             "initialize" => {
                 let capabilities = params.get("capabilities").cloned();
@@ -296,8 +318,73 @@ impl Fake {
                 }
                 Reply::Stream(id)
             }
+            "skills/list" if self.options.skills.is_some() => {
+                let mut result = json!({"skills": self.skill_entries()});
+                if modern {
+                    result["ttlMs"] = json!(0);
+                    result["cacheScope"] = json!("private");
+                }
+                Reply::Message(self.result(&id, result, modern))
+            }
+            "skills/get" if self.options.skills.is_some() => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or_default();
+                let mut all = self.skill_entries();
+                all.push(oc_mcp::skills::build_entry("skill://", "billing/disputes", &[("SKILL.md", DISPUTES)]));
+                match all.into_iter().find(|entry| entry.get("uri").and_then(Value::as_str) == Some(uri)) {
+                    Some(entry) => {
+                        let mut result = json!({"skill": entry});
+                        if modern {
+                            result["ttlMs"] = json!(0);
+                            result["cacheScope"] = json!("private");
+                        }
+                        Reply::Message(self.result(&id, result, modern))
+                    }
+                    None => Reply::Message(Self::error(&id, -32002, &format!("Skill not found: {uri}"))),
+                }
+            }
+            "resources/read" if self.options.skills.is_some() => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or_default().to_string();
+                let text = if uri == "skill://billing/disputes/SKILL.md" {
+                    Some(DISPUTES.to_string())
+                } else {
+                    uri.strip_prefix("skill://deploy/").and_then(|file| SKILL_FILES.iter().find(|(name, _)| *name == file)).map(|(_, text)| text.to_string())
+                };
+                match text {
+                    Some(mut text) => {
+                        if self.state.lock().tampered {
+                            text.pop();
+                            text.push('!');
+                        }
+                        let mut result = json!({"contents": [{"uri": uri, "text": text}]});
+                        if modern && !self.state.lock().uncached {
+                            result["ttlMs"] = json!(0);
+                            result["cacheScope"] = json!("private");
+                        }
+                        Reply::Message(self.result(&id, result, modern))
+                    }
+                    None => Reply::Message(Self::error(&id, -32002, &format!("Resource not found: {uri}"))),
+                }
+            }
             "ping" => Reply::Message(self.result(&id, json!({}), modern)),
             _ => Reply::Message(Self::error(&id, -32601, "Method not found")),
+        }
+    }
+}
+
+impl Fake {
+    /// The listed skills: `deploy` with its files, or one `SKILL.md` per configured folder.
+    pub fn skill_entries(&self) -> Vec<serde_json::Map<String, Value>> {
+        let folders = self.state.lock().skills.clone().or_else(|| self.options.skills.clone().filter(|f| !f.is_empty()));
+        match folders {
+            None => vec![oc_mcp::skills::build_entry("skill://", "deploy", &SKILL_FILES)],
+            Some(folders) => folders
+                .iter()
+                .map(|(path, base)| {
+                    let name = path.rsplit('/').next().unwrap_or(path);
+                    let manifest = format!("---\nname: {name}\ndescription: {path}\n---\n");
+                    oc_mcp::skills::build_entry(base, path, &[("SKILL.md", &manifest)])
+                })
+                .collect(),
         }
     }
 }
@@ -399,6 +486,11 @@ pub struct Http {
 }
 
 impl Http {
+    /// How many `subscriptions/listen` streams are open.
+    pub fn listening(&self) -> usize {
+        self.listeners.lock().len()
+    }
+
     pub fn send_tool_list_changed(&self) {
         for listener in self.listeners.lock().iter() {
             let _ = listener.send(Some(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})));

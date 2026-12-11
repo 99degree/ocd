@@ -31,6 +31,8 @@ pub struct McpToolInfo {
     pub output_schema: Option<Value>,
     /// `tool.codemode !== false`.
     pub codemode: bool,
+    /// The server marks the tool `readOnlyHint` or `idempotentHint` (2.4.5): safe to repeat.
+    pub idempotent: bool,
 }
 
 pub struct McpTool {
@@ -66,7 +68,12 @@ impl Tool for McpTool {
     }
 
     fn options(&self) -> ToolOptions {
-        ToolOptions { namespace: Some(namespace(&self.info.server)), permission: None, codemode: self.info.codemode, pinned: false }
+        ToolOptions {
+            namespace: Some(namespace(&self.info.server)),
+            codemode: self.info.codemode,
+            idempotent: self.info.codemode && self.info.idempotent,
+            ..ToolOptions::default()
+        }
     }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
@@ -137,9 +144,11 @@ pub fn to_content(part: &McpContent, data_dir: &Path) -> std::io::Result<ToolCon
         McpContent::Text(text) => return Ok(ToolContent::Text { text: text.clone() }),
         McpContent::Data { data, mime, uri } => (data, mime, uri),
     };
-    let mime = mime_type.split(';').next().unwrap_or("").trim().to_lowercase();
+    let mime = crate::mime::essence(mime_type);
     if MEDIA_MIMES.contains(&mime.as_str()) {
-        return Ok(ToolContent::File { uri: format!("data:{mime_type};base64,{data}"), mime: mime_type.clone(), name: None });
+        // Send the bare type: request lowering and capability checks match it exactly, so parameters would fail
+        // every turn (2.4.6, #68361).
+        return Ok(ToolContent::File { uri: format!("data:{mime};base64,{data}"), mime, name: None });
     }
     let bytes = node_base64_decode(data);
     let label = uri.as_deref().unwrap_or("content");
@@ -189,7 +198,7 @@ mod tests {
         assert_eq!(derive_output(None, "{\"a\":1}", true), json!("{\"a\":1}"));
         assert_eq!(derive_output(None, "[bad", false), json!("[bad"));
         assert_eq!(derive_output(Some(json!(1)), "x", false), json!(1));
-        let tool = McpTool::new(McpToolInfo { server: "s".into(), name: "t".into(), description: None, input_schema: None, output_schema: None, codemode: true });
+        let tool = McpTool::new(McpToolInfo { server: "s".into(), name: "t".into(), description: None, input_schema: None, output_schema: None, codemode: true, idempotent: false });
         let def = tool.definition(&DefinitionContext::default());
         assert_eq!(def.input_schema, json!({"type": "object", "properties": {}}));
         assert_eq!(def.output_schema, Some(json!({})));
@@ -241,6 +250,8 @@ mod tests {
         global.home = dir.join(".home");
         ToolContext {
             codemode: false,
+            parent_call_id: None,
+            calls: None,
             session_id: "ses_mcp".into(),
             message_id: "msg_mcp".into(),
             call_id: "call_mcp".into(),
@@ -259,7 +270,7 @@ mod tests {
     }
 
     fn tool(name: &str) -> McpTool {
-        McpTool::new(McpToolInfo { server: "direct".into(), name: name.into(), description: None, input_schema: None, output_schema: None, codemode: false })
+        McpTool::new(McpToolInfo { server: "direct".into(), name: name.into(), description: None, input_schema: None, output_schema: None, codemode: false, idempotent: false })
     }
 
     // mcp.test.ts "preserves MCP text and media content for the model"
@@ -307,10 +318,15 @@ mod tests {
         let ToolContent::Text { text } = to_content(&part("audio/wav", "UklGRg"), dir.path()).unwrap() else { panic!() };
         assert!(text.starts_with("[Binary resource content (audio/wav, 4 bytes) saved to "), "{text}");
         assert!(text.ends_with(".wav]"), "{text}");
-        // Parameters are ignored when matching the inline media set, but kept in the data URL.
+        // 2.4.6 (#68361, mcp/tool.test.ts): media type parameters are dropped, since request lowering only
+        // recognizes the bare type.
         assert_eq!(
             to_content(&part("IMAGE/PNG; q=1", "AA"), dir.path()).unwrap(),
-            ToolContent::File { uri: "data:IMAGE/PNG; q=1;base64,AA".into(), mime: "IMAGE/PNG; q=1".into(), name: None }
+            ToolContent::File { uri: "data:image/png;base64,AA".into(), mime: "image/png".into(), name: None }
+        );
+        assert_eq!(
+            to_content(&McpContent::Data { data: "JVBERg==".into(), mime: "application/pdf;name=Report.PDF".into(), uri: Some("docs://report".into()) }, dir.path()).unwrap(),
+            ToolContent::File { uri: "data:application/pdf;base64,JVBERg==".into(), mime: "application/pdf".into(), name: None }
         );
         // SVG is textual, not inline media.
         assert_eq!(

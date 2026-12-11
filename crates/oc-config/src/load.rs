@@ -223,6 +223,8 @@ pub struct Loader {
     pub wellknown: Option<Arc<dyn WellKnown>>,
     /// Documents integration connections contribute (`Config.integration`), such as the OpenCode Console's.
     pub integrations: Vec<Entry>,
+    /// The location's project, which names its personal overlay dir (`project_overlay`).
+    pub project_id: Option<String>,
 }
 
 impl Loader {
@@ -234,7 +236,25 @@ impl Loader {
             options,
             wellknown: None,
             integrations: Vec::new(),
+            project_id: None,
         }
+    }
+
+    /// The location's project, for the `project_overlay` dir (`ConfigDiscovery.overlay`).
+    pub fn with_project(mut self, project_id: impl Into<String>) -> Loader {
+        self.project_id = Some(project_id.into());
+        self
+    }
+
+    /// `ConfigDiscovery.overlay`: the project's personal config dir under the global config dir, layered above the
+    /// repo's own `.opencode` dirs. None for the global project or when global or project config is off.
+    pub fn overlay(&self) -> Option<discovery::ProjectRoot> {
+        if self.options.global == Some(false) || self.options.project == Some(false) {
+            return None;
+        }
+        let id = self.project_id.as_deref().filter(|id| *id != "global")?;
+        let path = self.global_config.join("project").join(id);
+        Some(discovery::ProjectRoot { present: path.is_dir(), path })
     }
 
     /// Load these integration documents right after managed policies (`Config.integration`).
@@ -312,6 +332,12 @@ impl Loader {
 
     /// [`Loader::load`] recording the config inputs it read in `references`.
     pub async fn load_with(&self, sources: &Sources, references: &References) -> Result<Vec<Entry>, LoadError> {
+        Ok(self.load_effective(sources, references).await?.0)
+    }
+
+    /// [`Loader::load_with`] that also returns the sources it used: `sources` plus the project overlay dir, when
+    /// `project_overlay` is on.
+    pub async fn load_effective(&self, sources: &Sources, references: &References) -> Result<(Vec<Entry>, Sources), LoadError> {
         // Managed settings load last so they override everything, and MDM preferences outrank the
         // system directory as in V1. Policies evaluate in reverse load order, so managed policies split
         // off and load first to keep final file-based authority.
@@ -382,7 +408,22 @@ impl Loader {
         // Integration documents load right after managed policies: every remote, user, and project layer
         // overrides their settings, and since policies evaluate earliest-loaded first, only managed policies
         // outrank theirs.
-        Ok([managed_policies, integrated, wellknown, self.load_local_with(sources, references)?, managed_settings].concat())
+        let (local, content) = self.load_local_parts(sources, references)?;
+        let below = [managed_policies, integrated, wellknown, local].concat();
+        let above = [content, managed_settings].concat();
+        // The flag service reads config, so `project_overlay` resolves from everything but the overlay itself.
+        let overlay = if crate::flag::enabled(&[below.as_slice(), above.as_slice()].concat(), "project_overlay") {
+            self.overlay()
+        } else {
+            None
+        };
+        let overlaid = match overlay.as_ref().filter(|root| root.present) {
+            Some(root) => load_directory_with(&root.path, references)?,
+            None => vec![],
+        };
+        let mut effective = sources.clone();
+        effective.project.extend(overlay);
+        Ok(([below, overlaid, above].concat(), effective))
     }
 
     /// Wellknown-less, managed-less local entries, in priority order.
@@ -391,6 +432,12 @@ impl Loader {
     }
 
     fn load_local_with(&self, sources: &Sources, references: &References) -> Result<Vec<Entry>, LoadError> {
+        let (local, content) = self.load_local_parts(sources, references)?;
+        Ok([local, content].concat())
+    }
+
+    /// The local entries below the project overlay (global, explicit, direct, `.opencode` dirs) and above it (content).
+    fn load_local_parts(&self, sources: &Sources, references: &References) -> Result<(Vec<Entry>, Vec<Entry>), LoadError> {
         let mut direct = Vec::new();
         for file in &sources.direct {
             if let Some(entry) = load_file_with(file, references)? {
@@ -413,7 +460,7 @@ impl Loader {
         for root in sources.project.iter().filter(|r| r.present) {
             project.extend(load_directory_with(&root.path, references)?);
         }
-        Ok([global, explicit, direct, project, content].concat())
+        Ok(([global, explicit, direct, project].concat(), content))
     }
 
     /// Discover and load in one step.
@@ -424,9 +471,9 @@ impl Loader {
 
     /// [`Loader::entries`] with the paths whose changes feed the loaded config (`ConfigWatch.inputs`).
     pub async fn entries_with_inputs(&self) -> Result<(Sources, Vec<Entry>, crate::discovery::Inputs), LoadError> {
-        let sources = self.discover();
+        let discovered = self.discover();
         let references = References::default();
-        let entries = self.load_with(&sources, &references).await?;
+        let (entries, sources) = self.load_effective(&discovered, &references).await?;
         let references = references.into_inner().unwrap_or_else(|e| e.into_inner());
         let inputs = crate::discovery::inputs(&sources, &references);
         Ok((sources, entries, inputs))
@@ -438,10 +485,18 @@ pub fn changed(previous: (&Sources, &[Entry]), next: (&Sources, &[Entry])) -> bo
     previous.1 != next.1 || previous.0.claude != next.0.claude || previous.0.agents != next.0.agents
 }
 
-/// `PATCH /api/experimental/config` (`Config.update`): set or remove `shell` in the last existing
-/// of `<dir>/opencode.json`, `<dir>/opencode.jsonc` (else `opencode.jsonc`), preserving comments.
+/// `Config.Patch`: each field is absent (left alone), `Some(None)` (removed) or `Some(Some(value))` (set).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Patch {
+    pub shell: Option<Option<String>>,
+    /// `agents.title.model` (2.4.5, #67747), a short model reference.
+    pub title_model: Option<Option<String>>,
+}
+
+/// `PATCH /api/experimental/config` (`Config.update`): applies the patch to the last existing of
+/// `<dir>/opencode.json`, `<dir>/opencode.jsonc` (else `opencode.jsonc`), preserving comments.
 /// `directory` is the initial global dir (or `Global.config`). Returns the written path.
-pub fn update_shell(directory: &Path, shell: Option<&str>) -> std::io::Result<PathBuf> {
+pub fn update(directory: &Path, patch: &Patch) -> std::io::Result<PathBuf> {
     let file = NAMES
         .iter()
         .map(|n| directory.join(n))
@@ -455,19 +510,92 @@ pub fn update_shell(directory: &Path, shell: Option<&str>) -> std::io::Result<Pa
         }
         Err(e) => return Err(e),
     };
-    let value = shell.map(|s| Value::String(s.to_string()));
-    let edits = crate::jsonc_edit::modify(
-        &text,
-        &[crate::jsonc_edit::Segment::from("shell")],
-        value.as_ref(),
-        &crate::jsonc_edit::ModifyOptions::formatted(),
-    )
-    .map_err(std::io::Error::other)?;
-    let updated = crate::jsonc_edit::apply_edits(&text, &edits).map_err(std::io::Error::other)?;
+    let updated = apply_patch(&text, patch).map_err(std::io::Error::other)?;
     let updated = if updated.ends_with('\n') { updated } else { format!("{updated}\n") };
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&file, updated)?;
     Ok(file)
+}
+
+/// [`update`] with only `shell`.
+pub fn update_shell(directory: &Path, shell: Option<&str>) -> std::io::Result<PathBuf> {
+    update(directory, &Patch { shell: Some(shell.map(str::to_string)), title_model: None })
+}
+
+/// `applyPatch(text, patch)`
+fn apply_patch(text: &str, patch: &Patch) -> Result<String, String> {
+    let text = match &patch.shell {
+        Some(shell) => edit_config_json(text, &["shell"], shell.clone().map(Value::String).as_ref())?,
+        None => text.to_string(),
+    };
+    match &patch.title_model {
+        None => Ok(text),
+        Some(model) => apply_title_model_patch(&text, model.as_deref()),
+    }
+}
+
+fn parse_loose(text: &str) -> Option<serde_json::Map<String, Value>> {
+    let options = crate::jsonc_edit::ParseOptions { allow_trailing_comma: true, ..Default::default() };
+    match crate::jsonc_edit::parse(text, options).0 {
+        Some(Value::Object(map)) => Some(map),
+        _ => None,
+    }
+}
+
+/// `applyTitleModelPatch(text, model)`: a cleared model keeps an explicit empty native `agents.title` while legacy
+/// V1 keys exist, so normalizing clears the title model without deleting `small_model` or `agent.title.model`.
+fn apply_title_model_patch(text: &str, model: Option<&str>) -> Result<String, String> {
+    const PATH: [&str; 3] = ["agents", "title", "model"];
+    if let Some(model) = model {
+        return edit_config_json(text, &PATH, Some(&Value::String(model.to_string())));
+    }
+    let Some(parsed) = parse_loose(text) else { return Ok(text.to_string()) };
+    let native_title = parsed.get("agents").and_then(Value::as_object).and_then(|a| a.get("title")).and_then(Value::as_object);
+    let without_model = match native_title {
+        Some(title) if title.contains_key("model") => edit_config_json(text, &PATH, None)?,
+        _ => text.to_string(),
+    };
+    if has_legacy_title_model(&parsed) {
+        return match native_title {
+            Some(_) => Ok(without_model),
+            None => edit_config_json(&without_model, &["agents", "title"], Some(&Value::Object(Default::default()))),
+        };
+    }
+    match native_title {
+        Some(_) => prune_empty_object_path(&without_model, "agents", "title"),
+        None => Ok(without_model),
+    }
+}
+
+fn has_legacy_title_model(parsed: &serde_json::Map<String, Value>) -> bool {
+    if parsed.get("small_model").is_some_and(Value::is_string) {
+        return true;
+    }
+    parsed
+        .get("agent")
+        .and_then(Value::as_object)
+        .and_then(|a| a.get("title"))
+        .and_then(Value::as_object)
+        .is_some_and(|t| t.get("model").is_some())
+}
+
+/// `pruneEmptyObjectPath(text, [root, child])`: removes `root.child` when it is `{}`, then `root` when nothing is
+/// left in it.
+fn prune_empty_object_path(text: &str, root_key: &str, child_key: &str) -> Result<String, String> {
+    let Some(parsed) = parse_loose(text) else { return Ok(text.to_string()) };
+    let Some(root) = parsed.get(root_key).and_then(Value::as_object) else { return Ok(text.to_string()) };
+    let empty_child = root.get(child_key).and_then(Value::as_object).is_some_and(|c| c.is_empty());
+    let without_child = if empty_child { edit_config_json(text, &[root_key, child_key], None)? } else { text.to_string() };
+    let remaining = root.keys().filter(|k| k.as_str() != child_key || !empty_child).count();
+    if remaining == 0 { edit_config_json(&without_child, &[root_key], None) } else { Ok(without_child) }
+}
+
+/// `editConfigJson(text, path, value)`: `None` removes the property.
+fn edit_config_json(text: &str, path: &[&str], value: Option<&Value>) -> Result<String, String> {
+    let segments: Vec<crate::jsonc_edit::Segment> = path.iter().map(|p| crate::jsonc_edit::Segment::from(*p)).collect();
+    let edits = crate::jsonc_edit::modify(text, &segments, value, &crate::jsonc_edit::ModifyOptions::formatted())
+        .map_err(|e| e.to_string())?;
+    crate::jsonc_edit::apply_edits(text, &edits).map_err(|e| e.to_string())
 }

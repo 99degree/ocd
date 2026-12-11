@@ -64,7 +64,7 @@ impl Prompter for TestPrompter {
                 .await
                 .map_err(|e| AutomationError::Other(e.to_string()))?;
             if fail {
-                return Err(AutomationError::Other("wake failed".into()));
+                return Err(AutomationError::Defect("wake failed".into()));
             }
             wakes.lock().push(session_id);
             if let Some(f) = during {
@@ -614,17 +614,26 @@ async fn starts_a_child_of_the_creating_session_with_the_agent_on_each_run_witho
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adopts_the_child_a_crashed_run_already_started() {
     let h = harness();
+    with_models(&h, json!({"subagent": {}}), None).await;
     let s = h.session().await;
     let automation = h
-        .create(json!({"sessionID": s, "name": "triage", "trigger": at("in 1 minute"), "action": {"type": "prompt", "prompt": "once", "to": {"subagent": "helper"}}}))
+        .create(json!({"sessionID": s, "name": "triage", "trigger": at("in 1 minute"), "action": {"type": "prompt", "prompt": "once", "to": {"subagent": "helper", "model": "test/subagent"}}}))
         .await
         .unwrap();
     h.adjust(MINUTE);
-    // The previous process started run 1's child, admitted its prompt, and died before advancing the row.
+    // The previous process started run 1's child on the same model, admitted its prompt, and died before advancing the
+    // row. The child's stored model variant defaults, which must match a target without one (2.4.6).
     let child = format!("ses_{}_1", id(&automation));
     h.app
         .sessions
-        .create(SessionInput { id: Some(child.clone()), parent_id: Some(s.clone()), agent: Some("helper".into()), title: Some("triage".into()), ..Default::default() })
+        .create(SessionInput {
+            id: Some(child.clone()),
+            parent_id: Some(s.clone()),
+            agent: Some("helper".into()),
+            model: Some(model_ref("subagent", None)),
+            title: Some("triage".into()),
+            ..Default::default()
+        })
         .await
         .unwrap();
     h.app.sessions.prompt(&child, PromptInput { id: Some(msg(&automation, 1)), text: "once".into(), ..Default::default() }).await.unwrap();
@@ -1206,8 +1215,9 @@ async fn code_that_returns_nothing_leaves_state_unchanged() {
     subset(&h.get(id(&automation)), json!({"status": "active", "runCount": 3, "state": {"seen": 0}, "lastOutput": null}));
 }
 
+// 2.4.3 (#66422): "keeps state and its schedule on failed runs, never pauses, and runs again once it works".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn code_keeps_state_on_failure_retries_a_minute_later_and_pauses_after_3_failed_runs() {
+async fn code_keeps_state_and_its_schedule_on_failed_runs_never_pauses_and_runs_again_once_it_works() {
     let h = harness();
     let s = h.session().await;
     let action = code("const t = await tools.slack.read_thread({}); return { state: { replies: t.replies } }");
@@ -1217,31 +1227,82 @@ async fn code_keeps_state_on_failure_retries_a_minute_later_and_pauses_after_3_f
     assert_eq!(h.get(id(&automation))["state"], json!({"replies": 2}));
     h.slack.failing.store(true, Ordering::SeqCst);
     *h.slack.replies.lock() = 5;
-    for _ in 0..2 {
+    for minute in [3, 4, 5, 6] {
         h.minute().await;
         let info = h.get(id(&automation));
-        subset(&info, json!({"status": "active", "runCount": 1, "lastOutcome": "failed", "state": {"replies": 2}}));
-        assert!(info["lastOutput"].as_str().unwrap().contains("Slack is down"), "{info}");
+        subset(
+            &info,
+            json!({"status": "active", "runCount": 1, "lastOutcome": "failed", "lastOutput": "Error: Slack is down\n    at <program>:1:17", "state": {"replies": 2}, "nextDueAt": minute * MINUTE}),
+        );
+        assert_eq!(h.automations.row(id(&automation)).unwrap().failures, minute - 2);
     }
+    h.slack.failing.store(false, Ordering::SeqCst);
     h.minute().await;
-    let info = h.get(id(&automation));
-    subset(&info, json!({"status": "paused", "runCount": 1, "lastOutcome": "failed", "state": {"replies": 2}}));
-    assert!(info["lastOutput"].as_str().unwrap().contains("Paused after 3 failed runs"), "{info}");
+    subset(&h.get(id(&automation)), json!({"status": "active", "runCount": 2, "lastOutcome": "fired", "state": {"replies": 5}}));
+    assert_eq!(h.automations.row(id(&automation)).unwrap().failures, 0);
 }
 
+// 2.4.3 (#66422): "records an invalid result as a failed run and keeps its schedule".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn code_pauses_at_once_when_a_run_returns_an_invalid_shape() {
+async fn code_records_an_invalid_result_as_a_failed_run_and_keeps_its_schedule() {
     let h = harness();
     let s = h.session().await;
-    let automation = h.create(json!({"sessionID": s, "name": "bad", "trigger": every("1 minute"), "action": code("return \"not-a-result\"")})).await.unwrap();
+    let action = code("const t = await tools.slack.read_thread({}); return t.replies > 0 ? { state: t.replies } : \"not-a-result\"");
+    let automation = h.create(json!({"sessionID": s, "name": "bad", "trigger": every("1 minute"), "action": action})).await.unwrap();
+    // 2.4.6 (#68973): a value over the output limit says so, instead of failing to decode Code Mode's notice.
+    let oversized = h
+        .create(json!({"sessionID": s, "name": "oversized", "trigger": every("1 minute"), "action": code("console.log(\"kept\"); return { state: \"x\".repeat(40_000) }")}))
+        .await
+        .unwrap();
     h.minute().await;
     subset(
         &h.get(id(&automation)),
         json!({
-            "status": "paused", "runCount": 0, "lastOutcome": "failed",
-            "lastOutput": "Paused: An automation must return nothing or { state?, done?, send? }: SchemaError(Expected Automation.CodeResult | null)",
+            "status": "active", "runCount": 0, "lastOutcome": "failed", "nextDueAt": 2 * MINUTE,
+            "lastOutput": "An automation must return nothing or { state?, done?, send? }: SchemaError(Expected Automation.CodeResult | null)",
         }),
     );
+    subset(
+        &h.get(id(&oversized)),
+        json!({
+            "status": "active", "runCount": 0, "lastOutcome": "failed",
+        }),
+    );
+    // The logs are kept, within what the output limit leaves of them.
+    let output = h.get(id(&oversized))["lastOutput"].as_str().unwrap().to_string();
+    assert!(output.starts_with("The automation's return value exceeded the 32768-byte output limit; return a smaller value\n"), "{output}");
+    *h.slack.replies.lock() = 1;
+    h.minute().await;
+    subset(&h.get(id(&automation)), json!({"status": "active", "runCount": 1, "lastOutcome": "fired", "state": 1}));
+}
+
+// 2.4.3 (#66422): "skips runs while a tool its program names is unavailable, then runs once it is back".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_skips_runs_while_a_tool_its_program_names_is_unavailable_then_runs_once_it_is_back() {
+    let h = harness();
+    let s = h.session().await;
+    let action = code("const t = await tools.slack.read_thread({}); return { state: { replies: t.replies } }");
+    let automation = h.create(json!({"sessionID": s, "name": "thread", "trigger": every("1 minute"), "action": action})).await.unwrap();
+    let removed = {
+        let mut tools = h.engine.extra_tools.lock();
+        let index = tools.iter().position(|tool| tool.name() == "read_thread").unwrap();
+        tools.remove(index)
+    };
+    // More skips than the failures that would have paused it.
+    for minute in [2, 3, 4] {
+        h.minute().await;
+        subset(
+            &h.get(id(&automation)),
+            json!({"status": "active", "runCount": 0, "lastOutcome": "skipped", "lastOutput": "skipped: slack.read_thread unavailable", "nextDueAt": minute * MINUTE}),
+        );
+        assert_eq!(h.automations.row(id(&automation)).unwrap().failures, 0);
+    }
+    assert_eq!(h.slack.reads.load(Ordering::SeqCst), 0);
+    h.engine.extra_tools.lock().push(removed);
+    *h.slack.replies.lock() = 2;
+    h.minute().await;
+    subset(&h.get(id(&automation)), json!({"status": "active", "runCount": 1, "lastOutcome": "fired", "state": {"replies": 2}}));
+    assert_eq!(h.slack.reads.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1321,35 +1382,40 @@ async fn code_keeps_the_handoff_visible_and_logs_within_the_utf8_output_budget()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn code_bounds_failed_output_including_the_pause_reason_in_utf8_bytes() {
+async fn code_bounds_failed_output_in_utf8_bytes() {
     let h = harness();
     let s = h.session().await;
     let action = code("console.log(\"starting check\"); throw new Error(\"check failed: \" + \"🧪\".repeat(20000))");
     let automation = h.create(json!({"sessionID": s, "name": "verbose failure", "trigger": every("1 minute"), "action": action})).await.unwrap();
-    for strike in 1..=3 {
-        h.minute().await;
-        let info = h.get(id(&automation));
-        let output = info["lastOutput"].as_str().unwrap_or_default();
-        assert!(output.len() <= 32 * 1024);
-        assert_eq!(info["status"], if strike == 3 { "paused" } else { "active" });
-        assert!(output.contains("check failed: "));
-        assert!(output.ends_with("🧪…"));
-        if strike == 3 {
-            assert!(output.starts_with("Paused after 3 failed runs: "), "{}", output.chars().take(40).collect::<String>());
-        }
-    }
+    h.minute().await;
+    let info = h.get(id(&automation));
+    let output = info["lastOutput"].as_str().unwrap_or_default();
+    assert!(output.len() <= 32 * 1024);
+    assert_eq!(info["status"], "active");
+    assert!(output.contains("check failed: "));
+    assert!(output.ends_with("🧪…"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_bad_targets_and_session_or_agent_policy_never_deliver_or_commit_the_rest_of_the_result() {
     let h = harness();
+    // 2.4.6 (#68503): a send may name the child's model.
+    with_models(&h, json!({}), None).await;
     let s = h.session_in("enabled", Some(vec![rule("*", "*", "allow"), rule("subagent", "helper", "ask")])).await;
     let other = h.session().await;
     let nested = h.app.sessions.create(SessionInput { parent_id: Some(s.clone()), ..Default::default() }).await.unwrap().id;
     let program = r#"if (runs === 0) return { state: "before" }; return { state: "after", done: true, send: { prompt: "act", to: args } }"#;
     let create = |owner: &str, to: Value| h.create(json!({"sessionID": owner, "name": "invalid", "trigger": every("1 minute"), "action": code_args(program, to)}));
     let mut rows = Vec::new();
-    for to in [json!({"session": other}), json!({"subagent": "internal"}), json!({"subagent": "build"}), json!({"subagent": "missing"}), json!({"subagent": "helper"})] {
+    for to in [
+        json!({"session": other}),
+        json!({"subagent": "internal"}),
+        json!({"subagent": "build"}),
+        json!({"subagent": "missing"}),
+        json!({"subagent": "helper"}),
+        json!({"subagent": "helper", "model": "not-a-ref"}),
+        json!({"subagent": "helper", "model": "missing/model"}),
+    ] {
         rows.push(create(&s, to).await.unwrap());
     }
     // Explicitly allow this child on the nested session: depth alone must still block it.
@@ -1359,17 +1425,23 @@ async fn code_bad_targets_and_session_or_agent_policy_never_deliver_or_commit_th
     let blocked = create(&denied, json!({"subagent": "helper"})).await.unwrap();
     h.minute().await;
     h.minute().await;
-    for row in rows.iter().chain([&deep, &blocked]) {
-        let info = h.get(id(row));
-        subset(&info, json!({"status": "paused", "lastOutcome": "failed", "runCount": 1, "state": "before"}));
-        assert!(info["lastOutput"].as_str().unwrap().contains("Paused:"), "{info}");
+    // A result that doesn't decode is a failed run (2.4.3); a target that can't be reached is a setup problem.
+    let info = h.get(id(&rows[0]));
+    subset(&info, json!({"status": "active", "lastOutcome": "failed", "runCount": 1, "state": "before"}));
+    assert!(info["lastOutput"].as_str().unwrap().contains("must return nothing or"), "{info}");
+    // A malformed send model fails to decode, which is a failed run, not a bad target.
+    let info = h.get(id(&rows[5]));
+    subset(&info, json!({"status": "active", "lastOutcome": "failed", "runCount": 1, "state": "before"}));
+    assert!(info["lastOutput"].as_str().unwrap().contains("must return nothing or"), "{info}");
+    for row in rows[1..5].iter().chain([&rows[6], &deep, &blocked]) {
+        subset(&h.get(id(row)), json!({"status": "paused", "lastOutcome": "failed", "runCount": 1, "state": "before"}));
     }
-    assert_eq!(h.get(id(&deep))["lastOutput"], "Paused: Subagent depth limit reached (1)");
-    assert_eq!(h.get(id(&blocked))["lastOutput"], "Paused: Cannot start subagent helper: Permission denied: subagent");
+    assert_eq!(h.get(id(&deep))["lastOutput"], "Subagent depth limit reached (1)");
+    assert_eq!(h.get(id(&blocked))["lastOutput"], "Cannot start subagent helper: Permission denied: subagent");
     let outputs: Vec<String> = rows.iter().map(|r| h.get(id(r))["lastOutput"].as_str().unwrap().to_string()).collect();
-    assert!(outputs[0].contains("must return nothing or"), "{}", outputs[0]);
-    assert_eq!(outputs[1..4], ["Paused: Subagent internal is hidden", "Paused: Agent build is primary-only", "Paused: Unknown subagent: missing"]);
+    assert_eq!(outputs[1..4], ["Subagent internal is hidden", "Agent build is primary-only", "Unknown subagent: missing"]);
     assert!(outputs[4].contains("subagent helper: Permission subagent needs approval"), "{}", outputs[4]);
+    assert!(outputs[6].contains("Model \"missing/model\" is not available"), "{}", outputs[6]);
     assert!(h.pending().is_empty());
     assert!(h.wakes().is_empty());
     assert_eq!(h.children(&s), vec![nested.clone()]);
@@ -1584,6 +1656,8 @@ fn tool_context(h: &H, session: &str, call: &str) -> ToolContext {
     let dir = h.root.join("enabled");
     ToolContext {
         codemode: false,
+        parent_call_id: None,
+        calls: None,
         session_id: session.into(),
         message_id: "msg_tool".into(),
         call_id: call.into(),
@@ -1597,7 +1671,7 @@ fn tool_context(h: &H, session: &str, call: &str) -> ToolContext {
         stop: Default::default(),
         progress: Arc::new(|_| {}),
         config: Arc::new(oc_tools::tool::ToolConfig::default()),
-        host: Arc::new(oc_core::host::CoreHost { app: h.app.clone(), skills: Arc::new(Vec::new()), mcp: None, location: None, engine: None, blocking_parent: None }),
+        host: Arc::new(oc_core::host::CoreHost { app: h.app.clone(), skills: Arc::new(Vec::new()), mcp: None, location: None, engine: None, blocking_parent: None, durable: false, automation: false, environments: None }),
     }
 }
 
@@ -1765,6 +1839,34 @@ async fn tools_treat_another_projects_automation_as_missing() {
         assert!(error.model_message().contains(&format!("Automation not found: {aut}")), "{}", error.model_message());
     }
     subset(&h.get(&aut), json!({"status": "active", "sessionID": other}));
+}
+
+// automation.test.ts (2.4.3, #65986) "tools treat another project's automation as missing even while its location has
+// automations off": ownership is checked before the location's config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tools_treat_another_projects_automation_as_missing_even_while_its_location_has_automations_off() {
+    let h = harness();
+    write_config(&h.root.join("toggle"), config(true, json!({})));
+    let owner = h.session_in("toggle", None).await;
+    let automation = h.create(json!({"sessionID": owner, "name": "poll", "trigger": every("1 hour"), "action": prompt("x")})).await.unwrap();
+    let aut = id(&automation).to_string();
+    write_config(&h.root.join("toggle"), config(false, json!({})));
+    h.reload("toggle").await;
+    // The caller lives in another project whose location has automations on.
+    let other = h.session().await;
+    h.app
+        .db
+        .with(|c| {
+            c.execute("INSERT INTO project (id, worktree, sandboxes, time_created, time_updated) VALUES ('prj_elsewhere', '/elsewhere', '[]', 0, 0)", [])?;
+            c.execute("UPDATE session_v2 SET project_id = 'prj_elsewhere' WHERE id = ?", [&other])
+        })
+        .unwrap();
+    for name in ["automation_pause", "automation_resume", "automation_delete"] {
+        let error = h.call(&other, name, json!({"id": aut})).await.unwrap_err();
+        assert_eq!(error.model_message(), format!("Automation not found: {aut}"), "{name}");
+    }
+    assert_eq!(h.automations.get_in(&aut, Some("prj_elsewhere")).await, Err(AutomationError::NotFound(aut.clone())));
+    assert_eq!(h.automations.get(&aut).await, Err(AutomationError::Disabled));
 }
 
 /// 2.4.1 (#65296): automations follow the top-level `automations` of the highest-priority document that sets it, and
@@ -2008,4 +2110,402 @@ fn the_tools_live_in_the_automation_namespace() {
     let keys: Vec<&String> = view.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["id", "name", "trigger", "tz", "status", "runCount", "action", "lastOutput"]);
     assert_eq!(oc_core::automation::tools::summary(&view), "aut_1 \"ci\": every 1 hour (UTC), active, shell: \"make test\", output: \"ok\"");
+}
+
+// ---- 2.4.5 ----
+
+/// `automation.test.ts` "runs an active automation now without moving its schedule" (#68034).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_an_active_automation_now_without_moving_its_schedule() {
+    let h = harness();
+    let s = h.session().await;
+    let automation = h.create(json!({"sessionID": s, "name": "poll", "trigger": every("1 hour"), "action": prompt("poll")})).await.unwrap();
+    let ran = h.automations.run_now(id(&automation)).await.unwrap();
+    subset(&ran, json!({"status": "active", "runCount": 1, "lastOutcome": "fired"}));
+    assert_eq!(ran["nextDueAt"], automation["nextDueAt"]);
+    assert_eq!(h.pending_ids(), vec![msg(&automation, 1)]);
+
+    h.automations.pause(id(&automation)).await.unwrap();
+    assert_eq!(invalid(h.automations.run_now(id(&automation)).await), "Resume the automation before running it");
+    assert_eq!(h.automations.run_now("aut_missing").await, Err(AutomationError::NotFound("aut_missing".into())));
+}
+
+/// A manual run leaves an `at` waiting for its time (only a code result's `done` ends it), and a failed code run is
+/// recorded without moving the schedule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_run_leaves_an_at_due_and_records_a_failed_code_run_in_place() {
+    let h = harness();
+    let s = h.session().await;
+    let once = h.create(json!({"sessionID": s, "name": "once", "trigger": at("in 1 hour"), "action": prompt("once")})).await.unwrap();
+    subset(&h.automations.run_now(id(&once)).await.unwrap(), json!({"status": "active", "runCount": 1, "nextDueAt": once["nextDueAt"]}));
+    let finished = h.create(json!({"sessionID": s, "name": "finish", "trigger": at("in 1 hour"), "action": code("return { done: true }")})).await.unwrap();
+    subset(&h.automations.run_now(id(&finished)).await.unwrap(), json!({"status": "done", "runCount": 1, "nextDueAt": null}));
+    let failing = h.create(json!({"sessionID": s, "name": "fails", "trigger": every("1 hour"), "action": code("throw new Error(\"no\")")})).await.unwrap();
+    let ran = h.automations.run_now(id(&failing)).await.unwrap();
+    subset(&ran, json!({"status": "active", "lastOutcome": "failed", "lastOutput": "Error: no\n    at <program>:1:7"}));
+    assert_eq!(ran["nextDueAt"], failing["nextDueAt"]);
+}
+
+/// Creates a session in `name` confined to a workspace environment.
+async fn workspace_session(h: &H, name: &str, workspace: &str) -> String {
+    let s = h.session_in(name, None).await;
+    h.app.db.with(|c| c.execute("UPDATE session_v2 SET workspace_id = ? WHERE id = ?", rusqlite::params![workspace, s])).unwrap();
+    s
+}
+
+/// "refuses every action from a session confined to a workspace environment" (#67211).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refuses_every_action_from_a_session_confined_to_a_workspace_environment() {
+    let h = harness();
+    let sandboxed = workspace_session(&h, "enabled", "wrk_automation_create").await;
+    for action in [prompt("ping"), json!({"type": "shell", "command": "echo x"}), code("return")] {
+        let input = json!({"sessionID": sandboxed, "name": "sandboxed", "trigger": at("in 5 minutes"), "action": action});
+        assert_eq!(invalid(h.create(input).await), "Create an automation from a local session, not one in a workspace environment");
+    }
+    // An event watch says the same.
+    let watch = json!({"sessionID": sandboxed, "name": "w", "trigger": {"type": "event", "server": "ci", "event": "build.changed"}, "action": prompt("x")});
+    assert_eq!(invalid(h.create_as(watch, &invocation(&sandboxed)).await), "Create an automation from a local session, not one in a workspace environment");
+    assert!(h.automations.list(&ListInput::default()).await.unwrap().is_empty());
+}
+
+/// "pauses a code action whose session becomes confined to a workspace environment".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pauses_a_code_action_whose_session_becomes_confined_to_a_workspace_environment() {
+    let h = harness();
+    let s = h.session().await;
+    let automation = h.create(json!({"sessionID": s, "name": "read", "trigger": every("1 minute"), "action": code("await tools.slack.read_thread({})")})).await.unwrap();
+    h.app.db.with(|c| c.execute("UPDATE session_v2 SET workspace_id = 'wrk_automation_run' WHERE id = ?", [&s])).unwrap();
+    h.minute().await;
+    assert_eq!(h.slack.reads.load(Ordering::SeqCst), 0);
+    subset(
+        &h.get(id(&automation)),
+        json!({"status": "paused", "runCount": 0, "lastOutput": "The session that authorized this automation's tools runs in a workspace environment"}),
+    );
+}
+
+/// `automation-shell.test.ts` "pauses a command whose session becomes confined to a workspace environment".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_pauses_a_command_whose_session_becomes_confined_to_a_workspace_environment() {
+    let h = harness();
+    let s = h.session().await;
+    let created = h
+        .create(json!({"sessionID": s, "name": "confined", "trigger": every("1 hour"), "action": {"type": "shell", "command": "echo should-not-run"}}))
+        .await
+        .unwrap();
+    h.app.db.with(|c| c.execute("UPDATE session_v2 SET workspace_id = 'wrk_automation_shell' WHERE id = ?", [&s])).unwrap();
+    let aut = id(&created).to_string();
+    due_now(&h, &aut);
+    h.tick().await;
+    subset(
+        &h.get(&aut),
+        json!({"status": "paused", "runCount": 0, "lastOutput": "The session that authorized this command runs in a workspace environment"}),
+    );
+}
+
+/// `tool-automation.test.ts` "registers nothing in a confined workspace environment" (#67211): a workspace session
+/// gets none of the automation tools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tools_are_not_registered_in_a_confined_workspace_environment() {
+    let h = harness();
+    let local = h.session().await;
+    let sandboxed = workspace_session(&h, "enabled", "wrk_automation_tool").await;
+    for (s, present) in [(local, true), (sandboxed, false)] {
+        let session = h.app.sessions.get(&s).unwrap();
+        let env = h.engine.check_env(&session, &h.dir("enabled")).await.unwrap();
+        let listed: Vec<String> = env.registry.list().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(listed.contains(&"automation_create".to_string()), present, "{listed:?}");
+        let selected = h.engine.select(&s).await.unwrap();
+        assert_eq!(selected.snapshot.codemode.iter().any(|(k, _)| k.starts_with("automation")), present);
+    }
+}
+
+/// "keeps scheduling after a storage failure in the loop's own queries" (#68145): the failure is logged and the loop
+/// tries again after MAX_SLEEP.
+#[tokio::test(start_paused = true)]
+async fn keeps_scheduling_after_a_storage_failure_in_the_loops_own_queries() {
+    let h = paused_harness();
+    let s = h.session().await;
+    // Fail the lease claim, as a full disk or a lock held past busy_timeout would.
+    h.app
+        .db
+        .with(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER fail_lease BEFORE INSERT ON kv WHEN NEW.key = 'automation:leader' BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+            )
+        })
+        .unwrap();
+    let automation = h.create(json!({"sessionID": s, "name": "after the failure", "trigger": at("in 10 seconds"), "action": prompt("still scheduled")})).await.unwrap();
+    let runner = tokio::spawn(h.automations.clone().run());
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    assert!(!runner.is_finished());
+
+    // The database recovers, but the loop waits out its MAX_SLEEP backoff instead of retrying at once.
+    h.app.db.with(|c| c.execute_batch("DROP TRIGGER fail_lease")).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(10_000)).await;
+    subset(&h.get(id(&automation)), json!({"status": "active", "runCount": 0}));
+
+    tokio::time::sleep(std::time::Duration::from_millis(20_100)).await;
+    runner.abort();
+    let _ = runner.await;
+    subset(&h.get(id(&automation)), json!({"status": "done", "runCount": 1}));
+}
+
+/// "reads input blocks, and rejects broken ones at creation" (#67579): creation and every run see the same program,
+/// so a block's text is never approved or run as code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_reads_input_blocks_and_rejects_broken_ones_at_creation() {
+    let h = harness();
+    let s = h.session_in("enabled", Some(vec![rule("*", "*", "ask")])).await;
+    let bad = |text: &str| json!({"sessionID": s, "name": "bad", "trigger": every("1 minute"), "action": code(text)});
+    assert_eq!(invalid(h.create(bad("// @input: x <<'EOF'\nunterminated")).await), "SyntaxError: input block \"x\" has no closing EOF line\n    at <program>:1:1");
+    assert_eq!(
+        invalid(h.create(bad("// @input: x <<'EOF'\ncat <<EOF\nEOF\necho done\nEOF\nreturn")).await),
+        "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body. Line 5 equals the tag of the input block opened at line 1; if the block ended early before line 5, pick a tag the text doesn't contain.\n    at <program>:4:6"
+    );
+    // A tool call that would need approval, as text in a block: only running the program is asked for, once, and the
+    // body never runs.
+    let (asked, task) = answer_asks(&h);
+    let body = "await tools.slack.post({ text: `${state}` })";
+    let program = ["// @input: note <<'EOF'", body, "EOF", "return { state: inputs.note }"].join("\n");
+    let automation = h.create_as(json!({"sessionID": s, "name": "note", "trigger": every("1 minute"), "action": code(&program)}), &invocation(&s)).await.unwrap();
+    task.abort();
+    let requests = asked.lock().clone();
+    assert_eq!(requests.iter().map(|r| r["action"].as_str().unwrap()).collect::<Vec<_>>(), ["execute"]);
+    assert_eq!(requests[0]["metadata"]["tools"], json!([]));
+    h.minute().await;
+    assert_eq!(asked.lock().len(), 1);
+    subset(&h.get(id(&automation)), json!({"lastOutcome": "fired", "state": body}));
+    assert!(h.slack.posts.lock().is_empty());
+}
+
+// ---- 2.4.6 ----
+
+/// The `(providerID, id, variant)` of a session's model, an absent variant read as `default` as a session stores it.
+fn model_of(h: &H, session: &str) -> (String, String, String) {
+    let model = h.app.sessions.get(session).unwrap().model.expect("model");
+    (model.provider_id, model.id, model.variant.unwrap_or_else(|| "default".into()))
+}
+
+fn test_model(id: &str, variant: &str) -> (String, String, String) {
+    ("test".into(), id.into(), variant.into())
+}
+
+/// `test/<id>` with an optional variant.
+fn model_ref(id: &str, variant: Option<&str>) -> oc_schema::types::ModelRef {
+    oc_schema::types::ModelRef { id: id.into(), provider_id: "test".into(), variant: variant.map(String::from) }
+}
+
+/// `availableModels` and `helperModel`: rewrites `enabled`'s config with a `test` provider offering `models` (id →
+/// model config) and the `helper` subagent's model, then reloads it.
+async fn with_models(h: &H, models: Value, helper: Option<&str>) {
+    let mut agent = json!({"helper": {"mode": "subagent"}, "internal": {"mode": "subagent", "hidden": true}});
+    if let Some(model) = helper {
+        agent["helper"]["model"] = json!(model);
+    }
+    let provider = json!({
+        "name": "Test",
+        "package": "@opencode/ai/providers/openai-compatible",
+        "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "test"},
+        "models": models,
+    });
+    write_config(&h.root.join("enabled"), config(true, json!({"agent": agent, "providers": {"test": provider}})));
+    h.reload("enabled").await;
+}
+
+/// `automation.test.ts` "starts a prompt subagent on the model the automation names" (#68503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starts_a_prompt_subagent_on_the_model_the_automation_names() {
+    let h = harness();
+    with_models(&h, json!({"subagent": {"variants": [{"id": "low"}]}}), Some("test/agent-default")).await;
+    let s = h.session().await;
+    h.app.sessions.switch_model(&s, model_ref("parent", None)).unwrap();
+    let to = json!({"subagent": "helper", "model": "test/subagent#low"});
+    let automation = h
+        .create(json!({"sessionID": s, "name": "triage", "trigger": every("1 minute"), "action": {"type": "prompt", "prompt": "triage the inbox", "to": to}}))
+        .await
+        .unwrap();
+    let inherited = h
+        .create(json!({"sessionID": s, "name": "triage without a model", "trigger": every("1 minute"), "action": {"type": "prompt", "prompt": "triage the inbox", "to": {"subagent": "helper"}}}))
+        .await
+        .unwrap();
+    assert_eq!(automation["action"], json!({"type": "prompt", "prompt": "triage the inbox", "to": to}));
+    h.minute().await;
+    // to.model wins over both the agent's model and the creating session's.
+    let child = format!("ses_{}_1", id(&automation));
+    assert_eq!(h.app.sessions.get(&child).unwrap().agent.as_deref(), Some("helper"));
+    assert_eq!(model_of(&h, &child), test_model("subagent", "low"));
+    // Without to.model the agent's model wins over the creating session's.
+    let child = format!("ses_{}_1", id(&inherited));
+    assert_eq!(h.app.sessions.get(&child).unwrap().agent.as_deref(), Some("helper"));
+    assert_eq!(model_of(&h, &child), test_model("agent-default", "default"));
+
+    // A model that goes away before the next run pauses the automation without starting another child.
+    h.automations.pause(id(&inherited)).await.unwrap();
+    with_models(&h, json!({}), Some("test/agent-default")).await;
+    h.minute().await;
+    let info = h.automations.get(id(&automation)).await.unwrap();
+    subset(&info, json!({"status": "paused", "runCount": 1, "lastOutcome": "failed"}));
+    assert!(info["lastOutput"].as_str().unwrap().contains("Model \"test/subagent\" is not available"), "{info}");
+    let children = h.children(&s);
+    assert_eq!(children.len(), 2, "{children:?}");
+    assert!(!children.contains(&format!("ses_{}_2", id(&automation))));
+}
+
+/// "starts a code handoff's child on the model it names".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starts_a_code_handoffs_child_on_the_model_it_names() {
+    let h = harness();
+    with_models(&h, json!({"subagent": {}}), Some("test/agent-default")).await;
+    let s = h.session().await;
+    h.app.sessions.switch_model(&s, model_ref("parent", None)).unwrap();
+    let program = r#"return { done: true, send: { to: { subagent: "helper", model: "test/subagent" }, prompt: "triage" } }"#;
+    let automation = h.create(json!({"sessionID": s, "name": "triage", "trigger": every("1 minute"), "action": code(program)})).await.unwrap();
+    h.minute().await;
+    let child = format!("ses_{}_1", id(&automation));
+    assert_eq!(h.app.sessions.get(&child).unwrap().agent.as_deref(), Some("helper"));
+    assert_eq!(model_of(&h, &child), test_model("subagent", "default"));
+    subset(&h.get(id(&automation)), json!({"lastOutput": format!("Started subagent {child}")}));
+}
+
+/// "keeps inheriting the creating Session's model when a subagent target names none".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_inheriting_the_creating_sessions_model_when_a_subagent_target_names_none() {
+    let h = harness();
+    let s = h.session().await;
+    h.app.sessions.switch_model(&s, model_ref("parent", None)).unwrap();
+    let automation = h
+        .create(json!({"sessionID": s, "name": "triage", "trigger": every("1 minute"), "action": {"type": "prompt", "prompt": "triage the inbox", "to": {"subagent": "helper"}}}))
+        .await
+        .unwrap();
+    h.minute().await;
+    assert_eq!(model_of(&h, &format!("ses_{}_1", id(&automation))), test_model("parent", "default"));
+}
+
+/// "rejects an unavailable model when the automation is created", and the resolver's other reasons.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejects_an_unavailable_model_when_the_automation_is_created() {
+    let h = harness();
+    with_models(&h, json!({"plain": {"capabilities": {"reasoning": {"supported": false}}}, "tiered": {"variants": [{"id": "low"}, {"id": "high"}]}, "painter": {"type": "image"}}), None).await;
+    let s = h.session().await;
+    let create = |model: &str| {
+        h.create(json!({"sessionID": s, "name": "triage", "trigger": every("1 minute"), "action": {"type": "prompt", "prompt": "triage", "to": {"subagent": "helper", "model": model}}}))
+    };
+    assert_eq!(invalid(create("missing/model").await), "Model \"missing/model\" is not available. Use the models tool to see what is available.");
+    assert_eq!(invalid(create("test/plain#high").await), "Model \"test/plain\" has no variants. Omit the variant.");
+    assert_eq!(invalid(create("test/tiered#max").await), "Variant \"max\" is not available for \"test/tiered\". Available: low, high.");
+    assert_eq!(
+        invalid(create("test/painter").await),
+        "Model \"test/painter\" is an image model; subagents need a chat model. Use the models tool to find one."
+    );
+    // The service's own parse (the HTTP and tool schemas reject this pattern first).
+    assert_eq!(invalid(create("model").await), "Invalid model \"model\". Use \"providerID/modelID\" or \"providerID/modelID#variant\".");
+    create("test/tiered#high").await.unwrap();
+    assert!(h.children(&s).is_empty());
+}
+
+/// "refuses to adopt a crashed run's child that is on another model".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refuses_to_adopt_a_crashed_runs_child_that_is_on_another_model() {
+    let h = harness();
+    with_models(&h, json!({"subagent": {}}), None).await;
+    let s = h.session().await;
+    let automation = h
+        .create(json!({"sessionID": s, "name": "triage", "trigger": at("in 1 minute"), "action": {"type": "prompt", "prompt": "once", "to": {"subagent": "helper", "model": "test/subagent"}}}))
+        .await
+        .unwrap();
+    h.adjust(MINUTE);
+    // The child a crashed run left behind is on a different model, so the retry must not prompt it.
+    h.app
+        .sessions
+        .create(SessionInput {
+            id: Some(format!("ses_{}_1", id(&automation))),
+            parent_id: Some(s.clone()),
+            agent: Some("helper".into()),
+            model: Some(model_ref("other", None)),
+            title: Some("triage".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.tick().await;
+    let info = h.get(id(&automation));
+    subset(&info, json!({"status": "paused", "lastOutcome": "failed"}));
+    assert!(info["lastOutput"].as_str().unwrap().contains("has a different parent, agent, model or project"), "{info}");
+    assert!(h.pending().is_empty());
+}
+
+/// `tool-automation.test.ts`: the text names a subagent target's model; the schemas check its pattern
+/// (`schema/test/automation.test.ts` "subagent targets accept an optional model and leave the old shape unchanged").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tools_name_a_subagent_targets_model_and_check_its_pattern() {
+    let h = harness();
+    with_models(&h, json!({"subagent": {"variants": [{"id": "low"}]}}), None).await;
+    let s = h.session().await;
+    let action = json!({"type": "prompt", "prompt": "check", "to": {"subagent": "helper", "model": "test/subagent#low"}});
+    let text = h.content(&s, "automation_create", json!({"name": "summary", "trigger": every("1 hour"), "action": action})).await;
+    assert!(text.contains(": every 1 hour ("), "{text}");
+    assert!(text.contains(", prompt subagent helper on test/subagent#low: \"check\""), "{text}");
+
+    let tool = h.tool("automation_create");
+    let input = |to: Value| json!({"name": "x", "trigger": every("1 hour"), "action": {"type": "prompt", "prompt": "x", "to": to}});
+    for model in ["provider/model#low", "openrouter/openai/gpt-5#high"] {
+        assert!(tool.validate(&input(json!({"subagent": "helper", "model": model}))).is_empty(), "{model}");
+    }
+    assert!(tool.validate(&input(json!({"subagent": "helper"}))).is_empty());
+    for model in ["", "model", "provider/", "/model", "provider/model#", "provider/model#x#y", "pro#vider/model"] {
+        assert!(!tool.validate(&input(json!({"subagent": "helper", "model": model}))).is_empty(), "{model}");
+    }
+    assert!(!tool.validate(&input(json!({"session": "ses_other", "model": "provider/model"}))).is_empty());
+}
+
+/// `automation-shell.test.ts` "reports a manual shell run as running until its command exits" (#68521).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_reports_a_manual_run_as_running_until_its_command_exits() {
+    let h = harness();
+    let s = h.session().await;
+    let created = h
+        .create(json!({"sessionID": s, "name": "slow", "trigger": every("1 hour"), "action": {"type": "shell", "command": "sleep 1; echo slow-done"}}))
+        .await
+        .unwrap();
+    assert!(created.get("running").is_none(), "{created}");
+    // runNow returns once the command launches, while it still runs.
+    let ran = h.automations.run_now(id(&created)).await.unwrap();
+    subset(&ran, json!({"runCount": 1, "running": true}));
+    let listed = h.automations.list(&ListInput::default()).await.unwrap();
+    assert_eq!(listed.iter().find(|row| row["id"] == created["id"]).unwrap()["running"], true);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let finished = loop {
+        let info = h.automations.get(id(&created)).await.unwrap();
+        if info.get("running").is_none() {
+            break info;
+        }
+        assert!(std::time::Instant::now() < deadline, "still running: {info}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    subset(&finished, json!({"lastOutcome": "fired"}));
+    assert!(finished["lastOutput"].as_str().unwrap().contains("slow-done"), "{finished}");
+}
+
+/// A code run counts as running while its program is in progress; a prompt run never does (#68521).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_reports_a_run_as_running_while_its_program_is_in_progress() {
+    let h = harness();
+    let s = h.session().await;
+    let code_row = h.create(json!({"sessionID": s, "name": "wait", "trigger": every("1 minute"), "action": code("await tools.slack.wait({}); return")})).await.unwrap();
+    let prompt_row = h.create(json!({"sessionID": s, "name": "ping", "trigger": every("1 minute"), "action": prompt("ping")})).await.unwrap();
+    let automations = h.automations.clone();
+    let code_id = id(&code_row).to_string();
+    let run = tokio::spawn(async move { automations.run_now(&code_id).await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while h.slack.entered.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "the program never reached the tool");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(h.automations.get(id(&code_row)).await.unwrap()["running"], true);
+    assert!(h.automations.run_now(id(&prompt_row)).await.unwrap().get("running").is_none());
+    h.slack.gate.0.add_permits(1);
+    let ran = run.await.unwrap().unwrap();
+    assert!(ran.get("running").is_none(), "{ran}");
+    subset(&ran, json!({"runCount": 1, "lastOutcome": "fired"}));
 }

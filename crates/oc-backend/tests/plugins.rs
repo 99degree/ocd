@@ -214,6 +214,13 @@ async fn setup_global(plugins: Value, turns: Vec<Turn>, extra: Value, global_con
         }}
     });
     for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+        // Providers join the mock one.
+        if key == "providers" {
+            for (id, provider) in value.as_object().cloned().unwrap_or_default() {
+                config["providers"][id] = provider;
+            }
+            continue;
+        }
         config[key] = value;
     }
     std::fs::write(cwd.join("opencode.json"), config.to_string()).unwrap();
@@ -551,6 +558,46 @@ async fn request_metadata_and_fork_hook() {
     s.shutdown().await;
 }
 
+/// 2.4.6 (#68836, #68531): a window a `session.compaction` hook supplies replays on the session's model even when the
+/// compaction agent runs on another one, the hook's tokens are billed, and no model call is made for it.
+#[tokio::test]
+async fn a_compaction_hook_window_replays_on_the_session_model() {
+    require_bun!();
+    // The compaction agent runs on another provider's model, which is never called.
+    let s = setup_with(
+        json!([fixture("compaction-window-plugin")]),
+        vec![Turn::Text("first answer"), Turn::Text("second answer")],
+        json!({
+            "agents": {"compaction": {"model": "other/m2"}},
+            "providers": {"other": {
+                "name": "Other",
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "test"},
+                "models": {"m2": {"name": "Other Two", "limit": {"context": 100000, "output": 4096}}}
+            }}
+        }),
+    )
+    .await;
+    let session = s.h.session().await;
+    s.run(&session, "old conversation").await;
+    assert_eq!(s.mock.bodies.lock().len(), 1);
+    let r = s.h.post(&format!("/api/session/{session}/compact"), json!({})).await;
+    assert_eq!(r.status, 200, "{:?}", String::from_utf8_lossy(&r.body));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(60), s.h.app.coordinator().await_idle(&session)).await.unwrap();
+    // The hook answered: the model was not asked to summarize.
+    assert_eq!(s.mock.bodies.lock().len(), 1);
+    s.run(&session, "next question").await;
+    let bodies = s.mock.bodies.lock().clone();
+    assert_eq!(bodies.len(), 2);
+    let sent = bodies[1]["messages"].to_string();
+    assert_eq!(bodies[1]["model"], "m1");
+    assert!(sent.contains("hooked window"), "{sent}");
+    assert!(!sent.contains("old conversation"), "{sent}");
+    assert!(!sent.contains("hooked summary"), "{sent}");
+    s.shutdown().await;
+}
+
 #[tokio::test]
 async fn storage_events_and_rpc() {
     require_bun!();
@@ -639,7 +686,7 @@ async fn no_sidecar_without_plugins() {
     assert!(!s.h.app.plugins.host().is_some_and(|h| h.is_running()));
     let list = s.h.get("/api/plugin").await.json();
     let ids: Vec<&str> = list["data"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
-    assert_eq!(ids.len(), 99);
+    assert_eq!(ids.len(), 104);
     assert!(!ids.contains(&"opencode.browser"));
     // The browser deny is gone with its plugin.
     let agents = s.h.get("/api/agent").await.json();
@@ -770,6 +817,42 @@ async fn local_plugin_hot_reload() {
     s.shutdown().await;
 }
 
+/// A configured local plugin folder is watched where it lives (`watchConfiguredSources`, 2.4.3 #66471 keeps its
+/// `node_modules` and `.git` out): a `server.ts` added beside its `index.ts`, which no loaded module reads, reloads it
+/// with the new entry point. The ignored folders are checked in `oc-core`'s `plugins` unit tests.
+#[tokio::test]
+async fn configured_plugin_folders_are_watched() {
+    require_bun!();
+    if oc_config::discovery::filewatcher_disabled() {
+        eprintln!("skipping: file watching is disabled");
+        return;
+    }
+    let source = |name: &str| {
+        format!(
+            "import {{ Plugin }} from \"@opencode/plugin\"\nexport default Plugin.define({{ id: \"fixture.tree\", setup: async (ctx) => {{ await ctx.command.transform((e) => {{ e.add({{ name: \"{name}\", execute: async () => {{}} }}) }}) }} }})\n"
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = oc_util::fs::canonicalize(dir.path()).unwrap().join("tree");
+    std::fs::create_dir_all(plugin.join("node_modules")).unwrap();
+    std::fs::write(plugin.join("index.ts"), source("before")).unwrap();
+    let s = setup(json!([plugin.display().to_string()]), vec![]).await;
+    let names = |v: Value| v["data"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert!(names(s.h.get("/api/command").await.json()).contains(&"before".to_string()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(plugin.join("server.ts"), source("after")).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let list = names(s.h.get("/api/command").await.json());
+        if list.contains(&"after".to_string()) && !list.contains(&"before".to_string()) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "plugin was not reloaded: {list:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    s.shutdown().await;
+}
+
 #[tokio::test]
 async fn vcs_and_worktree_transforms() {
     require_bun!();
@@ -870,12 +953,28 @@ async fn successive_live_plugin_changes() {
     s.shutdown().await;
 }
 
-/// `ctx.experimental.artifact.transform` (`core/test/artifact.test.ts`, `server/test/artifact.test.ts`): a plugin's
-/// providers are listed, named in `artifact_create`'s description, become the default when it says so, and serve
-/// create/read/update/delete for the tools and the routes; their failures map to 503.
+/// Whether the plugin helper the tests run carries 2.4.6's Promise artifact adapter (`destination`, receipts, an
+/// optional `read`). The committed bundle is built at the pinned 2.4.5 commit, whose adapter drops a definition's
+/// destination; `OCD_PLUGIN_HOST_JS` points at one built against 2.4.6.
+fn promise_artifacts_supported() -> bool {
+    let bundle = match std::env::var_os("OCD_PLUGIN_HOST_JS").filter(|v| !v.is_empty()) {
+        Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
+        None => oc_plugin::host::HOST_JS.to_string(),
+    };
+    regex::Regex::new(r"\.destination\([A-Za-z_$][\w$]*,\{signal:").unwrap().is_match(&bundle)
+}
+
+/// `ctx.experimental.artifact.transform` from a Promise plugin with 2.4.6's definition (`core/test/artifact.test.ts`,
+/// `server/test/artifact.test.ts`): a plugin's providers are listed with their audiences, named in
+/// `artifact_create`'s description, become the default when it says so, and serve create/read/update/delete for the
+/// tools and the routes with the receipt they returned; their failures map to 503.
 #[tokio::test]
 async fn plugin_artifact_providers_back_the_tools_and_routes() {
     require_bun!();
+    if !promise_artifacts_supported() {
+        eprintln!("skipping: the plugin helper's Promise adapter is 2.4.5's; set OCD_PLUGIN_HOST_JS to one built against 2.4.6");
+        return;
+    }
     let s = setup_with(
         json!([{ "package": fixture("artifact-plugin"), "options": { "default": "pages" } }]),
         vec![
@@ -883,25 +982,26 @@ async fn plugin_artifact_providers_back_the_tools_and_routes() {
             Turn::Tool("opencode_artifact_create", json!({ "title": "Broken", "files": { "a.txt": "a" }, "provider": "broken" })),
             Turn::Text("done"),
         ],
-        json!({ "experimental": { "artifacts": true }, "permission": { "execute": "deny" } }),
+        json!({ "experimental": { "artifacts": true }, "permission": { "execute": "deny", "artifact_publish": "allow" } }),
     )
     .await;
     let providers = s.h.get("/api/experimental/artifacts/providers").await.json();
     assert_eq!(
         providers["data"],
         json!([
-            { "id": "pages", "name": "Pages", "capabilities": ["static", "server-code"], "default": true },
-            { "id": "broken", "name": "Broken", "capabilities": ["static"], "default": false },
-            { "id": "local", "name": "Local", "capabilities": ["static"], "default": false },
+            { "id": "pages", "name": "Pages", "capabilities": ["static", "server-code"], "audiences": ["public"], "defaultAudience": "public", "default": true },
+            { "id": "broken", "name": "Broken", "capabilities": ["static"], "audiences": ["public"], "defaultAudience": "public", "default": false },
+            { "id": "local", "name": "Local", "capabilities": ["static"], "audiences": ["local"], "defaultAudience": "local", "default": false },
         ])
     );
     let session = s.h.session().await;
     s.run(&session, "publish").await;
     let tools = s.tools(0);
     let create = tools.iter().find(|t| t["function"]["name"] == "opencode_artifact_create").expect("artifact_create offered");
-    assert_eq!(
-        create["function"]["description"],
-        "Publish a new artifact to the default artifact provider or a named override.\nDefault provider (pages [static, server-code]): Artifacts are published to the Pages fixture.\nOther active providers (pass provider to override): broken [static], local [static]."
+    let description = create["function"]["description"].as_str().unwrap();
+    assert!(
+        description.contains("Default provider (pages [static, server-code; public]): Artifacts are published to the Pages fixture.\nOther active providers (pass provider to override): broken [static; public], local [static; local]."),
+        "{description}"
     );
     let messages = s.messages(&session);
     let results: Vec<Value> = messages
@@ -918,8 +1018,11 @@ async fn plugin_artifact_providers_back_the_tools_and_routes() {
 
     let list = s.h.get("/api/experimental/artifacts").await.json();
     let id = list["data"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(list["data"][0]["visibility"], "public");
+    // The live read passes back the receipt the create returned.
     let content = s.h.get(&format!("/api/experimental/artifacts/{id}")).await.json();
     assert_eq!(content["data"]["files"], json!({ "index.html": "<b>v1</b>", "assets/app.js": "1" }));
+    assert_eq!((&content["data"]["omitted"], &content["data"]["source"]), (&json!({}), &json!("live")));
     let r = s.h.req("PATCH", &format!("/api/experimental/artifacts/{id}"), Some(json!({ "title": "keep url", "files": { "index.html": "v2" } }))).await;
     assert_eq!(r.json()["data"]["url"], list["data"][0]["url"]);
     let r = s.h.get(&format!("/api/experimental/artifacts/{id}/view/")).await;
@@ -943,10 +1046,115 @@ async fn plugin_artifact_providers_back_the_tools_and_routes() {
     s.shutdown().await;
 }
 
+/// An Effect plugin's providers with 2.4.6's definition, through the routes: audiences and the default audience are
+/// listed, the destination is pinned at create and the receipt passed back on every later call, a write-only
+/// provider is read from the saved copy, a wildcard destination is refused, a plugin's `local` is ignored, and a
+/// provider the plugin no longer offers is `ProviderNotFoundError` (`server/test/artifact.test.ts`).
+#[tokio::test]
+async fn effect_plugin_artifact_providers_pin_destinations_and_pass_receipts_back() {
+    require_bun!();
+    let s = setup_with(
+        json!([{ "package": fixture("artifact-effect-plugin"), "options": { "default": "cloud" } }]),
+        vec![Turn::Text("done")],
+        json!({ "experimental": { "artifacts": true } }),
+    )
+    .await;
+    let providers = s.h.get("/api/experimental/artifacts/providers").await.json();
+    let summary: Vec<Value> = providers["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| json!([p["id"], p["name"], p["audiences"], p["defaultAudience"], p["default"]]))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            json!(["cloud", "Cloud", ["public", "private"], "public", true]),
+            json!(["bucket", "Bucket", ["private"], "private", false]),
+            json!(["lan", "Lan", ["local"], "local", false]),
+            // The plugin's own `local` is ignored.
+            json!(["local", "Local", ["local"], "local", false]),
+            json!(["wild", "Wild", ["public"], "public", false]),
+        ]
+    );
+
+    let r = s
+        .h
+        .post(
+            "/api/experimental/artifacts",
+            json!({ "title": "App", "visibility": "private", "files": {
+                "artifact.json": "{\"assets\":\"public\",\"spa\":true}",
+                "public/index.html": "<div id=app></div>",
+                "src/main.ts": "",
+            } }),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    let info = r.json()["data"].clone();
+    let id = info["id"].as_str().unwrap().to_string();
+    assert_eq!((&info["provider"], &info["visibility"], &info["entry"]), (&json!("cloud"), &json!("private"), &json!("index.html")));
+    let url = url::Url::parse(info["url"].as_str().unwrap()).unwrap();
+    let sent: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!(sent["visibility"], "private");
+    assert_eq!(sent["destination"], "cloud:acct_1");
+    assert_eq!(sent["assets"], "index.html:text/html; charset=utf-8:18");
+    assert_eq!(sent["server"], "");
+    assert_eq!(sent["manifest"], r#"{"assets":"public","spa":true,"bindings":[],"crons":[]}"#);
+    assert_eq!(sent["receipt"], "none");
+
+    // The live read and the update pass back the receipt the create returned; the audience stays.
+    let content = s.h.get(&format!("/api/experimental/artifacts/{id}")).await.json();
+    assert_eq!(content["data"]["source"], "live", "{content}");
+    let mut keys: Vec<&String> = content["data"]["files"].as_object().unwrap().keys().collect();
+    keys.sort();
+    // Only what was published is saved: the source outside the assets folder isn't.
+    assert_eq!(keys, ["artifact.json", "public/index.html"]);
+    let r = s
+        .h
+        .req(
+            "PATCH",
+            &format!("/api/experimental/artifacts/{id}"),
+            Some(json!({ "files": { "artifact.json": "{\"assets\":\"public\",\"spa\":true}", "public/index.html": "v2" } })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    let url = url::Url::parse(r.json()["data"]["url"].as_str().unwrap()).unwrap();
+    let sent: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!((sent["visibility"].as_str(), sent["receipt"].as_str()), ("private", r#"{"script":"self"}"#));
+
+    // A write-only provider is read from the saved copy.
+    let r = s.h.post("/api/experimental/artifacts", json!({ "title": "Doc", "provider": "bucket", "files": { "index.html": "<h1>Doc</h1>" } })).await;
+    let doc = r.json()["data"]["id"].as_str().unwrap().to_string();
+    let content = s.h.get(&format!("/api/experimental/artifacts/{doc}")).await.json();
+    assert_eq!((&content["data"]["source"], &content["data"]["files"]), (&json!("snapshot"), &json!({ "index.html": "<h1>Doc</h1>" })));
+
+    // A destination with a wildcard is refused before anything is published.
+    let r = s.h.post("/api/experimental/artifacts", json!({ "title": "Wild", "provider": "wild", "files": { "index.html": "" } })).await;
+    assert_eq!(
+        (r.status.as_u16(), r.json()),
+        (503, json!({ "_tag": "ServiceUnavailableError", "message": "Artifact provider wild failed: Destination wild:* must not contain * or ?", "service": "wild" }))
+    );
+    // An audience the provider doesn't serve names those that do.
+    let r = s.h.post("/api/experimental/artifacts", json!({ "title": "Pub", "provider": "bucket", "visibility": "public", "files": { "index.html": "" } })).await;
+    assert_eq!(r.status, 400, "{}", r.json());
+    assert_eq!(
+        r.json()["message"],
+        "Provider bucket can't publish this artifact: it doesn't support public artifacts. Active providers that can: cloud, wild."
+    );
+
+    let r = s.h.req("DELETE", &format!("/api/experimental/artifacts/{id}"), None).await;
+    assert_eq!(r.status, 204);
+    s.shutdown().await;
+}
+
 /// The tool named `name` among a model request's tools.
 fn offered<'a>(tools: &'a [Value], name: &str) -> Option<&'a Value> {
     tools.iter().find(|t| t["function"]["name"] == name)
 }
+
+/// Looks both plugin tools up by their exact paths, then runs the override tool.
+const FOUND_AND_PWD: &str = "const a = await search(\"tools.shell_like\"); const b = await search(\"tools.plain_typed\"); \
+    return [a, b, await tools.shell_like({ command: \"pwd\" })]";
 
 /// opencode 2.4.1 (`core/test/plugin/promise-tool.test.ts`, "Promise tools infer codemode override schemas and pass
 /// info and codemode to hooks"): a tool's `options.codemode` object gives Code Mode its own description and schemas,
@@ -959,7 +1167,7 @@ async fn plugin_tools_with_codemode_overrides_and_hook_info() {
     let s = setup(
         json!([fixture("v241-plugin")]),
         vec![
-            Turn::Tool("execute", json!({ "code": "return await tools.shell_like({ command: \"pwd\" })" })),
+            Turn::Tool("execute", json!({ "code": FOUND_AND_PWD })),
             Turn::Text("ran"),
             Turn::Tool("shell_like", json!({ "command": "ls" })),
             Turn::Text("top level"),
@@ -976,13 +1184,10 @@ async fn plugin_tools_with_codemode_overrides_and_hook_info() {
     assert!(offered(&tools, "shell_like").is_none() && offered(&tools, "plain_typed").is_none(), "{tools:?}");
     assert!(offered(&tools, "bad_codemode").is_none(), "{tools:?}");
     assert!(offered(&tools, "execute").is_some(), "{tools:?}");
-    // The Code Mode catalog (in the system prompt, JSON-escaped here) lists the override description and schemas.
+    // The Code Mode catalog (in the system prompt, JSON-escaped here) lists both namespaces but no signatures since
+    // 2.4.5 (#68086); `search` gives the override description and schemas.
     let catalog = s.mock.bodies.lock()[0]["messages"].to_string();
-    assert!(
-        catalog.contains(r#"tools.shell_like({\n  command: string,\n}): Promise<{\n  summary: string,\n}> // Code Mode shell"#),
-        "{catalog}"
-    );
-    assert!(catalog.contains(r#"tools.plain_typed({\n  count: number,\n}): Promise<string | null> // Unchanged plain tool"#), "{catalog}");
+    assert!(catalog.contains("- shell_like (1 tool, none shown)") && catalog.contains("- plain_typed (1 tool, none shown)"), "{catalog}");
     assert!(!catalog.contains("Direct shell") && !catalog.contains("bad_codemode"), "{catalog}");
 
     // Inside Code Mode the tool decodes with the override input and encodes the override output.
@@ -996,7 +1201,24 @@ async fn plugin_tools_with_codemode_overrides_and_hook_info() {
     };
     let first = &results(&session)[0];
     assert_eq!(first["status"], "completed", "{first}");
-    assert!(first["content"].to_string().contains(r#"{\"summary\":\"pwd:none\"}"#), "{first}");
+    let text = first["content"][0]["text"].as_str().unwrap_or_default();
+    let [shell_like, plain_typed, ran]: [Value; 3] = serde_json::from_str(text).expect("three results");
+    assert_eq!(
+        shell_like["items"],
+        json!([{
+            "path": "tools.shell_like",
+            "description": "Code Mode shell",
+            "signature": "tools.shell_like({\n  command: string,\n}): Promise<{\n  summary: string,\n}>",
+        }]),
+        "{text}"
+    );
+    assert_eq!(plain_typed["items"][0]["description"], "Unchanged plain tool", "{text}");
+    assert_eq!(
+        plain_typed["items"][0]["signature"],
+        "tools.plain_typed({\n  count: number,\n}): Promise<string | null>",
+        "{text}"
+    );
+    assert_eq!(ran, json!({ "summary": "pwd:none" }), "{text}");
 
     // The model calls it at the top level: it runs as a Code Mode call.
     s.run(&session, "ls").await;
@@ -1075,5 +1297,358 @@ async fn plugin_oauth_methods_revoke_credentials_on_removal() {
     assert_eq!(s.h.app.db.kv_get(&kv_key("fixture.v241", "revoked")).unwrap(), Some(json!(["working", "broken"])));
     let left = s.h.get("/api/credential").await.json();
     assert!(!left.to_string().contains("fixture-oauth"), "{left}");
+    s.shutdown().await;
+}
+
+/// A tool part's result: its text content read as JSON (the part stores no structured output).
+fn part_output(part: &Value) -> Value {
+    let text = part["state"]["content"][0]["text"].as_str().unwrap_or_default();
+    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
+}
+
+/// The tool parts of a session's messages, in order.
+fn tool_parts(s: &Setup, session: &str) -> Vec<Value> {
+    s.messages(session)
+        .iter()
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .filter(|p| p["type"] == "tool")
+        .collect()
+}
+
+/// opencode 2.4.3 (#66919, `core/test/tool-registry.test.ts`): a tool calls another through `context.tool.call` with
+/// that tool's input checks and `execute` hooks, each nested call under an ID of its own; it reaches the tools the
+/// request offers by registry ID or Code Mode path, and not one the agent's rules deny; a tool inside Code Mode calls
+/// a direct tool.
+#[tokio::test]
+async fn plugin_tools_call_other_tools_through_the_context() {
+    require_bun!();
+    let s = setup_with(
+        json!([fixture("v243-plugin")]),
+        vec![
+            Turn::Tool("outer", json!({ "text": "outer" })),
+            Turn::Text("called"),
+            Turn::Tool("reach", json!({})),
+            Turn::Text("reached"),
+            Turn::Tool("execute", json!({ "code": "return await tools.caller({})" })),
+            Turn::Text("from a program"),
+        ],
+        json!({ "permission": { "secret": "deny" } }),
+    )
+    .await;
+    let session = s.h.session().await;
+    s.run(&session, "call echo").await;
+    let first = &tool_parts(&s, &session)[0];
+    assert_eq!(first["state"]["status"], "completed", "{first}");
+    let output = &part_output(first);
+    assert_eq!(output["result"], json!({ "text": "inner outer" }), "{first}");
+    assert!(output["invalid"].as_str().unwrap().contains("text"), "{first}");
+    assert_eq!(output["missing"], "No tool named \"nope\" is available to this call.");
+    let before = s.h.app.db.kv_get(&kv_key("fixture.v243", "before")).unwrap().expect("hooks recorded");
+    let before = before.as_array().unwrap();
+    assert_eq!(before.iter().map(|e| e["tool"].clone()).collect::<Vec<_>>(), [json!("outer"), json!("echo"), json!("echo")]);
+    // Each nested call gets an ID of its own, and its hook events name the called tool.
+    let ids: std::collections::HashSet<_> = before.iter().map(|e| e["id"].to_string()).collect();
+    assert_eq!(ids.len(), 3, "{before:?}");
+    assert!(before.iter().all(|e| e["info"] == e["tool"]), "{before:?}");
+
+    s.run(&session, "reach").await;
+    let second = &tool_parts(&s, &session)[1];
+    assert_eq!(
+        part_output(second),
+        json!([{ "text": "demo id" }, { "text": "demo path" }, "No tool named \"secret\" is available to this call."]),
+        "{second}"
+    );
+
+    s.run(&session, "program").await;
+    let third = &tool_parts(&s, &session)[2];
+    assert_eq!(third["state"]["status"], "completed", "{third}");
+    assert!(third["state"]["content"].to_string().contains(r#"{\"text\":\"from code mode\"}"#), "{third}");
+    s.shutdown().await;
+}
+
+/// opencode 2.4.3 (#66919, `core/test/permission.test.ts` "shows a call nested two deep on the outermost call's
+/// row"): a permission request of a call nested two deep through `context.tool.call` shows on the call the model
+/// made, and the answer reaches the innermost call.
+#[tokio::test]
+async fn nested_tool_calls_ask_on_the_call_the_model_made() {
+    require_bun!();
+    let s = setup(json!([fixture("v243-plugin")]), vec![Turn::Tool("nest", json!({ "path": "secret.env" })), Turn::Text("read")]).await;
+    std::fs::write(s.h.cwd.join("secret.env"), "SECRET=3\n").unwrap();
+    let session = s.h.session().await;
+    let r = s.h.post(&format!("/api/session/{session}/prompt"), json!({ "text": "read the secret" })).await;
+    assert_eq!(r.status, 200);
+    let request = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let list = s.h.get(&format!("/api/session/{session}/permission")).await.json();
+            if let Some(request) = list["data"].as_array().and_then(|a| a.first()).cloned() {
+                return request;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the read asks");
+    assert_eq!(request["action"], "read", "{request}");
+    // `call_1` is the mock provider's ID for the model's call.
+    assert_eq!(request["source"]["id"], "call_1", "{request}");
+    let id = request["id"].as_str().unwrap();
+    let r = s.h.post(&format!("/api/session/{session}/permission/{id}/reply"), json!({ "decision": "once" })).await;
+    assert_eq!(r.status, 204);
+    tokio::time::timeout(Duration::from_secs(60), s.h.app.coordinator().await_idle(&session)).await.unwrap();
+    let part = &tool_parts(&s, &session)[0];
+    assert_eq!(part["state"]["status"], "completed", "{part}");
+    assert!(part_output(part).as_str().unwrap().contains("SECRET=3"), "{part}");
+    s.shutdown().await;
+}
+
+/// opencode 2.4.5 (`schema/src/agent.ts` `Info.default`, #67384): an agent a plugin adds no longer asks before a
+/// versioned skill, as 2.4.3's default did; like the built-in agents it allows MCP skills without asking.
+#[tokio::test]
+async fn plugin_agents_allow_versioned_skills() {
+    require_bun!();
+    let s = setup(json!([fixture("v243-plugin")]), vec![]).await;
+    let agents = s.h.get("/api/agent").await.json();
+    let helper = agents["data"].as_array().unwrap().iter().find(|a| a["id"] == "helper").cloned().expect("helper agent");
+    assert_eq!(helper["mode"], "subagent");
+    let permissions = helper["permissions"].as_array().unwrap();
+    assert_eq!(permissions[0], json!({ "action": "*", "resource": "*", "effect": "allow" }), "{helper}");
+    assert_eq!(permissions[1], json!({ "action": "read", "resource": "*.env", "effect": "ask" }), "{helper}");
+    assert!(!permissions.iter().any(|rule| rule["resource"] == "*@sha256:*"), "{helper}");
+    s.shutdown().await;
+}
+
+/// opencode 2.4.3 (`core/test/plugin/automation.test.ts`): a Promise plugin's API call with an aborted signal
+/// rejects before it starts, so the automation is kept (#65980); an automation with an empty target is refused and
+/// not stored; one created for a session runs there.
+#[tokio::test]
+async fn promise_plugin_calls_honour_aborted_signals() {
+    require_bun!();
+    let s = setup(json!([fixture("v243-promise-plugin")]), vec![]).await;
+    let session = s.h.session().await;
+    let r = s.h.post(&format!("/api/session/{session}/command"), json!({ "name": "abort", "text": "" })).await;
+    assert_eq!(r.status, 204, "{:?}", String::from_utf8_lossy(&r.body));
+    let stored = s.h.app.db.kv_get(&kv_key("fixture.v243-promise", "abort")).unwrap().expect("stored by the command");
+    assert_eq!(stored["rejected"], "AbortError", "{stored}");
+    assert!(stored["invalid"].is_string(), "{stored}");
+    assert_eq!(stored["listed"], json!(["kept inbox", "session inbox"]), "{stored}");
+    s.shutdown().await;
+}
+
+/// A relay that keeps what would be posted: nothing reaches a real relay.
+#[derive(Default)]
+struct PushRelay {
+    posts: Mutex<Vec<(String, Value)>>,
+}
+
+#[async_trait::async_trait]
+impl oc_core::push::sender::Relay for PushRelay {
+    async fn post(&self, url: &str, body: &Value) -> Option<u16> {
+        self.posts.lock().push((url.to_string(), body.clone()));
+        Some(202)
+    }
+}
+
+/// [`setup`] with one engine behind both the routes and the plugin API, its push relay the local mock, so no other
+/// engine's watcher can post anywhere.
+async fn setup_push(plugins: Value, turns: Vec<Turn>, relay: Arc<PushRelay>) -> Setup {
+    let mock = mock(turns).await;
+    // SAFETY: tests only ever set this to the same value.
+    unsafe { std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1") };
+    let root = tempfile::tempdir().unwrap();
+    let root_path = oc_util::fs::canonicalize(root.path()).unwrap();
+    let cwd = root_path.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let config = json!({
+        "model": "mock/m1",
+        "plugins": plugins,
+        "providers": {"mock": {
+            "name": "Mock",
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {"baseURL": format!("http://127.0.0.1:{}/v1", mock.port), "apiKey": "test"},
+            "models": {"m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}}}
+        }}
+    });
+    std::fs::write(cwd.join("opencode.json"), config.to_string()).unwrap();
+    let db = oc_storage::Database::memory().unwrap();
+    let app = oc_core::app::App::new(global(&root_path), db, "1.2.3");
+    let services = oc_core::services::default_services(&app);
+    let runner = oc_core::runner::Engine::new(app.clone(), &services);
+    runner.install();
+    let engine = oc_backend::Engine::with_runner(runner);
+    engine.push.sender.set_relay(relay);
+    let opts = oc_server::ServerOptions { cwd: Some(cwd.display().to_string()), version: "1.2.3".into(), ready: true, ..Default::default() };
+    oc_backend::plugins::install(&engine, &opts);
+    let (router, _) = oc_server::router(engine.clone() as Arc<dyn oc_server::Backend>, &opts).unwrap();
+    let h = Harness { app, engine, router, root, cwd };
+    let events = Mutex::new(h.app.bus.subscribe());
+    let r = h.get("/api/location").await;
+    assert_eq!(r.status, 200);
+    h.app.plugins.await_activation(&h.dir()).await;
+    Setup { h, mock, events }
+}
+
+/// opencode 2.4.5 (`core/test/plugin/push-send.test.ts`, `push-watcher.test.ts`): a plugin sends a notification
+/// through its location's `push.send` hooks, which edit only the title, body, attention and data; a missing session
+/// fails; OpenCode's own notifications go through the same hooks. The relay is a local mock.
+#[tokio::test]
+async fn plugin_push_notifications_go_through_push_hooks() {
+    require_bun!();
+    use oc_core::push::crypto::{self, PhoneKey};
+    const DEVICE: &str = "12345678-1234-1234-1234-123456789abc";
+    let relay = Arc::new(PushRelay::default());
+    let s = setup_push(json!([fixture("v245-plugin")]), vec![Turn::Tool("notify", json!({ "body": "hello" })), Turn::Text("sent")], relay.clone()).await;
+    let session = s.h.post("/api/session", json!({ "title": "Fix the login bug" })).await.json()["data"]["id"].as_str().unwrap().to_string();
+    let key = PhoneKey::generate();
+    let register = json!({
+        "callbackURL": "https://relay.example.com/v2/notify/sealed",
+        "expiresAt": oc_schema::id::now_ms() + 86_400_000,
+        "publicKey": key.public,
+        "platform": "android",
+        "name": "Pixel",
+    });
+    let registered = s.h.req("PUT", &format!("/api/experimental/push/device/{DEVICE}"), Some(register)).await;
+    assert_eq!(registered.status, 200, "{:?}", String::from_utf8_lossy(&registered.body));
+    let secret = key.secret(registered.json()["data"]["publicKey"].as_str().unwrap(), DEVICE).unwrap();
+    s.run(&session, "notify me").await;
+
+    let part = &tool_parts(&s, &session)[0];
+    assert_eq!(part["state"]["status"], "completed", "{part}");
+    assert_eq!(part_output(part)["missing"], "Session not found: ses_missing", "{part}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let opened = loop {
+        let posts = relay.posts.lock().clone();
+        let opened: Vec<Value> = posts
+            .iter()
+            .map(|(_, body)| serde_json::from_str(&crypto::open(&secret, DEVICE, body["box"].as_str().unwrap()).unwrap()).unwrap())
+            .collect();
+        if opened.iter().any(|m: &Value| m["type"] == "plugin") && opened.iter().any(|m: &Value| m["type"] == "turn") {
+            break opened;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "posts: {opened:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let plugin = opened.iter().find(|m| m["type"] == "plugin").unwrap();
+    // The title defaults to the session's (which title generation may have replaced by then).
+    assert_eq!((plugin["id"].as_str(), plugin["body"].as_str()), (Some("note"), Some("hello")), "{plugin}");
+    assert!(plugin["title"].as_str().unwrap().starts_with("hooked "), "{plugin}");
+    assert_eq!((plugin["attention"].as_bool(), plugin["data"]["hooked"].as_bool()), (Some(true), Some(true)), "{plugin}");
+    // The finished turn went through the same hook.
+    let turn = opened.iter().find(|m| m["type"] == "turn").unwrap();
+    assert!(turn["title"].as_str().unwrap().starts_with("hooked "), "{turn}");
+    assert_eq!(turn["id"], json!(session), "{turn}");
+    let pushed = s.h.app.db.kv_get(&kv_key("fixture.v245", "pushed")).unwrap().expect("hook ran");
+    assert!(pushed.as_array().unwrap().iter().any(|e| e["type"] == "plugin" && e["attention"] == true && !e["title"].as_str().unwrap().starts_with("hooked")), "{pushed}");
+    s.shutdown().await;
+}
+
+/// opencode 2.4.5 (#67863, `core/test/plugin/host.test.ts`): `ctx.session.form` reaches the session's forms; a form of
+/// another session is not found.
+#[tokio::test]
+async fn plugin_session_forms() {
+    require_bun!();
+    let s = setup(json!([fixture("v245-plugin")]), vec![Turn::Tool("forms", json!({})), Turn::Text("done")]).await;
+    let session = s.h.session().await;
+    s.run(&session, "forms").await;
+    let part = &tool_parts(&s, &session)[0];
+    assert_eq!(part["state"]["status"], "completed", "{part}");
+    assert_eq!(
+        part_output(part),
+        json!({ "created": "Pick one", "listed": [true], "state": "pending", "after": "cancelled", "foreign": "refused" }),
+        "{part}"
+    );
+    s.shutdown().await;
+}
+
+/// opencode 2.4.5 (`plugin/src/promise/adapter.ts`, #67460, #67461): a Promise plugin's `experimental.push` sends
+/// through the location's `send` hooks, which it can also register; a hook's `skip` drops a notification, a missing
+/// session fails, and the adapter refuses an ID that isn't a session's before the host sees it. The relay is a local
+/// mock.
+#[tokio::test]
+async fn promise_plugin_push_notifications() {
+    require_bun!();
+    use oc_core::push::crypto::{self, PhoneKey};
+    const DEVICE: &str = "12345678-1234-1234-1234-123456789abd";
+    let relay = Arc::new(PushRelay::default());
+    let s = setup_push(json!([fixture("v245-promise-plugin")]), vec![Turn::Tool("notify", json!({ "body": "hello" })), Turn::Text("sent")], relay.clone()).await;
+    let session = s.h.post("/api/session", json!({ "title": "Fix the login bug" })).await.json()["data"]["id"].as_str().unwrap().to_string();
+    let key = PhoneKey::generate();
+    let register = json!({
+        "callbackURL": "https://relay.example.com/v2/notify/sealed",
+        "expiresAt": oc_schema::id::now_ms() + 86_400_000,
+        "publicKey": key.public,
+        "platform": "android",
+        "name": "Pixel",
+    });
+    let registered = s.h.req("PUT", &format!("/api/experimental/push/device/{DEVICE}"), Some(register)).await;
+    assert_eq!(registered.status, 200, "{:?}", String::from_utf8_lossy(&registered.body));
+    let secret = key.secret(registered.json()["data"]["publicKey"].as_str().unwrap(), DEVICE).unwrap();
+    s.run(&session, "notify me").await;
+
+    let part = &tool_parts(&s, &session)[0];
+    assert_eq!(part["state"]["status"], "completed", "{part}");
+    assert_eq!(part_output(part), json!({ "missing": "Session not found: ses_missing", "invalid": "refused" }), "{part}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let opened = loop {
+        let opened: Vec<Value> = relay
+            .posts
+            .lock()
+            .iter()
+            .filter_map(|(_, body)| body["box"].as_str().map(|sealed| serde_json::from_str(&crypto::open(&secret, DEVICE, sealed).unwrap()).unwrap()))
+            .collect();
+        if opened.iter().any(|m: &Value| m["type"] == "plugin") && opened.iter().any(|m: &Value| m["type"] == "turn") {
+            break opened;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "posts: {opened:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let plugin: Vec<&Value> = opened.iter().filter(|m| m["type"] == "plugin").collect();
+    assert_eq!(plugin.len(), 1, "the dropped one was sent: {opened:?}");
+    assert_eq!((plugin[0]["id"].as_str(), plugin[0]["body"].as_str()), (Some("note"), Some("hello")), "{}", plugin[0]);
+    assert!(plugin[0]["title"].as_str().unwrap().starts_with("promised "), "{}", plugin[0]);
+    assert_eq!((plugin[0]["attention"].as_bool(), plugin[0]["data"]["promised"].as_bool()), (Some(true), Some(true)), "{}", plugin[0]);
+    let turn = opened.iter().find(|m| m["type"] == "turn").unwrap();
+    assert!(turn["title"].as_str().unwrap().starts_with("promised "), "{turn}");
+    let pushed = s.h.app.db.kv_get(&kv_key("fixture.v245-promise", "pushed")).unwrap().expect("hook ran");
+    assert!(pushed.as_array().unwrap().iter().any(|e| e["type"] == "plugin" && e["body"] == "drop"), "{pushed}");
+    s.shutdown().await;
+}
+
+/// opencode 2.4.5 (`plugin/src/promise/adapter.ts`, #67863): a Promise plugin's `session.form` reaches the session's
+/// forms as the Effect API does; a form of another session is not found.
+#[tokio::test]
+async fn promise_plugin_session_forms() {
+    require_bun!();
+    let s = setup(json!([fixture("v245-promise-plugin")]), vec![Turn::Tool("forms", json!({})), Turn::Text("done")]).await;
+    let session = s.h.session().await;
+    s.run(&session, "forms").await;
+    let part = &tool_parts(&s, &session)[0];
+    assert_eq!(part["state"]["status"], "completed", "{part}");
+    assert_eq!(
+        part_output(part),
+        json!({ "created": "Pick one", "listed": [true], "state": "pending", "after": "cancelled", "foreign": "refused" }),
+        "{part}"
+    );
+    s.shutdown().await;
+}
+
+/// opencode 2.4.5 (#67635, `core/test/session-model-request-hooks.test.ts`): an `http.request` hook answers the model
+/// request itself, so the provider is never called, and `http.response` still sees the answer.
+#[tokio::test]
+async fn http_request_hook_answers_without_sending() {
+    require_bun!();
+    let s = setup(json!([fixture("v245-plugin")]), vec![]).await;
+    let session = s.h.session().await;
+    s.run(&session, "answer locally").await;
+    let text = s
+        .messages(&session)
+        .iter()
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .filter(|p| p["type"] == "text")
+        .next_back()
+        .expect("text");
+    assert_eq!(text["text"], "answered by plugin", "{text}");
+    assert!(s.mock.bodies.lock().iter().all(|b| !b.to_string().contains("answer locally")), "the provider was called");
+    let response = s.h.app.db.kv_get(&kv_key("fixture.v245", "response")).unwrap().expect("http.response ran");
+    assert_eq!(response["status"], 200);
     s.shutdown().await;
 }

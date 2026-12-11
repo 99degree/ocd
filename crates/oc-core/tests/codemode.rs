@@ -86,6 +86,8 @@ fn context(progress: Arc<Mutex<Vec<Metadata>>>) -> ToolContext {
     let dir = std::env::temp_dir();
     ToolContext {
         codemode: false,
+        parent_call_id: None,
+        calls: None,
         session_id: "ses_test".into(),
         message_id: "msg_test".into(),
         call_id: "call_execute".into(),
@@ -108,11 +110,23 @@ fn definition_is_verbatim_and_gated() {
     let snapshot = registry().snapshot(&[]);
     let definition = codemode::execute_definition(&snapshot).unwrap();
     assert_eq!(definition.name, "execute");
-    assert!(definition.description.starts_with(
-        "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.\nWrite plain JavaScript and send it exactly as written: no code fence, and no JSON or other wrapper around it.\n`fetch` is available"
-    ));
-    // Models that take freeform text send the program as raw text (2.3.0).
-    assert_eq!(definition.freeform, Some(oc_schema::Freeform::Text));
+    // 2.4.3 (#66007) adds the third line.
+    assert_eq!(
+        definition.description,
+        [
+            "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.",
+            "Write plain JavaScript and send it exactly as written: no code fence, and no JSON or other wrapper around it.",
+            "Each call is a fresh program; nothing carries over from earlier calls.",
+            "`fetch` is available for HTTP requests. Imports, direct filesystem access, and timers are unavailable: there is no `setTimeout` or sleep. All other external access goes through `tools`.",
+            "Inside `execute`, the only callable tools are those explicitly listed in the Code Mode catalog instructions or returned by the `search` function. Ignore tools shown outside the Code Mode catalog. They are not available in the Code Mode runtime.",
+            "Call tools through `tools` using only exact paths and signatures from the catalog. Do not infer or normalize tool names; preserve bracket notation such as `tools.<namespace>[\"tool-name\"](input)`.",
+            "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.",
+            "Await every call whose completion matters; pending calls are interrupted when execution ends. Do as much as you can in one script: start independent calls together with `Promise.allSettled`, and run dependent steps in order.",
+        ]
+        .join("\n")
+    );
+    // Models that take freeform text send the program as raw text (2.3.0), naming its field (2.4.3).
+    assert_eq!(definition.freeform, Some(oc_schema::Freeform::text().with_field("code")));
     assert_eq!(
         definition.input_schema,
         json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false})
@@ -133,13 +147,16 @@ fn instruction_source_renders_the_catalog() {
     assert_eq!(source.key, "core/codemode");
     let Read::Value(summary) = &source.read else { panic!("expected a catalog") };
     let text = (source.initial)(summary).unwrap();
-    assert!(text.starts_with("# Code Mode\n\nThe tools listed below cannot be called directly: they only work as JavaScript inside the `execute` tool."));
-    assert!(text.contains("The catalog is complete. Do not guess tool names."));
+    // 2.4.5 (#68086): only namespaces and pinned tools are listed; unpinned ones are found with `search`.
+    assert!(text.starts_with("# Code Mode\n\nThe tools listed below, and `search`, cannot be called directly: they only work as JavaScript inside the `execute` tool."));
+    assert!(text.contains("The catalog is partial."));
+    // `orders.lookup` is pinned, so it is listed in full.
     assert!(text.contains("- orders (1 tool) // Purchases and shipments"));
     assert!(text.contains(
         "  - tools.orders.lookup({\n  /** Order id */\n  id: string,\n}): Promise<{\n  id: string,\n  status: string,\n}> // Look up an order by ID"
     ));
-    assert!(text.contains("- viz (1 tool)\n  - tools.viz.chart(): Promise<string | null> // Render a chart"));
+    assert!(text.contains("- viz (1 tool, none shown)"));
+    assert!(!text.contains("tools.viz.chart("));
     assert_eq!((source.removed)(summary).unwrap(), oc_codemode::catalog::REMOVED_CATALOG);
 }
 
@@ -240,7 +257,7 @@ async fn failures_are_results_not_tool_errors() {
     .await
     .unwrap();
     let output = result.output.unwrap();
-    assert_eq!(output["output"], json!("Order not found: missing\n\nLogs:\nchecking"));
+    assert_eq!(output["output"], json!("Error: Order not found: missing\n    at <program>:1:39\n\nLogs:\nchecking"));
     assert_eq!(output["error"], json!(true));
     assert_eq!(output["toolCalls"][0]["status"], json!("error"));
     assert_eq!(result.metadata.unwrap()["error"], json!(true));
@@ -250,7 +267,7 @@ async fn failures_are_results_not_tool_errors() {
         .unwrap();
     assert_eq!(
         unknown.output.unwrap()["output"],
-        json!("Unknown tool 'orders.look'. Did you mean tools.orders.lookup?\nUse search to find available tools.")
+        json!("Error: Unknown tool 'orders.look'. Did you mean tools.orders.lookup?\n    at <program>:1:8\nUse search to find available tools.")
     );
 }
 
@@ -290,9 +307,9 @@ impl Tool for SendText {
 async fn freeform_tools_take_their_string_field_directly() {
     let mut registry = Registry::new();
     registry.add(Arc::new(SendText { name: "echo", freeform: None })).unwrap();
-    registry.add(Arc::new(SendText { name: "send", freeform: Some(oc_schema::Freeform::Text) })).unwrap();
+    registry.add(Arc::new(SendText { name: "send", freeform: Some(oc_schema::Freeform::text()) })).unwrap();
     let snapshot = registry.snapshot(&[]);
-    assert_eq!(codemode::execute_definition(&snapshot).unwrap().freeform, Some(oc_schema::Freeform::Text));
+    assert_eq!(codemode::execute_definition(&snapshot).unwrap().freeform, Some(oc_schema::Freeform::text().with_field("code")));
     let signatures: Vec<String> = codemode::catalog_inventory(&snapshot)
         .into_iter()
         .filter_map(|entry| match entry {
@@ -399,7 +416,7 @@ async fn execute_lists_the_files_a_program_changed() {
 }
 
 /// `opencode://` fetch (2.4.1, #65725): only `opencode:///api/...` is accepted, and a release build has the OpenCode
-/// API off, so a valid one fails with how to enable it; neither asks for permission.
+/// API off, so a valid one fails with how to enable it (after the shell check, which this host allows).
 #[tokio::test]
 async fn opencode_urls_are_validated_then_refused_in_a_release_build() {
     let snapshot = registry().snapshot(&[]);
@@ -419,6 +436,170 @@ async fn opencode_urls_are_validated_then_refused_in_a_release_build() {
         run("opencode:///api/info").await,
         "Error: opencode:// URLs are off. In a local or dev build, enable them with OPENCODE_FLAGS=opencode_api or \"experimental\": { \"opencode_api\": true }."
     );
+}
+
+/// A host that records each permission request and answers with `reply` (allow when `None`).
+struct Recording {
+    asked: Mutex<Vec<PermissionRequest>>,
+    reply: Option<PermissionError>,
+}
+
+#[async_trait]
+impl ToolHost for Recording {
+    async fn ask_permission(&self, request: PermissionRequest) -> Result<(), PermissionError> {
+        self.asked.lock().unwrap().push(request);
+        self.reply.clone().map_or(Ok(()), Err)
+    }
+}
+
+fn recording(reply: Option<PermissionError>) -> (Arc<Recording>, ToolContext) {
+    let host = Arc::new(Recording { asked: Mutex::new(Vec::new()), reply });
+    let mut ctx = context(Arc::default());
+    ctx.host = host.clone();
+    (host, ctx)
+}
+
+// tool-execute.test.ts (2.4.3, #65931) "asks as the opencode api command that would make the same call": a valid
+// `opencode://` call is checked as the shell command, and only then refused as off in a release build; a deny on shell
+// shows instead, and a correction reaches the program.
+#[tokio::test]
+async fn opencode_urls_ask_as_the_opencode_api_command_first() {
+    let snapshot = registry().snapshot(&[]);
+    let code = "try { await fetch(\"opencode:///api/session/current/prompt?x=1#f\", { method: \"post\", body: \"{}\" }); return \"sent\" } catch (e) { return e.message }";
+    let run = |reply: Option<PermissionError>| {
+        let snapshot = snapshot.clone();
+        async move {
+            let (host, ctx) = recording(reply);
+            let result = codemode::execute(&snapshot, json!({ "code": code }), ctx).await.unwrap();
+            let asked = std::mem::take(&mut *host.asked.lock().unwrap());
+            (result.output.unwrap()["output"].as_str().unwrap().to_string(), asked)
+        }
+    };
+    let (output, asked) = run(None).await;
+    assert!(output.starts_with("opencode:// URLs are off."), "{output}");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].action, "shell");
+    assert_eq!(asked[0].resources, vec!["opencode api post /api/session/ses_test/prompt?x=1".to_string()]);
+    assert_eq!(asked[0].save, Some(vec!["opencode *".to_string()]));
+    assert_eq!(
+        asked[0].metadata.as_ref().map(|m| Value::Object(m.clone().into_iter().collect())),
+        Some(json!({ "method": "POST", "url": "opencode:///api/session/current/prompt?x=1" }))
+    );
+    let (denied, _) = run(Some(PermissionError::Blocked { message: "Permission denied: shell".into() })).await;
+    assert_eq!(denied, "Permission denied: shell");
+    let (corrected, _) = run(Some(PermissionError::Corrected { feedback: "not now".into() })).await;
+    assert_eq!(corrected, "The user rejected fetching opencode:///api/session/current/prompt?x=1: not now");
+    // An invalid URL fails before anything is asked.
+    let (invalid, asked) = {
+        let (host, ctx) = recording(None);
+        let result = codemode::execute(&snapshot, json!({ "code": "try { await fetch(\"opencode://x/api\") } catch (e) { return e.name }" }), ctx)
+            .await
+            .unwrap();
+        let asked = host.asked.lock().unwrap().len();
+        (result.output.unwrap()["output"].clone(), asked)
+    };
+    assert_eq!((invalid, asked), (json!("TypeError"), 0));
+}
+
+// tool-execute.test.ts "fetch permissions" (2.4.3, #66000): "Allow always" on a fetch saves the URL's site; a URL with a
+// wildcard in its site saves nothing. A body that is an object is refused before anything is asked (#65917).
+#[tokio::test]
+async fn fetch_approval_saves_the_site() {
+    let snapshot = registry().snapshot(&[]);
+    let blocked = || Some(PermissionError::Blocked { message: "Permission denied: webfetch".into() });
+    let (host, ctx) = recording(blocked());
+    let code = "try { await fetch(\"http://127.0.0.1:9/a/b?c#d\", { method: \"POST\" }) } catch (e) { return e.message }";
+    let result = codemode::execute(&snapshot, json!({ "code": code }), ctx).await.unwrap();
+    assert_eq!(result.output.unwrap()["output"], json!("Permission denied: webfetch"));
+    let asked = std::mem::take(&mut *host.asked.lock().unwrap());
+    assert_eq!(asked[0].action, "webfetch");
+    assert_eq!(asked[0].resources, vec!["http://127.0.0.1:9/a/b?c".to_string()]);
+    assert_eq!(asked[0].save, Some(vec!["http://127.0.0.1:9".to_string(), "http://127.0.0.1:9/*".to_string()]));
+
+    let (host, ctx) = recording(blocked());
+    let code = "try { await fetch(\"http://127.0.0.1:9*x/a\") } catch (e) { return e.message }";
+    codemode::execute(&snapshot, json!({ "code": code }), ctx).await.unwrap();
+    assert_eq!(host.asked.lock().unwrap()[0].save, Some(vec![]));
+
+    let (host, ctx) = recording(blocked());
+    let code = "try { await fetch(\"http://127.0.0.1:9/\", { method: \"POST\", body: { a: 1 } }) } catch (e) { return [e.name, e.message] }";
+    let result = codemode::execute(&snapshot, json!({ "code": code }), ctx).await.unwrap();
+    assert_eq!(
+        result.output.unwrap()["output"],
+        json!("[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]")
+    );
+    assert!(host.asked.lock().unwrap().is_empty());
+}
+
+// tool-execute.test.ts (2.4.3, #67075): a script stopped by one of its calls names that call and what already ran.
+#[tokio::test]
+async fn a_failed_call_is_named_with_what_already_ran() {
+    let mut registry = Registry::new();
+    registry.add(Arc::new(SendText { name: "echo", freeform: None })).unwrap();
+    registry.add(Arc::new(SendText { name: "send", freeform: Some(oc_schema::Freeform::text()) })).unwrap();
+    let snapshot = registry.snapshot(&[]);
+    let run = |code: &'static str| {
+        let snapshot = snapshot.clone();
+        async move {
+            let result = codemode::execute(&snapshot, json!({ "code": code }), context(Arc::default())).await.unwrap();
+            result.output.unwrap()["output"].as_str().unwrap().to_string()
+        }
+    };
+    let failed = run("await tools.send(\"first\"); await tools.echo({ text: \"\" })").await;
+    assert!(
+        failed.ends_with("\n\nFailed call: echo({\"text\":\"\"})\nOther calls completed: 1. A failed script doesn't undo them."),
+        "{failed}"
+    );
+    // A lone call needs no pointing out, and a call that failed first leaves nothing completed.
+    assert!(!run("await tools.echo({ text: \"\" })").await.contains("Failed call"));
+    let first = run("await Promise.allSettled([tools.send(\"a\")]); await tools.echo({ text: \"\", long: \"x\".repeat(400) })").await;
+    let line = first.lines().find(|l| l.starts_with("Failed call: ")).unwrap();
+    assert_eq!(line.chars().count(), "Failed call: echo(".len() + 300 + "…)".chars().count(), "{line}");
+    assert!(first.contains("Other calls completed: 1."));
+    let only = run("try { await tools.echo({ text: \"\" }) } catch {} ; await tools.echo({ text: \"\" })").await;
+    assert!(!only.contains("Failed call"), "{only}");
+    // A program error is not a tool failure.
+    assert!(!run("await tools.send(\"a\"); await tools.send(\"b\"); throw new Error(\"boom\")").await.contains("Failed call"));
+}
+
+// tool-execute.test.ts (2.4.3, #66816) "execute rows cap long input strings, and cut them to a preview once a script's
+// rows hold 1M chars": the tools still get the whole input.
+#[tokio::test]
+async fn execute_rows_cap_long_input_strings() {
+    struct Count(Arc<Mutex<Vec<usize>>>);
+    #[async_trait]
+    impl Tool for Count {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn options(&self) -> ToolOptions {
+            ToolOptions { codemode: true, ..ToolOptions::default() }
+        }
+        fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
+            ToolDefinition::new("echo", "Echo text", json!({ "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] }))
+                .with_output(Some(json!({ "type": "string" })))
+        }
+        async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolResult, ToolError> {
+            self.0.lock().unwrap().push(input["text"].as_str().unwrap().encode_utf16().count());
+            Ok(ToolResult::text("ok").with_output(json!("ok")))
+        }
+    }
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = Registry::new();
+    registry.add(Arc::new(Count(received.clone()))).unwrap();
+    let snapshot = registry.snapshot(&[]);
+    let code = "for (let i = 0; i < 64; i++) await tools.echo({ text: \"x\".repeat(20000) })\nawait tools.echo({ text: \"short\" })";
+    let result = codemode::execute(&snapshot, json!({ "code": code }), context(Arc::default())).await.unwrap();
+    let mut expected = vec![20000; 64];
+    expected.push(5);
+    assert_eq!(*received.lock().unwrap(), expected);
+    let output = result.output.unwrap();
+    let texts: Vec<&str> = output["toolCalls"].as_array().unwrap().iter().map(|c| c["input"]["text"].as_str().unwrap()).collect();
+    assert_eq!(texts[0], format!("{}… [4000 more chars]", "x".repeat(16000)));
+    assert_eq!(texts[62], texts[0]);
+    assert_eq!(texts[63], format!("{}… [19800 more chars]", "x".repeat(200)));
+    assert_eq!(texts[64], "short");
+    assert_eq!(result.metadata.unwrap()["toolCalls"], output["toolCalls"]);
 }
 
 /// The catalog shows a pinned tool's whole description, each further line as a `//` comment (2.4.1, #65493).
@@ -444,4 +625,114 @@ fn pinned_tools_show_their_full_description() {
     registry.add(Arc::new(Pinned)).unwrap();
     let summary = codemode::catalog_summary(&registry.snapshot(&[])).unwrap();
     assert_eq!(summary.namespaces[0].entries[0].line, "  - tools.opencode.session.move(): Promise<string | null> // Move a session.\n    // The current session moves later.");
+}
+
+/// The text of an `execute` call's result.
+async fn run_code(snapshot: &oc_tools::Snapshot, code: &str) -> String {
+    let result = codemode::execute(snapshot, json!({ "code": code }), context(Arc::default())).await.unwrap();
+    result.output.unwrap()["output"].as_str().unwrap().to_string()
+}
+
+/// `echo`: a Code Mode tool that returns its text.
+struct EchoText;
+
+#[async_trait]
+impl Tool for EchoText {
+    fn name(&self) -> &str {
+        "echo"
+    }
+    fn options(&self) -> ToolOptions {
+        ToolOptions { namespace: None, ..ToolOptions::codemode("x") }
+    }
+    fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
+        ToolDefinition::new("echo", "Echo text", json!({ "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] }))
+            .with_output(Some(json!({ "type": "string" })))
+    }
+    async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        let text = input["text"].as_str().unwrap_or_default().to_string();
+        Ok(ToolResult::text(text.clone()).with_output(json!(text)))
+    }
+}
+
+// codemode.test.ts "binds input blocks as raw strings and keeps the program's line numbers" (2.4.5, #67579, #68369,
+// #67627): blocks work in every mode; only the full description mentions them.
+#[tokio::test]
+async fn binds_input_blocks_as_raw_strings_and_keeps_the_programs_line_numbers() {
+    let mut registry = Registry::new();
+    registry.add(Arc::new(EchoText)).unwrap();
+    let snapshot = registry.snapshot(&[]);
+    let run = |code: Vec<&str>| {
+        let snapshot = snapshot.clone();
+        let code = code.join("\n");
+        async move { run_code(&snapshot, &code).await }
+    };
+    let body = ["`${name}` said \"it's done\" in C:\\temp \\${HOME}", "  cat <<EOF", "  x", "  EOF"].join("\n");
+    let program = vec![
+        "",
+        "// @input: note <<'END'",
+        &body,
+        "END",
+        "",
+        "// @input: crlf <<'CR'\r",
+        "a\r",
+        "b\r",
+        "CR\r",
+        "// @input: empty <<'X'",
+        "X",
+        "return { note: await tools.echo({ text: inputs.note }), crlf: inputs.crlf, empty: inputs.empty }",
+    ];
+    assert_eq!(run(program).await, json!({ "note": body, "crlf": "a\r\nb", "empty": "" }).to_string());
+    assert!(run(vec!["// @input: note <<'EOF'", "a", "b", "EOF", "const x = ;"]).await.contains("\n    at <program>:5:"));
+    // Spacing and the tag's quotes are lenient, as in shell heredocs.
+    assert_eq!(
+        run(vec![
+            "// @input: double <<\"EOF\"",
+            "d",
+            "EOF",
+            "// @input: bare <<EOF",
+            "b",
+            "EOF",
+            "  // @input: indented <<'EOF'",
+            "i",
+            "EOF",
+            "//@input:tight<<'EOF'",
+            "t",
+            "EOF",
+            "return [inputs.double, inputs.bare, inputs.indented, inputs.tight].join()",
+        ])
+        .await,
+        "d,b,i,t"
+    );
+    // A block after program code is still a block.
+    assert_eq!(
+        run(vec!["const before = 1", "// @input: late <<'EOF'", "late `x` ${y}", "EOF", "return inputs.late"]).await,
+        "late `x` ${y}"
+    );
+    // A program that fails to parse keeps its error, with a hint when a line equals a block's tag.
+    assert_eq!(
+        run(vec!["// @input: script <<'EOF'", "cat <<EOF", "hi", "EOF", "echo done", "EOF", "return 1"]).await,
+        "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body. Line 6 equals the tag of the input block opened at line 1; if the block ended early before line 6, pick a tag the text doesn't contain.\n    at <program>:5:6"
+    );
+    assert!(run(vec!["// @input: x <<'EOF'", "1", "EOF", "const t = `", "EOF", "`", "const y = ;"]).await.ends_with("\n    at <program>:7:11"));
+    // A program that parses never has a collision.
+    assert_eq!(run(vec!["// @input: x <<'result'", "1", "result", "const result = inputs.x", "result"]).await, "1");
+    assert_eq!(
+        run(vec!["// @input: x <<'EOF'", "1", "EOF", "const after = `", "EOF", "`", "return inputs.x + after"]).await,
+        "1\nEOF\n"
+    );
+    // After program code, an opener without a closing line is a plain comment.
+    assert_eq!(run(vec!["const x = 1", "// @input: note <<'EOF'", "return x"]).await, "1");
+    assert_eq!(run(vec!["// @input: note <<'EOF'", "a"]).await, "SyntaxError: input block \"note\" has no closing EOF line\n    at <program>:1:1");
+    assert_eq!(
+        run(vec!["// @input: a <<'X'", "1", "X", "// @input: a <<'Y'", "2", "Y", "return inputs.a"]).await,
+        "SyntaxError: duplicate input block name \"a\"\n    at <program>:4:1"
+    );
+    assert_eq!(run(vec!["const inputs = 2", "return inputs"]).await, "2");
+    assert_eq!(run(vec!["// @input: __proto__ <<'X'", "p", "X", "return inputs.__proto__"]).await, "p");
+    assert_eq!(
+        run(vec!["// @input: __proto__ <<'X'", "1", "X", "// @input: __proto__ <<'Y'", "2", "Y", "return 1"]).await,
+        "SyntaxError: duplicate input block name \"__proto__\"\n    at <program>:4:1"
+    );
+    // Without blocks there is no `inputs`.
+    assert_eq!(run(vec!["return typeof inputs"]).await, "undefined");
 }

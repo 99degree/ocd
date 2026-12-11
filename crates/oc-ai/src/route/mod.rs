@@ -284,16 +284,35 @@ impl Route {
         self.defaults(RouteDefaults { http: Some(http), ..Default::default() })
     }
 
-    /// `Route.model(...)`.
+    /// The API's name (`model.api.name`, 2.4.5 #68123): what errors call a model's API, as `<provider>/<api>`.
+    pub fn api_name(&self) -> &str {
+        api_name(&self.id)
+    }
+
+    /// `Route.model(...)`. A route with no base URL fails as 2.4.5's `Api.resolveBaseURL` does:
+    /// `<provider>/<api> needs a baseURL`.
     pub fn model(self, id: &str) -> Result<LanguageModel, ProviderConfigurationError> {
         let provider = self.provider.clone().unwrap_or_default();
         if self.endpoint.base_url.as_deref().map(|b| b.is_empty()).unwrap_or(true) {
-            return Err(ProviderConfigurationError::new(
-                provider,
-                format!("Route.model({}) requires an endpoint baseURL — configure it on the route first", self.id),
-            ));
+            return Err(ProviderConfigurationError::new(provider.clone(), format!("{provider}/{} needs a baseURL", self.api_name())));
         }
-        Ok(LanguageModel { id: id.into(), provider, route: Arc::new(self), defaults: None, compatibility: None })
+        Ok(LanguageModel { id: id.into(), provider, route: Arc::new(self), defaults: None, compatibility: None, freeform: vec![] })
+    }
+}
+
+/// `api.name` for a route ID: 2.4.5 names each language API by its wire API (`chat-completions`, `responses`,
+/// `messages`, `generate-content`, `interactions`, `converse`), keeping `mistral-chat` and `cohere-chat`; the
+/// provider variants of an API (Azure, Bedrock Mantle, the gateways…) share its name.
+pub fn api_name(route_id: &str) -> &str {
+    match route_id {
+        "mistral-chat" | "cohere-chat" => route_id,
+        "bedrock-converse" => "converse",
+        "gemini" | "google-vertex-gemini" => "generate-content",
+        id if id.ends_with("interactions") => "interactions",
+        id if id.ends_with("-chat") => "chat-completions",
+        id if id.ends_with("-messages") => "messages",
+        id if id.ends_with("responses") => "responses",
+        id => id,
     }
 }
 
@@ -314,6 +333,9 @@ pub struct LanguageModel {
     pub route: Arc<Route>,
     pub defaults: Option<ModelDefaults>,
     pub compatibility: Option<Compatibility>,
+    /// `capabilities.tools.freeform`: the formats the model takes freeform tools in. Empty (the default): freeform
+    /// tools go out as JSON tools.
+    pub freeform: Vec<crate::types::FreeformFormat>,
 }
 
 impl LanguageModel {
@@ -322,6 +344,11 @@ impl LanguageModel {
             Some(existing) => existing.merged(&compatibility),
             None => compatibility,
         });
+        self
+    }
+    /// The model with these freeform formats (`capabilities.tools.freeform`).
+    pub fn with_freeform(mut self, formats: Vec<crate::types::FreeformFormat>) -> Self {
+        self.freeform = formats;
         self
     }
     pub fn with_defaults(mut self, defaults: ModelDefaults) -> Self {

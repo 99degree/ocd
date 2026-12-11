@@ -32,6 +32,8 @@ pub(crate) struct Call {
     pub headers: HeaderMap,
     pub method: Method,
     pub body: Bytes,
+    /// The unread body of an operation that streams it (`experimental.blob.create`); `body` is then empty.
+    pub stream: Mutex<Option<axum::body::Body>>,
 }
 
 static PATTERNS: LazyLock<Mutex<HashMap<&'static str, Regex>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -325,6 +327,12 @@ pub(crate) fn api_router(app: Arc<App>) -> Router {
                 by_route.push((route, on(method_filter(meta.method), handler)));
             }
         }
+        // Likewise `skill/:skillID/file/*` matches `/file` and `/file/`, both an empty file path (2.4.3).
+        if meta.op == Op::ExperimentalSkillFile {
+            for route in ["/api/experimental/skill/{skillID}/file", "/api/experimental/skill/{skillID}/file/"] {
+                by_route.push((route, on(method_filter(meta.method), handler)));
+            }
+        }
         if let Some((_, existing)) = by_route.iter_mut().find(|(r, _)| *r == meta.route) {
             let prev = std::mem::take(existing);
             *existing = prev.merge(mr);
@@ -381,16 +389,25 @@ async fn handle_op(app: Arc<App>, meta: &'static OpMeta, req: Request) -> Respon
     let (mut parts, body) = req.into_parts();
     let path: HashMap<String, String> = match RawPathParams::from_request_parts(&mut parts, &()).await {
         Ok(params) => params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-        Err(_) => return ApiError::schema("Params", "Invalid path parameters").into_response(),
+        // A path parameter that does not decode to UTF-8 (`%E0%A4%A`) matches no route upstream: an empty 404.
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
-    let ws = if matches!(meta.op, Op::PtyConnect | Op::ExperimentalPersistentPtyConnect | Op::ExperimentalMcpClient) {
+    let ws = if matches!(
+        meta.op,
+        Op::PtyConnect | Op::ExperimentalPersistentPtyConnect | Op::ExperimentalMcpClient | Op::ExperimentalMachineLink | Op::ExperimentalBrowserTunnel
+    ) {
         axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await.ok()
     } else {
         None
     };
-    let body = match axum::body::to_bytes(body, BODY_LIMIT).await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    // A blob upload streams into the store, so it has no size limit and is never held in memory.
+    let (body, stream) = if meta.op == Op::ExperimentalBlobCreate {
+        (Bytes::new(), Some(body))
+    } else {
+        match axum::body::to_bytes(body, BODY_LIMIT).await {
+            Ok(b) => (b, None),
+            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        }
     };
     let query = parse_query(parts.uri.query());
     let location: LocationRef = request_ref(&query, &parts.headers, &app.meta.cwd);
@@ -409,6 +426,7 @@ async fn handle_op(app: Arc<App>, meta: &'static OpMeta, req: Request) -> Respon
         headers: parts.headers,
         method: parts.method,
         body,
+        stream: Mutex::new(stream),
     };
     if let Err(e) = check_scope(&app, meta, &call) {
         return e.into_response();

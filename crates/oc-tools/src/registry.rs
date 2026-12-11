@@ -8,7 +8,6 @@ use oc_schema::{PermissionRule, ToolContent};
 use serde_json::Value;
 
 use crate::tool::{DefinitionContext, Namespace, Tool, ToolContext, ToolDefinition, ToolError, ToolResult, effective_name, normalized_name};
-use crate::util::wildcard;
 use crate::validate;
 
 /// `Tool.RegistrationError`.
@@ -63,13 +62,10 @@ pub fn registration_error(tool: &dyn Tool) -> Option<RegistrationError> {
     None
 }
 
-/// `whollyDisabled(action, rules)`.
+/// Whether a whole tool is hidden: `PermissionPolicy.isActionDenied` (2.4.3), so narrow denies after a blanket deny
+/// keep it hidden.
 pub fn wholly_disabled(action: &str, rules: &[PermissionRule]) -> bool {
-    rules
-        .iter()
-        .rev()
-        .find(|rule| wildcard::matches(action, &rule.action))
-        .is_some_and(|rule| rule.resource == "*" && rule.effect == oc_schema::Effect::Deny)
+    crate::policy::is_action_denied(action, rules)
 }
 
 /// Location-scoped registry. Last valid registration for an effective name wins and keeps
@@ -199,6 +195,8 @@ impl Registry {
             namespaces: self.namespaces.clone(),
             execute_enabled,
             registered: self.tools.clone(),
+            full: false,
+            agents: false,
         }
     }
 }
@@ -230,6 +228,12 @@ pub struct Snapshot {
     pub execute_enabled: bool,
     /// Every registered tool, permissions aside (`Tool.list()`), in registration order.
     pub registered: Vec<(String, Arc<dyn Tool>)>,
+    /// Full Code Mode applies (`mode.full`: the `full_codemode` flag, and `execute` available): `execute` gets its
+    /// `timeout` and `background` inputs and the full description (2.4.5).
+    pub full: bool,
+    /// Code Mode agents apply (`mode.agents`: the `codemode_agents` flag, and the built-in plugin that runs them):
+    /// programs get `agent()`, `agent.start()` and `llm()` (2.4.5).
+    pub agents: bool,
 }
 
 impl Snapshot {
@@ -264,7 +268,7 @@ impl Snapshot {
         self.codemode
             .iter()
             .map(|(name, tool)| {
-                let mut definition = tool.definition(&DefinitionContext::default());
+                let mut definition = tool.codemode_definition().unwrap_or_else(|| tool.definition(&DefinitionContext::default()));
                 definition.name = name.clone();
                 (definition, tool.options())
             })
@@ -299,6 +303,9 @@ impl Snapshot {
         }
         let Some((_, tool)) = self.registered.iter().find(|(n, _)| n == name) else { return };
         let schema = tool.definition(&DefinitionContext::default()).input_schema;
+        if name == "shell" {
+            crate::repair::rename_cwd(input);
+        }
         *input = crate::repair::repair_input(input, &schema);
     }
 
@@ -353,8 +360,31 @@ pub async fn run(tool: &dyn Tool, name: &str, input: Value, ctx: ToolContext) ->
     let result = tokio::select! {
         result = tool.execute(input, ctx) => result,
         _ = cancel.cancelled() => Err(ToolError::interrupted()),
-    }?;
+    }
+    .map_err(settle_error)?;
     Ok(ToolResult { content: normalize_content(result.content, result.output.as_ref()), ..result })
+}
+
+/// `settleError` (2.4.5, #67098): built-ins attach their permission failure (a policy block or the user's correction)
+/// to a curated leaf failure. The failure takes that settlement's text, so the leaf's generic message cannot replace
+/// the policy reason or the user's feedback; its metadata stays. Declines and interrupts are not failures and pass.
+pub fn settle_error(error: ToolError) -> ToolError {
+    fn settlement(error: &ToolError) -> Option<&str> {
+        match error.cause.as_ref()? {
+            crate::tool::ErrorCause::PermissionRejected(message) => Some(message),
+            crate::tool::ErrorCause::Tool(inner) => settlement(inner),
+            crate::tool::ErrorCause::Error(_) => None,
+        }
+    }
+    if error.is_defect() {
+        return error;
+    }
+    let Some(message) = settlement(&error).map(str::to_string) else { return error };
+    if error.message == message {
+        return error;
+    }
+    let metadata = error.metadata;
+    ToolError { metadata, ..ToolError::with_cause(message.clone(), crate::tool::ErrorCause::PermissionRejected(message)) }
 }
 
 /// `normalizeContent`: empty content becomes the stringified output.
@@ -378,4 +408,33 @@ pub fn advertised_names(definitions: &[ToolDefinition]) -> HashSet<String> {
 /// Convenience map of effective name → tool.
 pub fn by_name(tools: &[(String, Arc<dyn Tool>)]) -> HashMap<String, Arc<dyn Tool>> {
     tools.iter().cloned().collect()
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::settle_error;
+    use crate::tool::{ErrorCause, ToolError};
+
+    /// tool-execute.test.ts "permission settlements keep their reason through tool error wrappers" (2.4.5, #67098).
+    #[test]
+    fn permission_settlements_keep_their_reason_through_tool_error_wrappers() {
+        for reason in ["Blocked by Acme's policy", "Use the docs site instead"] {
+            let settlement = ToolError::with_cause(reason, ErrorCause::PermissionRejected(reason.into()));
+            let mut metadata = oc_schema::Metadata::new();
+            metadata.insert("kept".into(), serde_json::json!(true));
+            let wrapped = settlement.clone().wrap("Unable to load skill private").with_metadata(metadata.clone());
+            for failure in [settlement.clone(), wrapped] {
+                let had = failure.metadata.clone();
+                let settled = settle_error(failure);
+                assert_eq!(settled.message, reason);
+                assert_eq!(settled.cause, Some(ErrorCause::PermissionRejected(reason.into())));
+                assert_eq!(settled.metadata, had);
+            }
+        }
+        // Other failures and declines are left alone.
+        let plain = ToolError::caused_by("Unable to load skill private", "missing");
+        assert_eq!(settle_error(plain.clone()), plain);
+        let declined = ToolError::declined();
+        assert_eq!(settle_error(declined.clone()).kind, declined.kind);
+    }
 }

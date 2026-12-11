@@ -74,6 +74,7 @@ pub const PUBLIC_EVENT_TYPES: &[&str] = &[
     "session.tool.input.delta",
     "session.tool.input.ended",
     "session.tool.called",
+    "session.tool.durable",
     "session.tool.progress",
     "session.tool.success",
     "session.tool.failed",
@@ -111,6 +112,7 @@ pub const PUBLIC_EVENT_TYPES: &[&str] = &[
     "form.replied",
     "form.cancelled",
     "websearch.updated",
+    "experimental.push.updated",
     "artifact.updated",
     "session.status",
     "session.idle",
@@ -166,13 +168,14 @@ impl std::error::Error for Overflow {}
 ///
 /// `types` (`?types=`): when non-empty, only events of these types are sent after
 /// `server.connected` (`EventFeed.subscribe(types)`).
-pub fn event_response(subscription: EventSubscription, types: Option<Vec<String>>) -> Response {
-    event_response_with(subscription, types, SUBSCRIBER_CAPACITY, HEARTBEAT)
+pub fn event_response(subscription: EventSubscription, types: Option<Vec<String>>, stream: &str) -> Response {
+    event_response_with(subscription, types, stream, SUBSCRIBER_CAPACITY, HEARTBEAT)
 }
 
 pub(crate) fn event_response_with(
     subscription: EventSubscription,
     types: Option<Vec<String>>,
+    stream: &str,
     capacity: usize,
     heartbeat: Duration,
 ) -> Response {
@@ -180,15 +183,21 @@ pub(crate) fn event_response_with(
         types.filter(|t| !t.is_empty()).map(|t| t.into_iter().collect());
     let (tx, rx) = mpsc::channel::<Bytes>(capacity);
     let overflow = Arc::new(AtomicBool::new(false));
-    let connected = serde_json::json!({ "id": crate::ids::event_id(), "type": "server.connected", "data": {} });
+    let connected = serde_json::json!({ "id": crate::ids::event_id(), "type": "server.connected", "data": { "stream": stream } });
     if let Some(f) = frame(&connected) {
         let _ = tx.try_send(f);
     }
     let flag = overflow.clone();
+    let (subscription, alive) = match subscription {
+        EventSubscription::Extended { bus, own, alive } => (EventSubscription::Extended { bus, own, alive: Box::new(()) }, Some(alive)),
+        other => (other, None),
+    };
     tokio::spawn(async move {
-        let offer = |v: Value| -> Result<(), ()> {
+        // `filtered`: a bus event, sent only when public and of the requested types; a stream's own event goes out
+        // whatever its type (`EventFeed`'s extension `send`).
+        let offer = |v: Value, filtered: bool| -> Result<(), ()> {
             let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
-            if !is_public_event(ty) || types.as_ref().is_some_and(|t| !t.contains(ty)) {
+            if filtered && (!is_public_event(ty) || types.as_ref().is_some_and(|t| !t.contains(ty))) {
                 return Ok(());
             }
             let Some(f) = frame(&v) else { return Ok(()) };
@@ -201,49 +210,107 @@ pub(crate) fn event_response_with(
                 Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
             }
         };
-        match subscription {
-            EventSubscription::Broadcast(mut source) => loop {
-                tokio::select! {
-                    _ = tx.closed() => break,
-                    item = source.recv() => match item {
-                        Ok(v) => if offer(v).is_err() { break },
-                        Err(broadcast::error::RecvError::Lagged(_)) => { flag.store(true, Ordering::SeqCst); break }
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
+        let mut source = incoming(subscription);
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                item = source.next() => match item {
+                    Some(Incoming::Bus(v)) => if offer(v, true).is_err() { break },
+                    Some(Incoming::Own(v)) => if offer(v, false).is_err() { break },
+                    Some(Incoming::Lagged) => { flag.store(true, Ordering::SeqCst); break }
+                    Some(Incoming::End) | None => break,
                 }
-            },
-            EventSubscription::Stream(mut source) => loop {
-                tokio::select! {
-                    _ = tx.closed() => break,
-                    item = source.next() => match item {
-                        Some(v) => if offer(v).is_err() { break },
-                        None => break,
-                    }
-                }
-            },
+            }
         }
     });
     let start = tokio::time::Instant::now() + heartbeat;
     let interval = tokio::time::interval_at(start, heartbeat);
-    let stream = futures::stream::unfold((rx, interval, overflow, false), |(mut rx, mut interval, overflow, done)| async move {
+    // The body holds `alive` until the response is dropped.
+    let stream = futures::stream::unfold((rx, interval, overflow, false, alive), |(mut rx, mut interval, overflow, done, alive)| async move {
         if done {
             return None;
         }
         tokio::select! {
             item = rx.recv() => match item {
-                Some(bytes) => Some((Ok::<Bytes, Overflow>(bytes), (rx, interval, overflow, false))),
+                Some(bytes) => Some((Ok::<Bytes, Overflow>(bytes), (rx, interval, overflow, false, alive))),
                 None => {
                     if overflow.load(Ordering::SeqCst) {
-                        Some((Err(Overflow), (rx, interval, overflow, true)))
+                        Some((Err(Overflow), (rx, interval, overflow, true, alive)))
                     } else {
                         None
                     }
                 }
             },
-            _ = interval.tick() => Some((Ok(Bytes::from_static(b": heartbeat\n\n")), (rx, interval, overflow, false))),
+            _ = interval.tick() => Some((Ok(Bytes::from_static(b": heartbeat\n\n")), (rx, interval, overflow, false, alive))),
         }
     });
     sse_response(Body::from_stream(stream), true)
+}
+
+enum Incoming {
+    Bus(Value),
+    Own(Value),
+    /// The broadcast channel dropped events for this subscriber.
+    Lagged,
+    /// The bus source ended: so does the response.
+    End,
+}
+
+fn incoming(subscription: EventSubscription) -> futures::stream::BoxStream<'static, Incoming> {
+    match subscription {
+        EventSubscription::Broadcast(rx) => futures::stream::unfold(rx, |mut rx| async move {
+            match rx.recv().await {
+                Ok(v) => Some((Incoming::Bus(v), rx)),
+                Err(broadcast::error::RecvError::Lagged(_)) => Some((Incoming::Lagged, rx)),
+                Err(broadcast::error::RecvError::Closed) => None,
+            }
+        })
+        .chain(futures::stream::once(async { Incoming::End }))
+        .boxed(),
+        EventSubscription::Stream(source) => source.map(Incoming::Bus).chain(futures::stream::once(async { Incoming::End })).boxed(),
+        EventSubscription::Extended { bus, own, .. } => merged(incoming(*bus), own),
+    }
+}
+
+/// Bus events and a stream's own events in the order they were made. Upstream offers both to the stream's queue as
+/// they happen; here they arrive on two channels, so when both have one waiting the one with the smaller event ID
+/// (IDs ascend with the time they were made) goes first.
+fn merged(
+    mut bus: futures::stream::BoxStream<'static, Incoming>,
+    mut own: futures::stream::BoxStream<'static, Value>,
+) -> futures::stream::BoxStream<'static, Incoming> {
+    use std::task::Poll;
+    let mut next_bus: Option<Incoming> = None;
+    let mut next_own: Option<Value> = None;
+    let mut own_done = false;
+    let id = |v: &Value| v.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    futures::stream::poll_fn(move |cx| {
+        if next_bus.is_none()
+            && let Poll::Ready(item) = bus.poll_next_unpin(cx)
+        {
+            next_bus = Some(item.unwrap_or(Incoming::End));
+        }
+        if next_own.is_none() && !own_done {
+            match own.poll_next_unpin(cx) {
+                Poll::Ready(Some(v)) => next_own = Some(v),
+                Poll::Ready(None) => own_done = true,
+                Poll::Pending => {}
+            }
+        }
+        let own_first = match (&next_bus, &next_own) {
+            (_, None) => false,
+            (Some(Incoming::Bus(b)), Some(o)) => id(o) <= id(b),
+            _ => true,
+        };
+        if own_first && let Some(v) = next_own.take() {
+            return Poll::Ready(Some(Incoming::Own(v)));
+        }
+        match next_bus.take() {
+            Some(item) => Poll::Ready(Some(item)),
+            None => Poll::Pending,
+        }
+    })
+    .boxed()
 }
 
 /// Encode one session-log item / the failure event.
@@ -343,7 +410,7 @@ mod tests {
     #[tokio::test]
     async fn overflowing_subscriber_is_dropped() {
         let (tx, rx) = broadcast::channel(64);
-        let res = event_response_with(EventSubscription::Broadcast(rx), None, 3, Duration::from_secs(60));
+        let res = event_response_with(EventSubscription::Broadcast(rx), None, "s", 3, Duration::from_secs(60));
         for i in 0..10 {
             tx.send(serde_json::json!({"id": i, "type": "session.idle", "data": {}})).unwrap();
         }
@@ -360,7 +427,7 @@ mod tests {
         for i in 0..5 {
             tx.send(serde_json::json!({"id": i, "type": "session.idle", "data": {}})).unwrap();
         }
-        let res = event_response_with(EventSubscription::Broadcast(rx), None, 100, Duration::from_secs(60));
+        let res = event_response_with(EventSubscription::Broadcast(rx), None, "s", 100, Duration::from_secs(60));
         let (_, errored) = collect(res, 100).await;
         assert!(errored);
     }
@@ -368,16 +435,46 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_comments() {
         let (_tx, rx) = broadcast::channel::<Value>(4);
-        let res = event_response_with(EventSubscription::Broadcast(rx), None, 10, Duration::from_millis(30));
+        let res = event_response_with(EventSubscription::Broadcast(rx), None, "s", 10, Duration::from_millis(30));
         let (frames, _) = collect(res, 3).await;
         assert!(frames[0].starts_with("data: {\"id\":\"evt_"));
         assert_eq!(frames[1], ": heartbeat\n\n");
         assert_eq!(frames[2], ": heartbeat\n\n");
     }
 
+    /// 2.4.3 `EventFeed` extensions: a stream's own events reach it whatever its `types`, even types that are not
+    /// public on the bus; the response still ends with the bus, and drops `alive` with it.
+    #[tokio::test]
+    async fn own_events_skip_the_filters_and_the_response_ends_with_the_bus() {
+        let (tx, rx) = broadcast::channel(16);
+        let (own_tx, own_rx) = mpsc::unbounded_channel::<Value>();
+        let own = futures::stream::unfold(own_rx, |mut rx| async move { rx.recv().await.map(|v| (v, rx)) }).boxed();
+        let alive = Arc::new(());
+        let watch = Arc::downgrade(&alive);
+        let subscription =
+            EventSubscription::Extended { bus: Box::new(EventSubscription::Broadcast(rx)), own, alive: Box::new(alive) };
+        let res = event_response_with(subscription, Some(vec!["session.created".into()]), "s", 100, Duration::from_secs(60));
+        // Waiting on both channels, they go out in the order of their IDs.
+        tx.send(serde_json::json!({"id": "evt_0", "type": "session.created", "data": {}})).unwrap();
+        own_tx.send(serde_json::json!({"id": "evt_1", "type": "experimental.space.updated", "data": {}})).unwrap();
+        tx.send(serde_json::json!({"id": "evt_2", "type": "session.idle", "data": {}})).unwrap();
+        tx.send(serde_json::json!({"id": "evt_3", "type": "session.created", "data": {}})).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(tx);
+        assert!(watch.upgrade().is_some());
+        let (frames, errored) = collect(res, 10).await;
+        assert!(!errored);
+        assert_eq!(frames.len(), 4, "{frames:?}");
+        assert!(frames[0].contains("server.connected"));
+        for (frame, id) in frames[1..].iter().zip(["evt_0", "evt_1", "evt_3"]) {
+            assert!(frame.contains(id), "{frames:?}");
+        }
+        assert!(watch.upgrade().is_none());
+    }
+
     #[tokio::test]
     async fn stream_ends_when_source_closes() {
-        let res = event_response_with(EventSubscription::Stream(futures::stream::empty().boxed()), None, 10, Duration::from_secs(60));
+        let res = event_response_with(EventSubscription::Stream(futures::stream::empty().boxed()), None, "s", 10, Duration::from_secs(60));
         let (frames, errored) = collect(res, 10).await;
         assert_eq!(frames.len(), 1);
         assert!(!errored);

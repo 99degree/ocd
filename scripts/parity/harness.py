@@ -47,7 +47,7 @@ DURATION_KEYS = {"duration", "elapsed", "durationMs", "ms", "uptime"}
 VOLATILE_KEYS = {"pid"}  # OS process ids
 # User-Agent `opencode/<channel>/<version>/<app>`: channel and version come from the build (a local upstream build:
 # channel "v2" or "detached" + 0.0.0-<channel>-<timestamp>; the port: "latest" + the workspace version).
-BUILD_RE = re.compile(r"\b(0\.0\.0-(?:v2|detached)-\d{12}|2\.0\.26|2\.1\.4|2\.2\.2|2\.2\.5|2\.2\.7|2\.3\.0|2\.3\.1|2\.3\.2|2\.4\.1)\b")
+BUILD_RE = re.compile(r"\b(0\.0\.0-(?:v2|detached)-\d{12}|2\.0\.26|2\.1\.4|2\.2\.2|2\.2\.5|2\.2\.7|2\.3\.0|2\.3\.1|2\.3\.2|2\.4\.1|2\.4\.3|2\.4\.5)\b")
 UA_RE = re.compile(r"opencode/(v2|detached|latest|local|dev)/(0\.0\.0-[\w.-]+|2\.[0-4]\.\d+)/")
 # `b3: <trace>-<span>-<sampled>[-<parent>]` and `traceparent: 00-<trace>-<span>-<flags>` (HttpTraceContext.toHeaders).
 B3_RE = re.compile(r"^([0-9a-f]{32})-([0-9a-f]{16})-([01d])(?:-([0-9a-f]{16}))?$")
@@ -117,6 +117,8 @@ class Normalizer:
         s = re.sub(r'"pid":\d+\b', '"pid":"<pid>"', s)
         # An MCP event wake's message ID hashes the session ID (`msg_mcp_` + 26 hex digits); the scenarios check it.
         s = re.sub(r"\bmsg_mcp_[0-9a-f]{26}\b", "msg_mcp_<hash>", s)
+        # So does a refused Console watch's notice (`msg_watch_` + 26 hex digits), the Rust tests check how.
+        s = re.sub(r"\bmsg_watch_[0-9a-f]{26}\b", "msg_watch_<hash>", s)
         # Plugin failure references (`err_` + 8 random hex digits).
         s = re.sub(r"\berr_[0-9a-f]{8}\b", "<err-ref>", s)
         # The module that imported a missing AI SDK package: upstream's bundle chunk inside the compiled binary
@@ -214,12 +216,9 @@ def isolated_env(state_root, extra=None):
     # them at a dead port instead (scenarios that test discovery configure their own endpoints on top).
     with open(os.path.join(service_dir, "opencode.jsonc"), "w") as f:
         f.write(json.dumps({"providers": LOCAL_PROVIDERS}, indent=2) + "\n")
-    # The upstream reference build is made with `--skip-web-ui` (404 for web pages); an empty web UI directory gives
-    # ocd, which embeds the UI, the same answers. Upstream ignores the variable.
-    if "OCD_WEB_UI" not in env:
-        webui = os.path.join(state_root, "empty-web-ui")
-        os.makedirs(webui, exist_ok=True)
-        env["OCD_WEB_UI"] = webui
+    # The reference is a release binary serving its web UI, and ocd embeds the same release's app, so both serve it.
+    # An empty `OCD_WEB_UI` directory (for a reference built with `--skip-web-ui`) gives ocd a 404 for web pages
+    # instead; upstream ignores the variable.
     install_pty(env["XDG_CACHE_HOME"])
     env.update({
         "HOME": home,
@@ -547,7 +546,7 @@ class Ctx:
     def cli(self, label, args, cwd=None, stdin=None, timeout=60, env_extra=None):
         env = self.env()
         env.update(env_extra or {})
-        # Both binaries take the working directory from PWD when it is set; a shell would set it to cwd.
+        # A shell sets PWD to cwd (releases before 2.4.3 took `run`'s directory from PWD; 2.4.3 takes the process's).
         env["PWD"] = cwd or self.project
         try:
             p = subprocess.run([self.binary, *args], cwd=cwd or self.project, env=env, input=stdin,

@@ -15,6 +15,8 @@ pub enum Prim {
     NonEmpty,
     /// `serverURLFlag`: `pair --url` and `machine add --url` (`Flag.mapTryCatch(parseServerURL)`).
     ServerUrl,
+    /// The global `--server` (`Flag.mapTryCatch(inferServerURL)`, 2.4.6): a bare host gets a scheme.
+    ServerHost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -180,7 +182,7 @@ pub fn standalone_flag() -> FlagDef {
 
 /// `Server` (`GlobalFlag.Setting("server")`).
 pub fn server_flag() -> FlagDef {
-    string("server", "server").desc("Connect to a server URL instead of the background service")
+    flag("server", "server", Prim::ServerHost, Arity::Optional).desc("Connect to a server URL instead of the background service")
 }
 
 /// `ServerFlags`: the server settings, accepted anywhere in the commands that declare them (2.2).
@@ -268,7 +270,7 @@ pub fn root() -> Cmd {
                 arg("directory", "directory", "Directory to start OpenCode in", ArgMode::Optional),
                 continue_flag(),
                 session_flag(),
-                string("prompt", "prompt").desc("Prompt to use").p(),
+                string("prompt", "prompt").alias("p").desc("Prompt to use").p(),
             ],
         ),
     );
@@ -518,7 +520,7 @@ pub fn root() -> Cmd {
                         .p(),
                     string("model", "model").alias("m").desc("Model to use in the format provider/model").p(),
                     string("agent", "agent").desc("Agent to use").p(),
-                    string("prompt", "prompt").desc("Prompt to use").p(),
+                    string("prompt", "prompt").alias("p").desc("Prompt to use").p(),
                     boolean("demo", "demo").hidden().p(),
                 ],
             ),
@@ -637,6 +639,13 @@ pub fn root() -> Cmd {
                 ]),
                 cmd("list", "List machines", vec![]),
                 cmd("remove", "Remove a machine", vec![arg("name", "name", "Name of the machine", ArgMode::Required)]),
+                cmd("update", "Update a machine's worker", vec![
+                    arg("name", "name", "Name of the machine", ArgMode::Optional),
+                    boolean("all", "all").desc("Update every online machine").p(),
+                    string("to", "to").desc("Worker version to update to, such as 0.2.0 (default: the one this server recommends)").p(),
+                    boolean("force", "force").desc("Stop running commands and port forwards instead of waiting for them").p(),
+                    boolean("wait", "wait").desc("Wait until each machine reconnects on the new version").p(),
+                ]),
             ],
         )
         .globals(server_flags()),
@@ -652,7 +661,7 @@ pub fn root() -> Cmd {
         ]),
         cmd("serve", "Start the v2 API and web server", vec![
             string("hostname", "hostname").p(),
-            flag("port", "port", Prim::Int(IntCheck::None), Arity::Optional).p(),
+            flag("port", "port", Prim::Int(IntCheck::Between(0, 65_535)), Arity::Optional).p(),
             flag("cors", "cors", Prim::NonEmpty, Arity::Many { max: None })
                 .desc("Additional allowed CORS origin (repeat for multiple origins)")
                 .p(),

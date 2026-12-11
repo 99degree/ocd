@@ -135,10 +135,15 @@ pub const NUDGE: &str = "The previous response did not fill in the required summ
 /// Summaries written with the previous template carry this catch-all heading.
 pub const LEGACY_HEADING: &str = "## Additional Context";
 
-/// `buildPrompt(update, legacy)`
-pub fn build_prompt(update: bool, legacy: bool) -> String {
+/// `buildPrompt(update, legacy, jobs)`. `jobs`: the `compaction_jobs` flag, under which the checkpoint lists the
+/// session's subagents and background jobs itself.
+pub fn build_prompt(update: bool, legacy: bool, jobs: bool) -> String {
+    let intro = format!(
+        "Summarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like {}. The next agent receives current versions of all of these separately.",
+        if jobs { "this session's ID" } else { "the session ID" }
+    );
     let shared = [
-        "Summarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.",
+        intro.as_str(),
         SUMMARY_TEMPLATE,
         SUMMARY_RULES,
         "Do not continue the task or call tools.",
@@ -156,7 +161,11 @@ pub fn build_prompt(update: bool, legacy: bool) -> String {
     }
     parts.push("Newer history always takes precedence over the existing checkpoint. Preserve previous information unless newer history clearly contradicts, supersedes, resolves, or makes it stale. If something is no longer relevant to continuing the work, you may remove it.");
     parts.push("Incorporate newer requirements, decisions, progress, and context. Reconcile Work State and Next Move: move completed work out of Active, remove resolved blockers and answered questions, and preserve unresolved or pending work.");
-    parts.push("Return only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, or `<recent-context>` wrapper tags from the previous checkpoint.");
+    parts.push(if jobs {
+        "Return only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, `<recent-context>`, `<subagents>`, or `<background-work>` wrapper tags from the previous checkpoint."
+    } else {
+        "Return only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, or `<recent-context>` wrapper tags from the previous checkpoint."
+    });
     parts.extend(shared);
     parts.join("\n\n")
 }
@@ -260,12 +269,24 @@ fn json_encode(v: &Value) -> String {
     oc_ai::json::encode(v)
 }
 
-fn estimate_media(mime: &str) -> u64 {
+/// Gemini spends about 300 tokens a second on video and 32 on audio. A 1 Mbit/s video is about 167 KB of base64 a
+/// second, and 128 kbit/s audio about 21 KB, so each token is about 500 or 650 base64 characters. Uncompressed audio
+/// estimates high, which only compacts early; a request past the window fails (2.4.6, #68645).
+const VIDEO_BASE64_PER_TOKEN: u64 = 500;
+const AUDIO_BASE64_PER_TOKEN: u64 = 650;
+
+/// `estimateMedia`: audio and video are counted by their size; a video costs at least what one frame, an image, does.
+fn estimate_media(mime: &str, base64_length: usize) -> u64 {
     let t = mime.to_lowercase();
+    let length = base64_length as u64;
     if t.starts_with("image/") {
         IMAGE_TOKEN_ESTIMATE
     } else if t == "application/pdf" {
         PDF_TOKEN_ESTIMATE
+    } else if t.starts_with("video/") {
+        IMAGE_TOKEN_ESTIMATE.max(length.div_ceil(VIDEO_BASE64_PER_TOKEN))
+    } else if t.starts_with("audio/") {
+        length.div_ceil(AUDIO_BASE64_PER_TOKEN)
     } else {
         0
     }
@@ -278,14 +299,14 @@ pub fn estimate_part(part: &ContentPart) -> u64 {
         ContentPart::Effort(_) => 0,
         ContentPart::Text(t) => token_estimate(&t.text),
         ContentPart::Reasoning(r) => token_estimate(&r.text),
-        ContentPart::Media(m) => estimate_media(&m.media.media_type()),
+        ContentPart::Media(m) => estimate_media(&m.media.media_type(), crate::prompt::media_bytes(&m.media)),
         ContentPart::ToolCall(c) => token_estimate(&format!("{}{}", c.name, json_encode(&c.input))),
         ContentPart::ToolResult(r) => match &r.result {
             ToolResultValue::Content(items) => items
                 .iter()
                 .map(|c| match c {
                     LlmToolContent::Text { text } => token_estimate(text),
-                    LlmToolContent::File { mime, .. } => estimate_media(mime),
+                    LlmToolContent::File { mime, uri, .. } => estimate_media(mime, uri.len()),
                 })
                 .sum(),
             ToolResultValue::Json(v) | ToolResultValue::Text(v) | ToolResultValue::Error(v) => match v {
@@ -398,6 +419,9 @@ pub struct PromptView<'a> {
     pub model: ModelRef,
     pub provider_metadata_key: String,
     pub input_modalities: &'a [String],
+    /// The model's provider and its route's API name, for the unsupported-media pass (2.4.6, #68388).
+    pub provider: &'a str,
+    pub api: Option<&'a str>,
     pub system: Vec<String>,
     pub tools: &'a [ToolEntry],
 }
@@ -408,8 +432,8 @@ pub fn estimate_prompt_view(view: &PromptView) -> (u64, u64) {
     let anchor = anchor_index.map(|i| &view.messages[i]);
     let slice = &view.messages[anchor_index.unwrap_or(0)..];
     let mut sent = crate::lower::to_llm_messages(slice, &view.model, Some(&view.provider_metadata_key));
-    crate::prompt::unsupported_parts(&mut sent, view.input_modalities, "");
-    crate::prompt::bound_images(&mut sent);
+    crate::prompt::unsupported_parts(&mut sent, view.input_modalities, view.provider, view.api);
+    crate::prompt::bound_media(&mut sent, None);
     // The anchor's usage covers its own output, but not its local tool results, which the provider never saw.
     let anchor_id = anchor.map(|a| a.id().to_string());
     let unmeasured: Vec<LlmMessage> = sent
@@ -760,6 +784,8 @@ pub fn estimate_prompt(loaded: &Loaded, tools: &[ToolEntry]) -> (u64, u64) {
         model: model.model_ref(),
         provider_metadata_key: metadata_key(model),
         input_modalities: &model.capabilities().input,
+        provider: &model.model.provider_id,
+        api: Some(model.language_model.route.api_name()),
         system: base_system(loaded, &names),
         tools,
     })
@@ -886,7 +912,7 @@ struct Prepared {
     /// The `session.http.*` middleware.
     http: Option<Arc<dyn HttpHook>>,
     /// A compaction hook supplied the summary itself, so no model call happens.
-    result: Option<String>,
+    result: Option<crate::plugin_request::CompactionResult>,
 }
 
 struct Run<'a> {
@@ -955,8 +981,8 @@ impl Run<'_> {
         );
         let key = metadata_key(model);
         let mut lowered = crate::lower::to_request_messages(messages, &model.model_ref(), Some(&key));
-        crate::prompt::unsupported_parts(&mut lowered, &model.capabilities().input, &model.model.provider_id);
-        crate::prompt::bound_images(&mut lowered);
+        crate::prompt::unsupported_parts(&mut lowered, &model.capabilities().input, &model.model.provider_id, Some(model.language_model.route.api_name()));
+        crate::prompt::bound_media(&mut lowered, crate::media_limit::bounds(&self.session_id, model).as_ref());
         req.messages = lowered;
         req.tool_choice = None;
         let max = crate::prompt::output_limit(
@@ -980,7 +1006,7 @@ impl Run<'_> {
         )
         .await
         .map_err(|e| Fail::Failure(SessionError::new("unknown", e.to_string())))?;
-        Ok(Prepared { request: req, http: shaped.http, result: shaped.result })
+        Ok(Prepared { request: req, http: shaped.http, result: shaped.compaction })
     }
 
     fn fit_output(&self, request: LLMRequest, size: Option<(u64, u64)>) -> LLMRequest {
@@ -1000,6 +1026,8 @@ impl Run<'_> {
             model,
             provider_metadata_key: metadata_key(self.model),
             input_modalities: &self.model.capabilities().input,
+            provider: &self.model.model.provider_id,
+            api: Some(self.model.language_model.route.api_name()),
             // Unused: there is a measured response.
             system: vec![],
             tools: &[],
@@ -1017,6 +1045,7 @@ impl Run<'_> {
                         None => return Err(failure("provider.error", &message)),
                         Some("context-overflow") => Some(FailureClassification::ContextOverflow),
                         Some("payload-too-large") => Some(FailureClassification::PayloadTooLarge),
+                        Some("media-limit") => Some(FailureClassification::MediaLimit),
                         Some(_) => None,
                     };
                     return Err(Fail::Ai(AIError::new(ErrorKind::InvalidRequest { parameter: None, classification }, message)));
@@ -1050,8 +1079,7 @@ impl Run<'_> {
                     FinishReason::ContentFilter => {
                         return Err(Fail::Failure(crate::publisher::content_filter_error(
                             "Compaction summary was blocked by the provider",
-                            reason.category.as_deref(),
-                            reason.explanation.as_deref(),
+                            reason.detail().as_deref(),
                         )));
                     }
                     _ => {}
@@ -1097,6 +1125,16 @@ impl Run<'_> {
         }
     }
 
+    /// `fromHook`: a request hook supplied the summary itself, so no model call happens. Its tokens are billed at
+    /// this model's prices, and its native window and metadata are kept (2.4.6).
+    fn supplied_result(&self, supplied: &crate::plugin_request::CompactionResult) -> Result<Res, Fail> {
+        if let Some(tokens) = supplied.tokens {
+            let cost = crate::usage::calculate_cost(&costs(self.model), &tokens, None);
+            self.spend(cost, tokens)?;
+        }
+        Ok(Res { text: supplied.summary.clone(), native: supplied.native.clone(), metadata: supplied.metadata.clone() })
+    }
+
     /// Sends the request as-is if it is estimated to fit `fit`, else `history` as-is if it fits `target`, and
     /// otherwise `history` as text aimed at `target` (see [`flatten_and_drop_oldest`]). Until the provider
     /// rejects something as too long, a request that cannot be made to fit is sent whole. A "too long" rejection
@@ -1118,8 +1156,8 @@ impl Run<'_> {
         history_is_prepared: bool,
         text: bool,
     ) -> Result<Res, Fail> {
-        if let Some(text) = &prepared.result {
-            return Ok(Res { text: text.clone(), native: None, metadata: None });
+        if let Some(supplied) = &prepared.result {
+            return self.supplied_result(supplied);
         }
         let messages = &self.loaded.messages;
         let model_ref = self.model.model_ref();
@@ -1164,7 +1202,9 @@ impl Run<'_> {
             };
             let error = crate::errors::from_ai(&cause);
             let too_large = cause.classification() == Some(FailureClassification::PayloadTooLarge);
-            if too_large && unchanged {
+            // 2.4.6 (#68824): a media-count rejection resends the conversation as text too.
+            let media_limit = cause.classification() == Some(FailureClassification::MediaLimit);
+            if (too_large || media_limit) && unchanged {
                 as_text = true;
                 continue;
             }
@@ -1201,7 +1241,11 @@ impl Run<'_> {
         // A background summary covers all of its messages; what follows them is kept when it is swapped in.
         let keep_id = if self.background.is_some() { None } else { split.keep_id };
         let previous = previous_compaction(messages).and_then(previous_summary);
-        let prompt = build_prompt(previous.is_some(), previous.is_some_and(|s| s.contains(LEGACY_HEADING)));
+        let prompt = build_prompt(
+            previous.is_some(),
+            previous.is_some_and(|s| s.contains(LEGACY_HEADING)),
+            oc_config::flag::enabled(&self.loaded.sel.location.entries, "compaction_jobs"),
+        );
         let prepared = self.prepare(messages, budget).await?;
         // Size the unchanged request with the number that decided to compact: the last response's count plus an
         // estimate of what came after it. Characters overstate a conversation whose old reasoning the provider drops.
@@ -1258,12 +1302,24 @@ impl Run<'_> {
                 })?;
                 Ok(CompactOutcome::Failed(error))
             }
-            Ok(res) => {
+            Ok(mut res) => {
+                // Read when the compaction lands, not when its summary was written: a background summary may
+                // predate them.
+                if oc_config::flag::enabled(&self.loaded.sel.location.entries, "compaction_jobs")
+                    && let Some(lists) = crate::compaction_lists::collect(&self.engine.app, &self.session_id)
+                {
+                    let mut metadata = lists;
+                    metadata.extend(res.metadata.take().unwrap_or_default());
+                    res.metadata = Some(metadata);
+                }
                 self.engine.app.bus.commit(vec![Durable1 {
                     event: SessionEvent::CompactionEnded {
                         session_id: self.session_id.clone(),
                         reason: self.trigger.reason(),
-                        model: Some(self.model.model_ref()),
+                        // A window replays only on the model it is stamped with. One a hook supplied for a summary
+                        // was not written by the compaction agent's model, so it belongs to the session's model
+                        // (2.4.6, #68836).
+                        model: Some(if res.native.is_some() { self.loaded.resolved.model_ref() } else { self.model.model_ref() }),
                         native: res.native,
                         text: res.text,
                         cost,
@@ -1582,7 +1638,7 @@ impl Engine {
 
 /// `recentUserMessages`: the newest whole, real user messages within `keep` tokens (no skills, no synthetic
 /// guidance), lowered for the model. Used by native trigger-mechanism compaction.
-pub fn recent_user_messages(messages: &[Message], model: &ModelRef, input_modalities: &[String], keep: u64) -> Vec<LlmMessage> {
+pub fn recent_user_messages(messages: &[Message], model: &ModelRef, input_modalities: &[String], provider: &str, api: Option<&str>, keep: u64) -> Vec<LlmMessage> {
     let users: Vec<Message> = messages
         .iter()
         .filter_map(|m| match m {
@@ -1597,8 +1653,8 @@ pub fn recent_user_messages(messages: &[Message], model: &ModelRef, input_modali
         })
         .collect();
     let mut sendable = crate::lower::to_llm_messages(&users, model, None);
-    crate::prompt::unsupported_parts(&mut sendable, input_modalities, "");
-    crate::prompt::bound_images(&mut sendable);
+    crate::prompt::unsupported_parts(&mut sendable, input_modalities, provider, api);
+    crate::prompt::bound_media(&mut sendable, None);
     let start = oldest_to_drop(&sendable, estimate_message, keep as i64);
     sendable.split_off(start)
 }

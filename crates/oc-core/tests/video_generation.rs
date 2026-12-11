@@ -9,7 +9,7 @@ use std::time::Duration;
 use axum::extract::{Path, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use oc_core::{app::App, generate::VideoInput, runner::Engine, session::CreateInput, video::VideoJob};
+use oc_core::{app::App, generate::VideoInput, runner::Engine, session::CreateInput, video::{Label, VideoJob}};
 use oc_schema::types::{LocationRef, ModelRef};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -140,8 +140,8 @@ async fn settled(videos: &Arc<oc_core::video::VideoGeneration>, id: &str) -> Vid
 async fn keeps_video_jobs_across_restarts_and_forgets_them_a_day_after_they_finish() {
     let h = harness().await;
     let first = h.engine.videos.clone();
-    let done = first.start(input("a cat"), None).await.unwrap();
-    let slow = first.start(input("a snail"), None).await.unwrap();
+    let done = first.start(input("a cat"), None, Label::default()).await.unwrap();
+    let slow = first.start(input("a snail"), None, Label::default()).await.unwrap();
     assert!(oc_core::video::valid_id(&done), "{done}");
     assert_eq!(h.provider.lock().bodies[0], json!({ "model": "director", "prompt": "a cat" }));
     h.provider.lock().status.insert("remote_1".into(), "done");
@@ -179,8 +179,8 @@ async fn keeps_video_jobs_across_restarts_and_forgets_them_a_day_after_they_fini
 async fn waits_for_a_job_to_finish_and_cancels_a_running_one() {
     let h = harness().await;
     let videos = h.engine.videos.clone();
-    let done = videos.start(input("a cat"), None).await.unwrap();
-    let slow = videos.start(input("a snail"), None).await.unwrap();
+    let done = videos.start(input("a cat"), None, Label::default()).await.unwrap();
+    let slow = videos.start(input("a snail"), None, Label::default()).await.unwrap();
     let waiting = {
         let videos = videos.clone();
         let id = done.clone();
@@ -197,7 +197,7 @@ async fn waits_for_a_job_to_finish_and_cancels_a_running_one() {
         VideoJob::Error { id: slow.clone(), reason: "cancelled".into(), error: "The video generation was cancelled".into() }
     );
     // A provider failure ends the job with its reason.
-    let failed = videos.start(input("a dog"), None).await.unwrap();
+    let failed = videos.start(input("a dog"), None, Label::default()).await.unwrap();
     h.provider.lock().status.insert("remote_3".into(), "failed");
     assert_eq!(
         settled(&videos, &failed).await,
@@ -217,7 +217,7 @@ async fn the_tracked_job_saves_the_video_and_notifies_the_session() {
         .create(CreateInput { location: Some(LocationRef { directory: h.project.display().to_string(), workspace_id: None }), ..Default::default() })
         .await
         .unwrap();
-    let id = h.engine.videos.start(input("the kite takes off"), Some(session.location.clone())).await.unwrap();
+    let id = h.engine.videos.start(input("the kite takes off"), Some(session.location.clone()), Label::default()).await.unwrap();
     let file = h.project.join("kite.mp4").display().to_string();
     h.engine.track_video(oc_tools::host::VideoTrack {
         session_id: session.id.clone(),
@@ -295,7 +295,7 @@ async fn waits_again_for_a_running_video_after_a_restart() {
     std::fs::create_dir_all(&gone_dir).unwrap();
     let gone = h.app.sessions.create(CreateInput { location: location(&gone_dir), ..Default::default() }).await.unwrap();
     std::fs::remove_dir_all(&gone_dir).unwrap();
-    let id = h.engine.videos.start(input("a kite"), Some(session.location.clone())).await.unwrap();
+    let id = h.engine.videos.start(input("a kite"), Some(session.location.clone()), Label::default()).await.unwrap();
     let file = h.project.join("running.mp4").display().to_string();
     let insert = |nid: &str, id: &str, session: &str, path: &str| {
         let recovery = json!({ "kind": "video", "sessionID": session, "path": path, "videoID": id });
@@ -341,4 +341,18 @@ async fn waits_again_for_a_running_video_after_a_restart() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(h.app.jobs.pending_background(), Vec::<Value>::new());
+}
+
+// 2.4.6 (#68428): a submission wakes the poll loop, so the first status read follows it at once rather than at the next
+// tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_job_is_checked_at_once() {
+    let h = harness().await;
+    let videos = h.engine.videos.clone();
+    // Far longer than the test runs: only the submission's wake can start a check.
+    videos.run_every(Duration::from_secs(3600));
+    h.provider.lock().status.insert("remote_1".into(), "done");
+    let id = videos.start(input("a cat"), None, Label::default()).await.unwrap();
+    let job = tokio::time::timeout(Duration::from_secs(60), videos.wait(&id)).await.unwrap().unwrap();
+    assert!(matches!(job, VideoJob::Completed { .. }), "{job:?}");
 }

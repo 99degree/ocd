@@ -37,7 +37,7 @@ impl Tool for ListMcpResources {
     }
 
     fn options(&self) -> ToolOptions {
-        ToolOptions::codemode("opencode")
+        ToolOptions { idempotent: true, ..ToolOptions::codemode("opencode") }
     }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
@@ -75,7 +75,7 @@ impl Tool for ReadMcpResource {
     }
 
     fn options(&self) -> ToolOptions {
-        ToolOptions::codemode("opencode")
+        ToolOptions { idempotent: true, ..ToolOptions::codemode("opencode") }
     }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
@@ -111,12 +111,13 @@ impl Tool for ReadMcpResource {
                 parts
                     .iter()
                     .filter_map(|part| {
-                        let mime = part.get("mimeType").and_then(Value::as_str)?;
+                        let mime = crate::mime::essence(part.get("mimeType").and_then(Value::as_str)?);
                         let blob = part.get("blob").and_then(Value::as_str)?;
-                        if part.get("type").and_then(Value::as_str) != Some("blob") || !crate::tools::read::MEDIA_MIMES.contains(&mime) {
+                        if part.get("type").and_then(Value::as_str) != Some("blob") || !crate::tools::read::MEDIA_MIMES.contains(&mime.as_str()) {
                             return None;
                         }
-                        Some(ToolContent::File { uri: format!("data:{mime};base64,{blob}"), mime: mime.to_string(), name: None })
+                        // The bare type (2.4.6, #69008), as tool file results send it.
+                        Some(ToolContent::File { uri: format!("data:{mime};base64,{blob}"), mime, name: None })
                     })
                     .collect()
             })

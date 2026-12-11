@@ -134,7 +134,6 @@ impl SharedCache {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, LoadError>> + Send + 'static,
     {
-        let time = Instant::now();
         let mut attempt = 0;
         let result = loop {
             match load().await {
@@ -149,9 +148,12 @@ impl SharedCache {
         if let Err(error) = &result {
             tracing::warn!(key, cause = %error, "failed to load shared value");
         }
+        // 2.4.5 (#68112): freshness is measured from when the load finishes, so a slow load's result is served for a
+        // whole interval after it is delivered.
+        let time = Instant::now();
         let mut entries = self.entries.lock();
         let entry = entries.get_mut(key)?;
-        entry.read = Instant::now();
+        entry.read = time;
         entry.loading = None;
         let keep = match (&result, &entry.last) {
             (Err(_), Some((Ok(previous), _))) => Ok(previous.clone()),
@@ -233,6 +235,36 @@ mod tests {
         assert_eq!(open("b", FOREVER, false, b.clone()).await, "b2");
     }
 
+    // shared-cache.test.ts "serves a slow load's result for a whole interval after delivering it" (2.4.5, #68112).
+    #[tokio::test(start_paused = true)]
+    async fn serves_a_slow_loads_result_for_a_whole_interval() {
+        let cache = Arc::new(SharedCache::default());
+        let loads = counter();
+        let get = || {
+            let (cache, loads) = (cache.clone(), loads.clone());
+            async move {
+                cache
+                    .get("slow", INTERVAL, false, move || {
+                        let loads = loads.clone();
+                        async move {
+                            if loads.fetch_add(1, Ordering::SeqCst) == 0 {
+                                tokio::time::sleep(Duration::from_secs(6 * 60)).await;
+                                return Ok::<_, LoadError>("v1".to_string());
+                            }
+                            Ok("v2".to_string())
+                        }
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        // The slow load finishes at 6 minutes; fresh until 16, so still fresh at 11.
+        assert_eq!(get().await, "v1");
+        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        assert_eq!(get().await, "v1");
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+    }
+
     // shared-cache.test.ts "retries transient failures, then keeps the last list or the failure until the next
     // interval".
     #[tokio::test(start_paused = true)]
@@ -299,6 +331,33 @@ mod tests {
         assert_eq!(idle.load(Ordering::SeqCst), 2);
         tokio::time::advance(Duration::from_secs(23 * 60 * 60)).await;
         assert_eq!(cache.get("daily", two_days, false, once("daily", daily.clone())).await.unwrap(), "daily");
+    }
+
+    // shared-cache.test.ts "serves a slow load's result for a whole interval after delivering it" (2.4.5, #68112).
+    #[tokio::test(start_paused = true)]
+    async fn serves_a_slow_loads_result_for_a_whole_interval_after_delivering_it() {
+        let cache = Arc::new(SharedCache::default());
+        let loads = counter();
+        let load = {
+            let loads = loads.clone();
+            move || {
+                let loads = loads.clone();
+                async move {
+                    if loads.fetch_add(1, Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_secs(6 * 60)).await;
+                        Ok::<_, LoadError>("v1".to_string())
+                    } else {
+                        Ok("v2".to_string())
+                    }
+                }
+            }
+        };
+        // The slow load finishes at 6 minutes; its value is delivered then.
+        assert_eq!(cache.get("slow", INTERVAL, false, load.clone()).await.unwrap(), "v1");
+        // Fresh for the interval measured from delivery: 11 minutes is within 10 of 6.
+        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        assert_eq!(cache.get("slow", INTERVAL, false, load).await.unwrap(), "v1");
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -116,7 +116,7 @@ impl RunningServer {
         }
         if let Some(task) = self.task.take() {
             let abort = task.abort_handle();
-            if tokio::time::timeout(Duration::from_secs(2), task).await.is_err() {
+            if tokio::time::timeout(shutdown_grace(), task).await.is_err() {
                 abort.abort();
             }
         }
@@ -128,6 +128,16 @@ impl RunningServer {
             let _ = task.await;
         }
     }
+}
+
+/// How long `shutdown` waits for in-flight requests: 2 s. Test-only: a debug build reads
+/// `OCD_TEST_SHUTDOWN_GRACE_MS`, so a test can tell a connection left open (which waits it out) from a slow machine.
+fn shutdown_grace() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("OCD_TEST_SHUTDOWN_GRACE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(2)
 }
 
 impl Drop for RunningServer {
@@ -244,11 +254,12 @@ async fn vary_accept_encoding(req: axum::extract::Request, next: axum::middlewar
     res
 }
 
-/// Build the full HTTP application (CORS → compression → cross-site check → web UI → gate → panic catch → API
-/// router).
+/// Build the full HTTP application (CORS → compression → cross-site check → web UI → gate → remote access → panic
+/// catch → API router).
 pub(crate) fn build_router(app: Arc<App>) -> Router {
     crate::router::api_router(app.clone())
         .layer(axum::middleware::from_fn(crate::error::catch_panic))
+        .layer(from_fn_with_state(app.clone(), crate::app::remote_access))
         .layer(from_fn_with_state(app.clone(), crate::app::gate))
         .layer(from_fn_with_state(app.clone(), crate::webui::web_ui))
         .layer(from_fn_with_state(app.clone(), crate::request_site::middleware))
@@ -348,9 +359,13 @@ pub async fn serve(backend: Arc<dyn Backend>, opts: ServerOptions) -> anyhow::Re
         app.set_status(Status::Ready);
     }
     let router = build_router(app.clone());
+    // Page traffic through a browser stream tunnel must never reach this server's own port.
+    app.backend.browser_tunnel_reserve_port(addr.port(), true);
+    let backend = app.backend.clone();
     let (tx, rx) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        let result = axum::serve(listener, router.into_make_service())
+        // The peer address decides whether a request comes from another machine (`RemoteAccess`).
+        let result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .with_graceful_shutdown(async {
                 let _ = rx.await;
             })
@@ -358,6 +373,7 @@ pub async fn serve(backend: Arc<dyn Backend>, opts: ServerOptions) -> anyhow::Re
         if let Err(e) = result {
             tracing::error!(error = %e, "http server failed");
         }
+        backend.browser_tunnel_reserve_port(addr.port(), false);
     });
     tracing::info!(%url, "server listening");
     Ok(RunningServer { url, addr, app, shutdown: Some(tx), task: Some(task) })

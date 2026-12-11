@@ -1,6 +1,7 @@
 //! Application state, event loop and data synchronization (`src/app.tsx`).
 
 pub mod busy;
+pub mod client_mcp;
 pub mod commands;
 pub mod config_watch;
 pub mod composer;
@@ -13,6 +14,7 @@ pub mod stats;
 pub mod input;
 pub mod migration;
 pub mod execute;
+pub mod find;
 pub mod highlights;
 pub mod images;
 pub mod integration;
@@ -279,6 +281,9 @@ pub struct App {
     pub dismissed_text: Option<String>,
     pub interrupt: u8,
     pub interrupt_at: Option<Instant>,
+    /// The permission request last shown (`promptedPermission`): it stays until answered, so a newer request can't
+    /// take its place under the cursor (2.4.3).
+    pub shown_permission: std::cell::RefCell<Option<String>>,
     /// Transcript wheel scrolling: acceleration and the fractional remainder.
     pub wheel: input::Wheel,
     pub placeholder: usize,
@@ -288,6 +293,9 @@ pub struct App {
     pub closed_tabs: Vec<String>,
     pub shell_output: HashMap<String, String>,
     pub drafts: HashMap<String, crate::state::PromptInfo>,
+    /// Prompts an undo or revert appended to a session's composer or draft, oldest first, with the byte offset they
+    /// went to, so a redo can take them back (`draft-stash.ts` `restored`, 2.4.5 #68098).
+    pub restored_prompts: HashMap<String, Vec<(crate::state::PromptInfo, usize)>>,
     /// The cursor the last frame showed: its DECSCUSR style and color (`None`: no text input owns it).
     pub cursor_look: Option<(u8, crate::theme::Rgba)>,
     /// Tab motion (`session-tabs.tsx`): per-tab pulses and tweens of the rail and the strip, and the last step.
@@ -320,6 +328,10 @@ pub struct App {
     pub epilogue: Option<String>,
     pub default_model: Option<ModelRef>,
     pub prompt_sent: bool,
+    /// `--prompt` waiting for the session that `--continue` or `--session --fork` opens (`args.takePrompt`).
+    pub startup_prompt: Option<String>,
+    /// `--prompt` to submit once its view is ready: the session it filled (`None`: Home) and the text.
+    pub startup_submit: Option<(Option<String>, String)>,
     pub theme_preview_initial: Option<String>,
     pub notified: HashSet<String>,
     pub focused: Option<bool>,
@@ -328,6 +340,8 @@ pub struct App {
     pub transcript_lines: usize,
     pub frame: u64,
     pub dirty: bool,
+    /// Another frame wanted by something laid out during a draw (`dirty` is cleared after each draw).
+    pub redraw: bool,
     pub suspend_requested: bool,
     pub editor_requested: bool,
     pub dialog_rect: Option<Rect>,
@@ -350,11 +364,20 @@ pub struct App {
     pub terminal_states: HashMap<String, terminal::TermState>,
     pub terminal_open: bool,
     pub terminals_available: bool,
+    /// Whether the latest terminal support check finished (`terminals.checked()`): false until the first connection
+    /// and while a reconnect's check runs.
+    pub terminal_check: tokio::sync::watch::Sender<bool>,
+    /// Input for terminals whose pane has not attached yet (TUI tools).
+    pub terminal_pending: HashMap<String, Vec<Vec<u8>>>,
+    /// The TUI tools' connection and the key it was opened for (`client-mcp` experiment).
+    pub client_mcp: Option<(String, client_mcp::Connection)>,
     pub right_focus: bool,
     pub pane_pref: Option<u16>,
     pub terminal_rect: Rect,
     pub composer: Option<composer::Composer>,
     pub subagents_active: bool,
+    /// Find in session's bar, while open (`session-find` experiment).
+    pub find: Option<find::FindState>,
     /// Incremental transcript render cache (see `tcache`).
     pub tcache: tcache::TranscriptCache,
     /// Sessions looked up because a message links them (each once).
@@ -388,6 +411,8 @@ pub struct App {
     pub session_search: session_list::SessionSearch,
     /// The Open dialog's own session list (`session.list` on open) and the session its filter names by exact ID.
     pub open_sessions: workspace::OpenSessions,
+    /// The command palette's session lookup by ID (2.4.5, #67779).
+    pub palette_session: workspace::PaletteSession,
     /// Project names by ID (`data.project`), from project listings.
     pub project_names: HashMap<String, String>,
     /// The plugin manager dialog's state.
@@ -449,8 +474,8 @@ impl App {
             tx,
             quit: false,
             start: Instant::now(),
-            history: History::load(state.join("prompt-history.jsonl")),
-            stash: Stash::load(state.join("prompt-stash.jsonl")),
+            history: History { server: crate::state::prompt_server(&opts.url), ..History::load(state.join("prompt-history.jsonl")) },
+            stash: Stash { server: crate::state::prompt_server(&opts.url), ..Stash::load(state.join("prompt-stash.jsonl")) },
             models: ModelPrefs::load(state.join("model.json")),
             pins: SessionPins::load(state.join("session.json")),
             keyed: KeyedStore::new(&state, &channel),
@@ -462,6 +487,7 @@ impl App {
             dismissed_text: None,
             interrupt: 0,
             interrupt_at: None,
+            shown_permission: Default::default(),
             wheel: Default::default(),
             placeholder: rand::random_range(0..3),
             permission_ui: None,
@@ -470,6 +496,7 @@ impl App {
             closed_tabs: Vec::new(),
             shell_output: HashMap::new(),
             drafts: HashMap::new(),
+            restored_prompts: HashMap::new(),
             pending_actions: Default::default(),
             media: Default::default(),
             gfx: crate::graphics::Graphics::new(crate::graphics::Caps::from_env(&|k| std::env::var(k).ok())),
@@ -490,6 +517,8 @@ impl App {
             epilogue: None,
             default_model: None,
             prompt_sent: false,
+            startup_prompt: None,
+            startup_submit: None,
             theme_preview_initial: None,
             notified: HashSet::new(),
             focused: None,
@@ -498,6 +527,7 @@ impl App {
             transcript_lines: 0,
             frame: 0,
             dirty: true,
+            redraw: false,
             update: Default::default(),
             suspend_requested: false,
             editor_requested: false,
@@ -519,11 +549,15 @@ impl App {
             terminal_states: HashMap::new(),
             terminal_open: true,
             terminals_available: false,
+            terminal_check: tokio::sync::watch::channel(false).0,
+            terminal_pending: HashMap::new(),
+            client_mcp: None,
             right_focus: false,
             pane_pref: None,
             terminal_rect: Rect::default(),
             composer: None,
             subagents_active: true,
+            find: None,
             tcache: tcache::TranscriptCache::default(),
             link_lookups: HashSet::new(),
             style_epoch: 0,
@@ -540,6 +574,7 @@ impl App {
             location: Default::default(),
             session_search: Default::default(),
             open_sessions: Default::default(),
+            palette_session: Default::default(),
             project_names: HashMap::new(),
             plugins: Default::default(),
             disabled_builtins: HashSet::new(),
@@ -550,8 +585,19 @@ impl App {
             config,
             opts,
         };
-        if let Some(p) = app.opts.prompt.clone() {
-            app.editor.insert(&p);
+        // `--prompt` fills one composer (2.4.3): the session `--session` or `--continue` opens, or else the first Home
+        // view. Either submits it once the view is ready; a later Home view neither refills nor submits it.
+        if let Some(p) = app.opts.prompt.clone().filter(|p| !p.is_empty()) {
+            let target = match &app.route {
+                Route::Session(id) => Some(id.clone()),
+                _ => None,
+            };
+            if target.is_none() && (app.opts.session.is_some() || app.opts.continue_last) {
+                app.startup_prompt = Some(p);
+            } else {
+                app.editor.insert(&p);
+                app.startup_submit = Some((target, p));
+            }
         }
         app.load_tabs();
         let layout = app.keyed.get("layout");
@@ -662,7 +708,9 @@ impl App {
                 .or_else(|| self.agent_current.clone()),
             None => self.agent_current.clone(),
         };
-        agents.iter().find(|a| Some(&a.id) == selected.as_ref()).cloned().or_else(|| agents.first().cloned())
+        // A command can switch the session to a hidden agent, which stays out of the list but is still in use (2.4.3).
+        let primary = self.all_agents().into_iter().filter(|a| a.mode != "subagent");
+        primary.into_iter().find(|a| Some(&a.id) == selected.as_ref()).or_else(|| agents.first().cloned())
     }
 
     /// `useNewDesigns()` (`experimental["new-designs"] !== false`).
@@ -816,6 +864,8 @@ impl App {
         self.editor = Editor::new();
         self.history.reset();
         self.autocomplete = None;
+        // Find belongs to the session view it was opened in.
+        self.find = None;
         self.permission_ui = None;
         self.form_ui = None;
         self.interrupt = 0;
@@ -1041,29 +1091,32 @@ impl App {
         let c = self.client.clone();
         let sid = id.to_string();
         let started = self.store.deletion_epoch;
-        self.spawn(async move { c.messages_refs(&sid, 100, None).await.map(|p| (sid, p)) }, move |app, r| {
+        // A re-read keeps the loaded history (2.4.3): older pages bridge a short gap, and kept messages that were
+        // still running are read again.
+        let history = self.store.history_snapshot(id);
+        self.spawn(async move { crate::store::reread::read_newest(&c, &sid, 100, &history).await.map(|r| (sid, r)) }, move |app, r| {
             let r = r.inspect_err(|e| {
                 app.evict_missing(e);
             });
-            if let Ok((sid, page)) = r
+            if let Ok((sid, read)) = r
                 && !app.store.deleted_since(&sid, started)
             {
-                let msgs: Vec<Message> = page.data.into_iter().filter_map(Message::from_value).collect();
-                app.store.apply_messages(&sid, msgs, page.cursor.next);
+                app.store.apply_read(&sid, read.fetched, read.refreshed, read.next);
                 app.dirty = true;
             }
         });
     }
 
     pub fn fetch_older(&mut self, id: &str) {
-        let Some(Some(cursor)) = self.store.message_cursor.get(id).cloned() else { return };
+        let Some(cursor) = self.store.take_older_cursor(id) else { return };
         let c = self.client.clone();
         let sid = id.to_string();
-        self.store.message_cursor.insert(sid.clone(), None);
-        self.spawn(async move { c.messages_refs(&sid, 100, Some(&cursor)).await.map(|p| (sid, p)) }, |app, r| {
+        let from = cursor.clone();
+        self.spawn(async move { c.messages_refs(&sid, 100, Some(&cursor)).await.map(|p| (sid, p)) }, move |app, r| {
             if let Ok((sid, page)) = r {
                 let msgs: Vec<Message> = page.data.into_iter().filter_map(Message::from_value).collect();
-                app.store.prepend_messages(&sid, msgs, page.cursor.next);
+                // A page whose transcript a newer read replaced no longer adjoins it (`loadMore`).
+                app.store.prepend_page(&sid, &from, msgs, page.cursor.next);
                 app.dirty = true;
             }
         });
@@ -1299,6 +1352,11 @@ impl App {
         let fx = self.store.apply(&ev);
         self.run_effects(fx);
         self.turn_event(&ev);
+        // A single escape arms the interrupt for the run it was pressed in: once that run stops, the next one
+        // starts unarmed (2.4.5, #68085).
+        if !self.running() {
+            self.disarm_interrupt();
+        }
         self.dirty = true;
         if was_connected {
             self.on_connected();
@@ -1347,7 +1405,9 @@ impl App {
                 }
             }
             "permission.asked" => {
-                if self.autoaccept {
+                // A request a policy marks `required` is never auto-accepted (2.4.5, #67687).
+                let required = ev.data.pointer("/metadata/required").and_then(|r| r.as_bool()) == Some(true);
+                if self.autoaccept && !required {
                     let sid = ev.session_id().unwrap_or("").to_string();
                     let rid = ev.str("id").unwrap_or("").to_string();
                     let c = self.client.clone();
@@ -1383,8 +1443,9 @@ impl App {
             }
             "session.execution.failed" => {
                 let msg = ev.data.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("Session failed").to_string();
-                // The free-limit and Go-limit notices in the transcript replace the toast and the notification.
-                let free_limit = matches!(ev.data.pointer("/error/type").and_then(|t| t.as_str()), Some("provider.free-limit" | "provider.go-limit"));
+                // The free-limit and Go notices in the transcript replace the toast and the notification.
+                let free_limit =
+                    matches!(ev.data.pointer("/error/type").and_then(|t| t.as_str()), Some("provider.free-limit" | "provider.go-limit" | "provider.go-access"));
                 if !free_limit {
                     crate::attention::notify(self, "error", &msg, None);
                     if ev.session_id().and_then(|s| self.store.session(s)).is_none_or(|s| s.parent_id.is_none()) {
@@ -1428,12 +1489,15 @@ impl App {
     fn on_connected(&mut self) {
         self.sync_location();
         self.goal_reconnected();
+        self.client_mcp_sync();
         let c = self.client.clone();
+        self.terminal_check.send_replace(false);
         self.spawn(async move { c.info().await }, |app, r| {
             app.terminals_available = match r {
                 Ok(info) => info.pointer("/capabilities/persistentPty") != Some(&Value::Bool(false)),
                 Err(_) => false,
             };
+            app.terminal_check.send_replace(true);
             if app.terminals_available {
                 if let Some(sid) = app.session_id().map(|s| s.to_string()) {
                     app.refresh_terminals(&sid);
@@ -1501,7 +1565,8 @@ impl App {
                     Ok(Some(s)) => {
                         let id = s.id.clone();
                         app.store.remember(s);
-                        app.navigate(Route::Session(id));
+                        app.navigate(Route::Session(id.clone()));
+                        app.seed_startup_prompt(&id);
                     }
                     Ok(None) => {}
                     Err(e) => app.toast_error(&e),
@@ -1512,17 +1577,52 @@ impl App {
             self.call(async move { c.session_fork(&id, None).await }, |app, s| {
                 let id = s.id.clone();
                 app.store.remember(s);
-                app.navigate(Route::Session(id));
+                app.navigate(Route::Session(id.clone()));
+                app.seed_startup_prompt(&id);
             });
         }
+    }
+
+    /// The session `--continue` or `--session --fork` opened takes the startup prompt.
+    fn seed_startup_prompt(&mut self, sid: &str) {
+        let Some(p) = self.startup_prompt.take() else { return };
+        if self.session_id() != Some(sid) {
+            return;
+        }
+        self.editor.set(&crate::state::PromptInfo { text: p.clone(), ..Default::default() });
+        self.startup_submit = Some((Some(sid.to_string()), p));
+    }
+
+    /// Submit the startup prompt once everything submit needs has loaded: the catalogs, an agent and a model, and
+    /// in a session its transcript. An edited prompt is not submitted.
+    fn startup_submit_tick(&mut self) {
+        let Some((target, text)) = self.startup_submit.clone() else { return };
+        if self.session_id().map(str::to_string) != target || self.editor.text != text || !self.prompt_active() {
+            return;
+        }
+        if self.loc().is_none_or(|l| l.models.is_none() || l.providers.is_none() || l.agents.is_none()) {
+            return;
+        }
+        if self.current_agent().is_none() || self.current_model().is_none() {
+            return;
+        }
+        if let Some(sid) = &target
+            && !self.store.loaded.contains(&format!("session.message:{sid}"))
+        {
+            return;
+        }
+        self.startup_submit = None;
+        self.submit("steer");
     }
 
     /// Periodic work: toasts, leader timeout, interrupt reset, shell polling.
     pub fn tick(&mut self) {
         self.frame += 1;
         self.watch_config();
+        self.client_mcp_sync();
         self.usage_tick();
         self.goal_tick();
+        self.startup_submit_tick();
         if let Some(t) = &self.toast
             && let Some(shown) = t.shown
             && shown.elapsed() >= Duration::from_millis(t.duration)
@@ -1540,6 +1640,9 @@ impl App {
             self.pending_keys.clear();
             self.pending_deadline = None;
             self.dirty = true;
+        }
+        if self.interrupt_at.is_some() && !self.running() {
+            self.disarm_interrupt();
         }
         if let Some(at) = self.interrupt_at
             && at.elapsed() >= Duration::from_millis(5000)
@@ -1693,6 +1796,14 @@ mod images_tests;
 #[cfg(test)]
 mod catchup241_tests;
 #[cfg(test)]
+mod catchup243_tests;
+#[cfg(test)]
+mod catchup245_tests;
+#[cfg(test)]
+mod catchup246_tests;
+#[cfg(test)]
 mod opentui094_tests;
 #[cfg(test)]
 mod new_designs_tests;
+#[cfg(test)]
+mod find_tests;

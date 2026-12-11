@@ -35,6 +35,12 @@ from collections import OrderedDict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+# String patterns the server checks that the document leaves out (`Schema.isPattern` with a full regular expression
+# exports no `pattern`): `Push.DeviceID` (2.4.3 schema/push.ts), a lowercase canonical UUID.
+UNEXPORTED_PATTERNS = {
+    "Push.DeviceID": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+}
+
 SPEC_PATH = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "assets", "openapi.json")
 OUT_PATH = sys.argv[2] if len(sys.argv) > 2 else os.path.join(HERE, "..", "src", "generated.rs")
 
@@ -104,6 +110,7 @@ ERROR_STATUS = {
     "UnsupportedModelError": 422, "ProviderRequestError": 502, "AutomationNotFoundError": 404,
     "PtyFeatureUnsupportedError": 501, "ArtifactNotFoundError": 404,
     "VideoNotFoundError": 404, "BlobNotFoundError": 404, "MachineNotFoundError": 404,
+    "SkillLoadError": 502, "PushDeviceNotFoundError": 404,
 }
 
 # Scope per operation (spec 06 §1.1 / §7). Operations with a `location` query parameter are L.
@@ -129,7 +136,9 @@ SCOPE_H = {"session.permission.list", "pty.connect", "experimental.artifacts.pro
 
 # Operations owned by the server itself (not part of the Backend trait).
 SERVER_OWNED = {"server.pair", "server.connect", "pty.connect.token",
-                "experimental.persistentPty.connectToken", "experimental.mcp.client.token"}
+                "experimental.persistentPty.connectToken", "experimental.mcp.client.token",
+                # Ticketed upgrade; tickets exist only with `browser_stream_tunnel`, which a release build leaves off.
+                "experimental.browser.tunnel"}
 
 # Operations whose handlers are hand-written (signature overridden below).
 SPECIAL = {
@@ -140,18 +149,36 @@ SPECIAL = {
     "fs.read": ("crate::backend::FsReadRequest", "crate::backend::FsFile"),
     "pty.connect": ("crate::backend::PtyAttachRequest", "crate::backend::PtyAttachment"),
     "experimental.media.get": ("MediaGetRequest", "crate::backend::MediaBlob"),
-    "experimental.blob.get": ("BlobGetRequest", "crate::backend::BlobFile"),
+    # 2.4.5: `get` answers JSON info; the bytes are at `/content`, and `create` streams its raw body into the store.
+    "experimental.blob.content": ("BlobContentRequest", "crate::backend::BlobContent"),
+    "experimental.blob.create": ("crate::backend::BlobCreateRequest", "BlobInfo"),
+    # A raw download; with the `machines` flag off (every release build) it answers 401/403 before any file.
+    "experimental.machine.file.read": ("MachineFileReadRequest", "crate::backend::FsFile"),
+    # The server signs the ticket: the backend checks the path and answers the plain URL.
+    "experimental.machine.file.ticket": ("MachineFileTicketRequest", "MachineFileTicket"),
+    # 2.4.5: the WebSocket where a machine's worker links; the server owns the socket, the backend the link.
+    "experimental.machine.link": ("crate::backend::MachineLinkRequest", "crate::backend::MachineLinkAttachment"),
     "experimental.persistentPty.connect": ("crate::backend::PersistentPtyAttachRequest",
                               "crate::backend::PersistentPtyAttachment"),
     "experimental.artifacts.view": ("crate::backend::ArtifactViewRequest", "crate::backend::ArtifactView"),
     "experimental.mcp.client": ("crate::backend::McpClientAttachRequest", "crate::backend::McpClientAttachment"),
+    "experimental.skill.file": ("crate::backend::SkillFileRequest", "crate::backend::SkillFile"),
     "rpc.call": None,      # generated normally, but defects map to RpcInternalError
     "server.info": None,   # generated normally, default impl builds from ctx.server
 }
 
 # Optional + nullable properties that must tell "absent" from `null` (`Option<Option<T>>`): a
-# persistent PTY `title` of `null` clears the user title, an absent one leaves it alone.
-DOUBLE_OPTION = {("PersistentPty.UpdateInput", "title")}
+# persistent PTY `title` of `null` clears the user title, an absent one leaves it alone; so do a config patch's
+# `shell` and `agents.title.model` (2.4.5).
+DOUBLE_OPTION = {
+    ("PersistentPty.UpdateInput", "title"),
+    ("Config.Patch", "shell"),
+    ("ConfigPatchAgentsTitle", "model"),
+}
+
+# Optional + nullable properties upstream's encoder writes as `null` when there is no value: a blob page's
+# `cursor.previous` and `cursor.next` (2.4.5) on an empty page.
+ALWAYS_NULL = {("BlobListResponseCursor", "previous"), ("BlobListResponseCursor", "next")}
 
 # Numeric / boolean query parameters (OpenAPI shows them as strings; upstream decodes
 # NumberFromString + checks). (op, name) -> (rust kind, min, max)
@@ -169,6 +196,7 @@ QUERY_NUMERIC = {
     ("shell.output", "cursor"): ("int", 0, None),
     ("shell.output", "limit"): ("int", 0, None),
     ("vcs.branch.list", "limit"): ("pos", None, None),
+    ("experimental.blob.list", "limit"): ("pos", None, None),
     ("vcs.diff", "context"): ("int", 0, None),
 }
 
@@ -359,7 +387,9 @@ class Gen:
                 return self.struct(ctx, schema), set()
             if isinstance(ap, dict):
                 inner, fl = self.rtype(ap, ctx + "Value")
-                assert "f64" not in fl
+                if "f64" in fl:
+                    # 2.4.6 `Artifact.Content.omitted`: `Record<string, number>`.
+                    return "indexmap::IndexMap<String, f64>", {"mapf64"}
                 return f"indexmap::IndexMap<String, {inner}>", set()
             return "JsonObject", set()
         if t is None and "properties" in schema:
@@ -532,6 +562,9 @@ class Gen:
                 attrs.append("default")
                 attrs.append('skip_serializing_if = "Option::is_none"')
                 attrs.append('deserialize_with = "crate::support::de_double_option"')
+            elif not is_req and (ctx, pname) in ALWAYS_NULL:
+                assert ty.startswith("Option<"), (ctx, pname, ty)
+                attrs.append("default")
             elif not is_req:
                 if not ty.startswith("Option<"):
                     ty = f"Option<{ty}>"
@@ -553,6 +586,13 @@ class Gen:
                     attrs.append('serialize_with = "crate::support::ser_vec_f64"')
                 elif ty == "Option<Vec<f64>>":
                     attrs.append('serialize_with = "crate::support::ser_opt_vec_f64"')
+            if "mapf64" in fl:
+                if ty == "indexmap::IndexMap<String, f64>":
+                    attrs.append('serialize_with = "crate::support::ser_map_f64"')
+                elif ty == "Option<indexmap::IndexMap<String, f64>>":
+                    attrs.append('serialize_with = "crate::support::ser_opt_map_f64"')
+                else:
+                    raise Exception(f"map f64 shape {ty} at {name}.{pname}")
             doc = pschema.get("description") if isinstance(pschema, dict) else None
             fields.append((fid, ty, attrs, doc))
         if flatten_extra:
@@ -768,6 +808,8 @@ for info in op_infos:
         if "$ref" in inner:
             resolved = SCHEMAS[ref_name(inner["$ref"])]
         pattern = resolved.get("pattern") if isinstance(resolved, dict) else None
+        if pattern is None and "$ref" in inner:
+            pattern = UNEXPORTED_PATTERNS.get(ref_name(inner["$ref"]))
         num = QUERY_NUMERIC.get((oid, name))
         if loc == "path":
             ty, _ = g.rtype(inner, P + pascal(name))
@@ -1061,6 +1103,29 @@ for oid, req_ty, resp_ty in [
     w("        let _ = (ctx, req);")
     w("        Ok(None)")
     w("    }")
+w("    /// Whether the `machines` flag is on in the server's base configuration (2.4.5 `machinesEnabled`): the auth gate")
+w("    /// lets a machine link upgrade past the password only then. Not an operation.")
+w("    async fn machines_enabled(&self) -> bool {")
+w("        false")
+w("    }")
+w("    /// Why managed policy turns off remote access, if it does (2.4.6 `RemoteAccess.make`): the denial message of the")
+w("    /// last `experimental.server.pair` statement matching `*` in the server's base configuration, with")
+w("    /// `: remote access is turned off`. Not an operation.")
+w("    async fn remote_access_denied(&self) -> Option<String> {")
+w("        None")
+w("    }")
+# `experimental.browser.tunnel` is server-owned (origin, upgrade and header checks), but its tickets come from the
+# engine's browser plugin, which only issues them with `browser_stream_tunnel` on (never in a release build).
+w("    /// `experimental.browser.tunnel`: consumes a single-use ticket bound to the request's location, session,")
+w("    /// connection and protocol; `None` refuses the upgrade (403).")
+w("    async fn browser_tunnel_consume(&self, ctx: &RequestContext, req: crate::backend::BrowserTunnelRequest) -> Option<crate::backend::BrowserTunnelUpgrade> {")
+w("        let _ = (ctx, req);")
+w("        None")
+w("    }")
+w("    /// The server's bound port, kept from browser tunnel targets while it listens.")
+w("    fn browser_tunnel_reserve_port(&self, port: u16, reserved: bool) {")
+w("        let _ = (port, reserved);")
+w("    }")
 w("}")
 w("")
 

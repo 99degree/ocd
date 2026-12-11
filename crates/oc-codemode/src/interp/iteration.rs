@@ -38,6 +38,42 @@ pub trait Cursor {
     fn teardown(&self) -> Box<dyn std::any::Any> {
         Box::new(())
     }
+    /// The `@@toStringTag` of an iterator object around it: what it walks (`Array Iterator`, psychoscript 0.7.0), or
+    /// `Iterator` for a helper.
+    fn tag(&self) -> &'static str {
+        "Iterator"
+    }
+    /// Where it stands, for a session snapshot; `None` when it cannot be carried over (a helper or a generator).
+    fn saved(&self) -> Option<SavedCursor> {
+        None
+    }
+}
+
+/// A plain cursor's state (session snapshots).
+pub enum SavedCursor {
+    Array { target: Option<Obj>, index: usize, mode: Mode },
+    Map { target: Option<Obj>, index: usize, mode: Mode, tag: &'static str },
+    List { items: Vec<Value>, tag: &'static str },
+}
+
+/// A cursor made again from its saved state.
+pub fn restore_cursor(rt: &Rt, saved: SavedCursor) -> Rc<dyn Cursor> {
+    match saved {
+        SavedCursor::Array { target, index, mode } => Rc::new(ArrayCursor {
+            array: RefCell::new(target),
+            index: Cell::new(index),
+            mode,
+            array_proto: rt.builtins.array.clone(),
+        }),
+        SavedCursor::Map { target, index, mode, tag } => Rc::new(MapCursor {
+            target: RefCell::new(target),
+            tag,
+            index: Cell::new(index),
+            mode,
+            array_proto: rt.builtins.array.clone(),
+        }),
+        SavedCursor::List { items, tag } => ListCursor::tagged(items, tag),
+    }
 }
 
 pub type CursorRef = Rc<dyn Cursor>;
@@ -74,6 +110,9 @@ impl ArrayCursor {
 }
 
 impl Cursor for ArrayCursor {
+    fn tag(&self) -> &'static str {
+        "Array Iterator"
+    }
     fn next(&self) -> LocalBoxFuture<'static, JsResult<Step>> {
         let Some(array) = self.array.borrow().clone() else { return ready(Ok(Step::done())) };
         let i = self.index.get();
@@ -103,11 +142,15 @@ impl Cursor for ArrayCursor {
     fn teardown(&self) -> Box<dyn std::any::Any> {
         Box::new(self.array.borrow_mut().take())
     }
+    fn saved(&self) -> Option<SavedCursor> {
+        Some(SavedCursor::Array { target: self.array.borrow().clone(), index: self.index.get(), mode: self.mode })
+    }
 }
 
 /// A live Map/Set iterator over insertion order (tombstones keep the position stable).
 pub struct MapCursor {
     target: RefCell<Option<Obj>>,
+    tag: &'static str,
     index: Cell<usize>,
     mode: Mode,
     array_proto: Obj,
@@ -115,7 +158,9 @@ pub struct MapCursor {
 
 impl MapCursor {
     pub fn new(rt: &Rt, target: Obj, mode: Mode) -> Rc<dyn Cursor> {
+        let tag = if matches!(target.kind(), ObjKind::Set(_)) { "Set Iterator" } else { "Map Iterator" };
         Rc::new(MapCursor {
+            tag,
             target: RefCell::new(Some(target)),
             index: Cell::new(0),
             mode,
@@ -168,16 +213,28 @@ impl Cursor for MapCursor {
     fn teardown(&self) -> Box<dyn std::any::Any> {
         Box::new(self.target.borrow_mut().take())
     }
+    fn tag(&self) -> &'static str {
+        self.tag
+    }
+    fn saved(&self) -> Option<SavedCursor> {
+        let target = self.target.borrow().clone();
+        Some(SavedCursor::Map { target, index: self.index.get(), mode: self.mode, tag: self.tag })
+    }
 }
 
 /// A cursor over a fixed list (string code points, `arguments`, snapshots).
 pub struct ListCursor {
     items: RefCell<std::collections::VecDeque<Value>>,
+    tag: &'static str,
 }
 
 impl ListCursor {
     pub fn new(items: Vec<Value>) -> Rc<dyn Cursor> {
-        Rc::new(ListCursor { items: RefCell::new(items.into()) })
+        Self::tagged(items, "Iterator")
+    }
+    /// A list cursor whose iterator object reports `tag`.
+    pub fn tagged(items: Vec<Value>, tag: &'static str) -> Rc<dyn Cursor> {
+        Rc::new(ListCursor { items: RefCell::new(items.into()), tag })
     }
 }
 
@@ -194,6 +251,12 @@ impl Cursor for ListCursor {
     }
     fn teardown(&self) -> Box<dyn std::any::Any> {
         Box::new(std::mem::take(&mut *self.items.borrow_mut()))
+    }
+    fn tag(&self) -> &'static str {
+        self.tag
+    }
+    fn saved(&self) -> Option<SavedCursor> {
+        Some(SavedCursor::List { items: self.items.borrow().iter().cloned().collect(), tag: self.tag })
     }
 }
 

@@ -132,7 +132,7 @@ pub const BUILTIN_PACKAGES: &[&str] = &[
 ];
 
 /// Every `@opencode/ai/providers/*` entrypoint upstream's Core bundles (`Provider.builtinPackages`),
-/// including the image, decision and video entrypoints. The models.dev catalog keeps
+/// including the image, decision, video and embedding entrypoints. The models.dev catalog keeps
 /// models whose API names one of these (`loadable`); a chat model whose package is missing from
 /// [`BUILTIN_PACKAGES`] fails to load.
 pub const CATALOG_PACKAGES: &[&str] = &[
@@ -141,6 +141,7 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/alibaba/messages",
     "@opencode/ai/providers/alibaba/responses",
     "@opencode/ai/providers/alibaba/images",
+    "@opencode/ai/providers/alibaba/embeddings",
     "@opencode/ai/providers/amazon-bedrock",
     "@opencode/ai/providers/amazon-bedrock/mantle",
     "@opencode/ai/providers/amazon-bedrock/mantle/chat",
@@ -153,6 +154,7 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/azure/responses",
     "@opencode/ai/providers/azure/images",
     "@opencode/ai/providers/azure/messages",
+    "@opencode/ai/providers/azure/embeddings",
     "@opencode/ai/providers/baseten",
     "@opencode/ai/providers/baseten/decisions",
     "@opencode/ai/providers/byteplus/videos",
@@ -164,18 +166,23 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/cloudflare-workers-ai/images",
     "@opencode/ai/providers/cohere",
     "@opencode/ai/providers/cohere/chat",
+    "@opencode/ai/providers/cohere/embeddings",
     "@opencode/ai/providers/deepinfra",
+    "@opencode/ai/providers/deepinfra/embeddings",
     "@opencode/ai/providers/deepseek",
     "@opencode/ai/providers/digitalocean",
     "@opencode/ai/providers/digitalocean/decisions",
     "@opencode/ai/providers/digitalocean/images",
     "@opencode/ai/providers/digitalocean/responses",
+    "@opencode/ai/providers/digitalocean/embeddings",
     "@opencode/ai/providers/fireworks",
+    "@opencode/ai/providers/fireworks/embeddings",
     "@opencode/ai/providers/google",
     "@opencode/ai/providers/google/decisions",
     "@opencode/ai/providers/google/interactions",
     "@opencode/ai/providers/google/images",
     "@opencode/ai/providers/google/videos",
+    "@opencode/ai/providers/google/embeddings",
     "@opencode/ai/providers/google-vertex",
     "@opencode/ai/providers/google-vertex/chat",
     "@opencode/ai/providers/google-vertex/gemini",
@@ -184,6 +191,7 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/google-vertex/mistral",
     "@opencode/ai/providers/google-vertex/responses",
     "@opencode/ai/providers/google-vertex/images",
+    "@opencode/ai/providers/google-vertex/embeddings",
     "@opencode/ai/providers/google-vertex-messages",
     "@opencode/ai/providers/groq",
     "@opencode/ai/providers/meta",
@@ -206,10 +214,12 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/openai/chat",
     "@opencode/ai/providers/openai/responses",
     "@opencode/ai/providers/openai/images",
+    "@opencode/ai/providers/openai/embeddings",
     "@opencode/ai/providers/openai-compatible",
     "@opencode/ai/providers/openai-compatible/responses",
     "@opencode/ai/providers/openai-compatible/images",
     "@opencode/ai/providers/openai-compatible/decisions",
+    "@opencode/ai/providers/openai-compatible/embeddings",
     "@opencode/ai/providers/openai-compatible-responses",
     "@opencode/ai/providers/opencode/decisions",
     "@opencode/ai/providers/openrouter",
@@ -217,6 +227,7 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/openrouter/images",
     "@opencode/ai/providers/openrouter/responses",
     "@opencode/ai/providers/openrouter/videos",
+    "@opencode/ai/providers/openrouter/embeddings",
     "@opencode/ai/providers/togetherai",
     "@opencode/ai/providers/typesafe-ai/decisions",
     "@opencode/ai/providers/venice",
@@ -228,6 +239,7 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/vercel-ai-gateway/responses",
     "@opencode/ai/providers/vercel-ai-gateway/decisions",
     "@opencode/ai/providers/vercel-ai-gateway/images",
+    "@opencode/ai/providers/vercel-ai-gateway/embeddings",
     "@opencode/ai/providers/xai",
     "@opencode/ai/providers/xai/images",
     "@opencode/ai/providers/xai/videos",
@@ -489,34 +501,11 @@ pub struct ModelInfo {
     pub body: Option<Object>,
     pub capabilities: Capabilities,
     pub variants: Vec<Variant>,
-    /// Experimental: may change without compatibility guarantees (`Model.Info.experimental`, 2.4.1).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub experimental: Option<ModelExperimental>,
     pub time: ModelTime,
     pub cost: Vec<Cost>,
     pub status: ModelStatus,
     pub enabled: bool,
     pub limit: Limit,
-}
-
-/// `Model.Info.experimental`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelExperimental {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub speed: Option<ModelSpeed>,
-}
-
-/// `Model.Speed`: set on a model that is another model served faster or slower, such as "gpt-5.5-fast" for
-/// "gpt-5.5". Clients offer it as a speed of that model instead of listing it. Only the opt-in `model_speeds` flag
-/// lists such models.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ModelSpeed {
-    /// The same provider's model at its standard speed.
-    pub base: String,
-    /// The speed's name, such as "fast" or "flex".
-    pub id: String,
-    /// Whether it is faster than the standard speed. A slower speed trades latency for a lower price.
-    pub faster: bool,
 }
 
 impl ModelInfo {
@@ -537,7 +526,6 @@ impl ModelInfo {
             body: None,
             capabilities: Capabilities::default(),
             variants: vec![],
-            experimental: None,
             time: ModelTime { released: 0.0 },
             cost: vec![],
             status: ModelStatus::Active,
@@ -595,8 +583,10 @@ pub fn catalog_compatibility(input: &Compatibility) -> Compatibility {
         supports_prompt_cache_key: input.supports_prompt_cache_key,
         stream_usage: input.stream_usage,
         cache_format: input.cache_format.clone(),
+        require_signature: input.require_signature,
         supports_thinking_block_binding: input.supports_thinking_block_binding,
         supports_effort_updates: input.supports_effort_updates,
+        supports_system_updates: input.supports_system_updates,
         media_input: input.media_input.clone(),
         ..Default::default()
     }
@@ -604,7 +594,12 @@ pub fn catalog_compatibility(input: &Compatibility) -> Compatibility {
 
 /// `Provider.Compatibility`: the model compatibility without the model-version features.
 pub fn provider_compatibility(input: &Compatibility) -> Compatibility {
-    Compatibility { supports_thinking_block_binding: None, supports_effort_updates: None, ..catalog_compatibility(input) }
+    Compatibility {
+        supports_thinking_block_binding: None,
+        supports_effort_updates: None,
+        supports_system_updates: None,
+        ..catalog_compatibility(input)
+    }
 }
 
 /// Decode a catalog `Model.Compatibility` JSON object (unknown keys dropped, invalid → `None`).
@@ -721,11 +716,20 @@ pub fn timeout(value: Option<&Value>) -> Option<HttpTimeout> {
     value.and_then(HttpTimeout::from_value)
 }
 
-/// `Provider.timeouts`: `{timeout?, headerTimeout ?? 300000, chunkTimeout ?? 900000}`.
-pub fn timeouts(settings: &Object) -> HttpOptions {
+/// `Provider.LONG_HEADER_TIMEOUT_MS` (2.4.5, #67243): replaces [`DEFAULT_TIMEOUT_MS`] for model families that can send
+/// no response headers for minutes: Gemini while it thinks before a large tool call, and DeepSeek while a request
+/// waits in its queue.
+pub const LONG_HEADER_TIMEOUT_MS: f64 = 600_000.0;
+const LONG_HEADER_FAMILIES: &[&str] = &["gemini", "deepseek"];
+
+/// `Provider.timeouts(settings, family)`: `{timeout?, headerTimeout ?? 300000, chunkTimeout ?? 900000}`. The model's
+/// catalog `family` (`gemini-pro`, `deepseek-flash`, ...) picks the `headerTimeout` default.
+pub fn timeouts(settings: &Object, family: Option<&str>) -> HttpOptions {
+    let long = family.is_some_and(|f| LONG_HEADER_FAMILIES.iter().any(|prefix| f.starts_with(prefix)));
+    let header_default = if long { LONG_HEADER_TIMEOUT_MS } else { DEFAULT_TIMEOUT_MS };
     HttpOptions {
         timeout: timeout(settings.get("timeout")),
-        header_timeout: Some(timeout(settings.get("headerTimeout")).unwrap_or(HttpTimeout::Millis(DEFAULT_TIMEOUT_MS))),
+        header_timeout: Some(timeout(settings.get("headerTimeout")).unwrap_or(HttpTimeout::Millis(header_default))),
         chunk_timeout: Some(timeout(settings.get("chunkTimeout")).unwrap_or(HttpTimeout::Millis(DEFAULT_CHUNK_TIMEOUT_MS))),
         ..Default::default()
     }

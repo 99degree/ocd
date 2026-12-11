@@ -15,8 +15,9 @@ use crate::ui::text::{SLine, Seg, Wrap, fg, seg, wrap};
 use crate::util::locale;
 use serde_json::{Map, Value, json};
 
-/// `INTEGRATION_PRIORITY`: the "Popular" integrations, in this order.
-const PRIORITY: [&str; 6] = ["opencode", "opencode-go", "openai", "github-copilot", "anthropic", "google"];
+/// `INTEGRATION_PRIORITY`: the "Popular" integrations, in this order. `google-ai-plan` (2.4.5) comes from a local-only
+/// flag, so a release build never lists it.
+const PRIORITY: [&str; 8] = ["opencode", "opencode-go", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google"];
 /// Device-flow codes such as "R283-GOUEO"; when present they are copied instead of the URL.
 const OAUTH_CODE: &str = r"[A-Z0-9]{4}-[A-Z0-9]{4,5}";
 const PURPOSE: &str = "integration";
@@ -405,7 +406,9 @@ impl App {
                 };
                 let connections = arr(&i, "connections");
                 let status = connections.first().and_then(status_of).is_some();
-                let mut o = Opt::new(s(&i, "name"), id).cat(category);
+                let mut o = Opt::new(s(&i, "name"), id.clone()).cat(category);
+                // Matches the ID too, so "google" finds the Google integration that shows as "Gemini API key" (2.4.5).
+                o.search_text = Some(id);
                 if methods.is_empty() {
                     o.description = Some("Environment only".into());
                 }
@@ -1230,8 +1233,12 @@ impl App {
                 loc.providers = Some(p);
                 app.toast(Toast::new("success", format!("Connected {}", s(&integration, "name"))));
                 if ctx.then_models {
-                    let provider = app.integration_provider(&ctx.dir, s(&integration, "id"));
-                    app.open_model_dialog(provider);
+                    // One integration can serve several providers, so the picker lists all of them (2.4.3).
+                    let id = s(&integration, "id");
+                    let serves = app.store.locations.get(&ctx.dir).and_then(|l| l.providers.as_ref()).is_some_and(|list| {
+                        list.iter().any(|p| p.integration_id.as_deref() == Some(id) || p.id == id)
+                    });
+                    app.open_model_dialog(serves.then(|| id.to_string()));
                 } else if let Some(server) = &ctx.mcp_server {
                     app.dialogs.clear();
                     app.open_mcp_dialog_at(Some(server));
@@ -1242,14 +1249,6 @@ impl App {
                 app.dirty = true;
             },
         );
-    }
-
-    /// `providerID`: the integration's provider with a usable model, else its first provider.
-    fn integration_provider(&self, dir: &str, integration: &str) -> Option<String> {
-        let loc = self.store.locations.get(dir)?;
-        let models = loc.models.clone().unwrap_or_default();
-        let matches: Vec<_> = loc.providers.clone().unwrap_or_default().into_iter().filter(|p| p.integration_id.as_deref() == Some(integration) || p.id == integration).collect();
-        matches.iter().find(|p| models.iter().any(|m| m.provider_id == p.id && m.status != "deprecated")).or(matches.first()).map(|p| p.id.clone())
     }
 
     // ---- dialog outcomes ---------------------------------------------------------------------

@@ -23,7 +23,7 @@ use futures::StreamExt;
 
 // 1. Build the catalog once (and again whenever config, credentials or models.dev change).
 let models_dev = std::sync::Arc::new(ModelsDev::with_reqwest(
-    ModelsDevOptions::from_env(oc_ai::credentials::user_agent("latest", "2.4.1", "opencode")),
+    ModelsDevOptions::from_env(oc_ai::credentials::user_agent("latest", "2.4.5", "opencode")),
     cache,                        // Arc<dyn CatalogCache> backed by the SQLite `kv` table
 ));
 let snapshots = models_dev.get().await?;               // file → KV cache → embedded snapshot → network
@@ -74,7 +74,7 @@ Per-call options are `StreamOptions { http, web_socket }` (`Client::stream_opts`
 | `retry` | Session retry schedule and decision (`RetryPolicy`), the retry outcome (same or fresh assistant message; 2.3.0 dropped the continuation prompt), `session_error_type`/`session_error`, ChatGPT token-sharing non-retry codes. |
 | `image` | Image generation (`image.ts`, `media-model.ts`): `ImageModel` (id, provider, route = protocol × endpoint × auth × deployment headers, `http`, default `provider_options`), `ImageRequest` (prompt, input `images`, `n`, `aspect`, `resolution`), `generate` (the inline call: unsupported-field rejection, HTTP/option merging, body, send, decode) and `materialize` (URL results downloaded, type sniffed). Protocols: `openai` (`openai-images`: pixel sizes per model family, multipart edits / JSON edits / OpenRouter `input_references`, masks, document decoding), `google`, `xai`, `zai`, `alibaba`, `minimax`, `meta`, `cloudflare` (Workers AI Run, JSON or FLUX.2 multipart, raw image answers); `sizing` (`image-sizing.ts`: `fit`, `nearest`, `exact`) and `input` (`media-input.ts`). |
 | `decision` | Decisions (`decision.ts`, `decision-client.ts`, `route/decision.ts`): `DecisionModel`, `DecisionRoute` (`with_provider/base_url/auth/headers/http`), `DecisionRequest` (parts, questions in the request schema's shape), `generate` (URL media downloaded for inline-only hosts, answers checked against the questions). Protocols: `openai` (`openai-decisions`), `system_one` (System One with `assets` / `state` / `root` / Baseten `state.messages` media placement, and Cloudflare's `/ai/run` envelope; 2.3.0: `refusal` answers, PDFs as `file` parts and OpenRouter audio format names in the `state`), `google` (2.3.0 `google-decisions`: content blocks with `mediaResolution`, URL and Files API media by URI, System One questions with `true_description`/`false_description`). |
-| `video` | Video generation (`video.ts`, `video-client.ts`, queued `route/media.ts`, 2.4.1): `VideoModel`, `VideoRequest` (prompt, `start`/`end` frames, `references`, `duration`, `aspect`, `resolution`, `sound`), `start` (submit, never retried), `status`, `result` and `cancel` by the provider's job ID (GET reads retry transient failures like `READ_RETRY`: exponential from 1 s, jittered, capped at 30 s, raised to `retry-after`, at most 8 retries), `open` (a video's bytes as a stream, with the download credentials a result URL on the provider's own host needs). Protocols: `xai` (`/videos/generations`, edits and extensions), `minimax` (H3 on `/v2`, Hailuo on `/v1` with its file lookup), `openrouter`, `seedance` (BytePlus and Volcengine Ark), `google` (Interactions in the background). |
+| `video` | Video generation (`video.ts`, `video-client.ts`, queued `route/media.ts`, 2.4.1): `VideoModel`, `VideoRequest` (prompt, `start`/`end` frames, `references`, `duration`, `aspect`, `resolution`, `sound`), `start` (submit, never retried), `status`, `result` and `cancel` by the provider's job ID (GET reads retry transient failures like `READ_RETRY`: exponential from 1 s, jittered, capped at 30 s, raised to `retry-after`, at most 8 retries), `open` (a video's bytes as a stream, with the download credentials a result URL on the provider's own host needs). Protocols: `xai` (`/videos/generations`, edits and extensions), `minimax` (every model on `/v2`; 2.4.5 dropped the Hailuo `/v1` API), `openrouter`, `seedance` (BytePlus and Volcengine Ark), `google` (Interactions in the background). |
 | `modalities` | TODO list of the media protocols that are not ported (speech, transcription, image streaming). |
 | `testing` | Recorded-cassette loader and offline stream decoding helpers, used by the tests. |
 
@@ -132,10 +132,13 @@ Endpoints)` lets tests point the fixed Google URLs at local servers.
 
 ## Traits that core implements
 
-- `catalog::CatalogCache`: `get`/`set`/`remove` of the models.dev KV values: the body row `{updatedAt, digest, body}`
-  under `models-dev:v2:catalog` (or `models-dev:v2:catalog:<hash>` for a non-default source) and the check row
-  `{updatedAt, digest?, etag?}` under `<key>:meta`. The unversioned v1 rows (`models-dev:catalog[:<hash>][:meta]`)
-  are removed before the service is first used, as 2.2 does at startup. `MemoryCache` is provided.
+- `catalog::CatalogCache`: `get`/`set`/`remove` of the models.dev KV values (2.4.6, #68631): the catalog row
+  `{updatedAt, digest, version, base, dateCosts}` under `models-dev:v5:catalog` (or `models-dev:v5:catalog:<hash>` for
+  a non-default source), `base` the base64 of the gzipped normalized snapshots, and the check row
+  `{updatedAt, version, digest?, etag?}` under `<key>:meta`. A row or check row written by another version
+  (`ModelsDevOptions::version`) is evicted or ignored, as is a row that doesn't decode, gunzip or hold snapshots. The
+  rows of earlier formats (the unversioned v1 key, v2, v3 and v4) are removed before the service is first used, as
+  upstream does at startup. `MemoryCache` is provided.
 - `credentials::CredentialStore`: rows of `Credential { id, integration_id, label, value: CredentialValue, active }`
   in the `credential` table. The ordering and selection rules are exported as pure functions (`store::selected`,
   `store::list_order`, `store::plan_create`, `store::unique_label`).
@@ -146,7 +149,8 @@ Endpoints)` lets tests point the fixed Google URLs at local servers.
   core builds from the `session.http.request` / `session.http.response` plugin hooks). Pass it to
   `Client::stream_with` / `generate_with`. The request hook sees a `WireRequest` (prepared headers incl.
   `content-length`, body); the response hook a `WireResponse` (status, empty status text, headers, body read in
-  full, only when `wants_response()`), and the status check runs on its result.
+  full, only when `wants_response()`), and the status check runs on its result. `request_or_answer` (2.4.5) may also
+  return a `WireResponse` that answers the request: nothing is sent, and the response hook still sees it.
 - Every request carries Effect's trace propagation headers (`b3`, `traceparent`) from `oc_util::trace`, set after
   the `HttpHook` request hook: the caller's trace (each session drain is a root of its own and its forked work
   inherits it; outside one, the process trace), a fresh span, and a fresh parent span unless the caller groups
@@ -240,16 +244,21 @@ The connector replays what upstream's `WebSocketConstructor` layer and Bun 1.4.4
 
 ## models.dev catalog (2.2)
 
-`catalog::models_dev` reads models.dev's v2 API (`<source>/experimental/v2.0/api.json?type=chat,decision,image`,
-bundled as `assets/models-dev/snapshot.txt`): providers without `npm`, models with a `type`, MIME modalities, a
+`catalog::models_dev` reads models.dev's v2 API (`<source>/experimental/v2.0/api.json?type=chat,decision,image`):
+providers without `npm`, models with a `type`, MIME modalities, a
 `capabilities.reasoning` object and an ordered `api` map. Each model is decoded on its own (a failure is skipped and
 logged), routed to its first API with a loadable package (`CATALOG_PACKAGES`, upstream's full builtin set including
 the image and decision entrypoints, for catalog listings only), priced from per-token text prices with context
 overrides as tiers and service-tier multipliers for modes. The provider package and base URL are the most common ones
 of its models. v1 catalogs (`OPENCODE_MODELS_PATH`, or a custom `OPENCODE_MODELS_URL` mirror that answers 404 for the
 v2 path) are converted first (`models_dev_v1`). Refreshes revalidate with the stored `ETag` and treat a 304 or an
-identical digest as unchanged. `tests/catalog_models_dev_upstream.rs` compares the normalization of the bundled
-snapshot, the v1 fixture and edge cases with upstream's own `decodeSnapshot` (run with Bun on the 2.2.2 checkout).
+identical digest as unchanged; a refreshed catalog is normalized once, cached gzipped and handed to the next read.
+The catalog a fresh install boots from is `assets/models-dev/compiled.json`, the compiled snapshot the 2.4.6 release
+binary embeds (#67369: the catalog its build fetched, normalized and gzipped, with the dated prices applied for the
+current UTC day); `assets/models-dev/snapshot.txt`, 2.4.6's raw catalog (#68583), stays as the normalization tests'
+input. `tests/catalog_models_dev_upstream.rs` compares the normalization of that snapshot, the v1 fixture and edge
+cases with upstream's own `decodeSnapshot` and `decodeSnapshotForCompile`, and the decoding of the compiled catalog
+with its `decodeCompiledSnapshot` (run with Bun on the 2.4.6 checkout).
 
 `catalog::transforms::ProviderTransforms` holds the provider transforms of the Amazon Bedrock (ambient AWS
 configuration enables the provider; `region` and `endpoint`), Google Vertex (project, location, `${GOOGLE_VERTEX_*}`

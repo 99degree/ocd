@@ -1,0 +1,430 @@
+# Catching up with opencode 2.4.6
+
+[← Compatibility](COMPATIBILITY.md)
+
+Status: planned (2026-12-10). ocd tracks opencode 2.4.5 ([UPGRADE-2.4.5.md](UPGRADE-2.4.5.md)) and was released
+as v0.5.5. Upstream released 2.4.6 (commit `9f37636`) on Dec 8, 186 commits after 2.4.5.
+
+How it was planned: six read-only reviews of the tree diff `v2.4.5..v2.4.6`, one each for core, Code Mode and
+automations, providers and MCP, the TUI and CLI, machines and the rest, and the Code Mode language (psychoscript
+0.11.0 → 0.15.0, read from the npm packages). Items two reviews both found are counted once. As in 2.4.5, the
+opt-in features are ported in the same catch-up, each off unless its flag is on, as in a release build; the one
+exception is `rich_media`, which is left out (decided 2026-12-10). Upstream's own Rust client (`packages/cli-rs`) is
+still only published as a hand-started prerelease (`cli-rs-v*`), not as the `opencode` of a release, so it stays out
+of scope. Anything that opens a non-HTTP path (iroh, QUIC, peer links), posts to a real push relay or publishes to a
+public cloud is excluded whatever the flag.
+
+## What changes upstream
+
+- **Database**: 4 migrations (70 → 74): `artifact` (moves the KV `artifact:item:*` records into a new table and
+  deletes them), `artifact-provider` (visibility, destination, manifest, receipt), and the Code Mode REPL's
+  `codemode_repl` and `codemode_repl_metadata`. They run whatever the flags, so ocd's artifact store has to move to
+  the table on day one or artifacts vanish once 2.4.6 has run on the same data.
+- **API**: 205 → 207 operations and 579 → 598 schemas. New: `experimental.session.contextUsage` and `contextRaw`
+  (not behind a flag). `server.pair` and `server.connect` gain a 403; the artifact routes gain
+  `ProviderNotFoundError`; `Model.Speed` and `Model.Info.experimental` go. No new events.
+- **Flags**: `model_speeds` removed (ocd ported it in 2.4.5, so this is a removal, `/speed` and `/fast` included);
+  `codemode_repl` added as opt-in only (off even with `OPENCODE_FLAGS=all`, needs `full_codemode`); `rich_media`
+  added (TUI only, off in a release).
+- **Prompts**: the system prompts' parallel tool call line changes (every recorded request changes); the execute
+  description gains a `Promise.allSettled` line; the Code Mode catalog gains `opencode.session` (interrupt without
+  `full_codemode`) and a `classify` tool whenever a decision model exists (in practice always).
+- **Media**: audio and video read for Gemini's native routes with their own rolling budget, a stricter sniffer,
+  password-protected PDFs replaced by a notice, image bytes sniffed and base64 checked, recovery from media-count and
+  payload-too-large rejections (trim older media and retry up to 4 times, else compact), bare MIME types for MCP
+  media, compaction estimates for audio and video.
+- **Providers**: the models.dev cache moves to a `v5` KV key (gzipped, fenced by version; 2.4.6 deletes `v4`, ocd's
+  key), Responses replays send `status: "completed"` on tool calls, OpenCode Go refusals become `provider.go-access`,
+  native compaction windows are stored under `native`, a refreshed bundled catalog, small decision, websearch, video
+  and OAuth fixes.
+- **Policy**: a managed policy that denies the new `experimental.server.pair` action turns remote access off:
+  non-loopback peers and paired sessions get 403s, pairing and connect refuse, the tunnel doesn't start, and
+  `pair --remote` / `service set remote true` refuse.
+- **Code Mode and automations**: the `classify` tool, `opencode.models` type `decision`, subagent automation targets
+  with a `model`, `running` on automations, an error for an oversized code result. With `full_codemode`, a planned
+  service restart now saves running scripts and resumes them at the next start. psychoscript 0.15 turns a function
+  into its source text where 0.11 gave `[object Function]`; the rest of 0.15 is the persistent-session engine the
+  new opt-in REPL uses.
+- **TUI and CLI**: slash commands listed once, `prompt.hints`, OpenCode Go rows in `/usage`, prompt history and stash
+  written atomically, `--server` scheme inference, `OSC7577_TOKEN` cleared, ACP goal updates, OpenTunnel 0.6.2.
+  OpenTUI is unchanged; Markdown math and Mermaid are untouched.
+
+## Batches
+
+On by default:
+
+| # | Batch | Days |
+|---|---|---|
+| S0 | Foundation: flag registry (drop `model_speeds`, add `codemode_repl` opt-in only and `rich_media`), OpenAPI 207/598, the 4 migrations and `schema.sql`, the artifact store on the new table, `experimental.machine_relays` and the new policy action accepted | 2.25 |
+| S1 | Catalog: the `model_speeds` removal (catalog, compiled snapshot format, config, TUI `/speed` `/fast`), models.dev KV v5, the refreshed bundled catalog | 2.25 |
+| S2 | Media: sniffer, audio/video read and budgets, bare MIME, estimates, media-limit and payload-too-large classification and recovery, PDF passwords, inline image checks, attachment labels | 5.6 |
+| S3 | Context usage and raw context routes (after S2) | 3 |
+| S4 | Session, server and policy: remote access policy (server and CLI), go-access, native window key, compaction hook windows, resume during settlement, video polling, ACP goal, `OSC7577_TOKEN`, Windows lock retry, OpenTunnel 0.6.2, the 3 s handoff wait, prompt text | 3.6 |
+| S5 | Providers wire and MCP: Responses `status` and continuation budget, decision descriptions, Gemini key fallbacks, websearch parsing, OAuth loopback check, Dropbox, the 16 recordings re-synced | 1.7 |
+| S6 | Code Mode surface and language: `classify`, `opencode.models` decision type, interrupt ungated, texts, catalog updates for newly shown tools, function-to-source; corpora re-recorded | 4.2 |
+| S7 | Automations: subagent target `model`, `running`, oversized code result | 2 |
+| S8 | TUI and CLI: slash autocomplete, `prompt.hints`, `/usage` Go rows, history and stash writes, `--server` | 1.5 |
+
+Opt-in (ported now; each stays off unless its flag is on, as in a release build):
+
+| # | Batch | Days |
+|---|---|---|
+| S9 | `artifacts` as 2.4.6 has them: providers with audiences and destinations, saved copies, live reads, `artifact.json` bundles, folder publishing, the `artifact_publish` permission, the Console provider and the plugin helper domain (after S0) | 6 |
+| S10 | `home_memory` and `sqlite_fts` fixes | 0.6 |
+| S11 | `machines`, the HTTP parts: key checks on connect and re-pair, checked file replies, write lane priority, reconnect drain, stdin EOF on failure | 2.5 |
+| S12 | `full_codemode` handoff and restart: refusing new scripts during a handoff, the handoff route, sibling interrupts, `resume: true` notices, uninterruptible settlement, only `execute` keeping durable data | 3.25 |
+| S13 | `codemode_agents`: the guide-change notice, `agent()` waiting for its child's scripts (after S12) | 1.1 |
+| S14 | Code Mode REPL engine (`codemode_repl`): persistent top-level bindings and redeclaration, concurrent cells, per-cell budgets; then saving and restoring a session (ocd's own format, checked by build id as upstream does), then unloading cold bindings to a store and loading them back; a REPL corpus recorded from psychoscript 0.15.0 | 25.5 |
+| S15 | Code Mode REPL host: warm sessions, idle eviction, execute plumbing, the empty notice, fork/revert/remove, persistence in SQLite, upstream's `repl.test` (after S12 and S14) | 6 |
+| S16 | Resume after a restart, by replay: a journal of each host call's outcome, re-running a saved script (or REPL cell) to where it stopped, then going on; refusal where upstream refuses (a live fetch body) (after S12, S14 and S15) | 18 |
+
+Last: S17, the release batch: version 2.4.6, the web UI and plugin helper rebuilt from v2.4.6, side-by-side checks,
+docs. 2 days.
+
+About 26 days on by default, 63 opt-in (31.5 of them for the REPL and 18 for resume), and 2 for the release: about
+91 in all.
+
+Order: S0; then S1, S2, S4, S5, S6, S7 and S8 side by side (S6 re-records the Code Mode corpus); S3 after S2; S9
+after S0; S10 and S11 alongside; S12 before S13; S14 alongside from the start (it stays in the interpreter); S15
+after S12 and S14; S16 last of the Code Mode work; then S17.
+
+Left out:
+- `rich_media` (inline images and video in the TUI, a media viewer, picture-in-picture): about 12 days for images
+  only, about 21 with video decoding; decided 2026-12-10 not to port.
+- Excluded: iroh relays (`machine_relays`, relay throttling and invite relay URLs), peer link hardening, the S3,
+  Cloudflare and Vercel artifact publishers, OpenTunnel's public relay (tests stay on loopback), workspace provider
+  alarms (only embedders register workspace providers).
+- Resume replays a script rather than restoring an interpreter snapshot, so a suspended generator or a promise
+  pending in ocd's own code doesn't survive; upstream's exact behaviour there would need a snapshotting bytecode VM
+  (40–60 days).
+
+## Checks
+
+Filled in as batches land.
+
+- **S0** (done): the flag registry follows 2.4.6 (`model_speeds` gone from the registry and the config, so service
+  tiers are never listed as speeds; `codemode_repl` added with upstream's text and opt-in only like `todo`, so `all`
+  and `all_flags` skip it; `rich_media` added, which nothing reads). The config accepts `experimental.machine_relays`
+  (`false` or a list checked as `Machine.RelayUrl`, kept and ignored) and the policy action
+  `experimental.server.pair` (accepted, not yet acted on). The 4 migrations apply in upstream's order (74): the KV
+  `artifact:item:*` records move to the new `artifact` table and leave KV (only those keys: the key range, not
+  `LIKE`), Console's get `private` and local ones `local` at `local`, and the Code Mode REPL's 3 tables come with
+  their metadata change; `schema.sql` matches 2.4.6's, and the schema matches a database the 2.4.6 binary made, one
+  it migrated from 2.1.4 and one it migrated from 2.4.5. The artifact store reads and writes the table (lookups by ID
+  within the project, `locate` across projects, lists `time_updated DESC, id DESC`); otherwise artifacts behave as in
+  2.4.5, apart from what the regenerated types require: `visibility` on an artifact that has one (a local create
+  records `local` at `local`, a Console one `private`, as the migration would), `audiences`/`defaultAudience` on
+  providers (a plugin provider that declares none is taken as public), and `omitted: {}` and `source` on a read. The
+  OpenAPI document is 2.4.6's (207 operations, 598 schemas) and `generated.rs` is regenerated from it (`gen.py`
+  learnt `Record<string, number>` for `Artifact.Content.omitted`); `experimental.session.contextUsage` and
+  `contextRaw` answer as any operation not yet ported does (500), and the 403s of `server.pair`/`server.connect` are
+  only in the schema. Upstream's migration test and the flag and config cases are ported, with the relay URL rule
+  checked case by case against upstream's schema. Side by side with the 2.4.6 binary (38 comparisons): identical
+  flag listings (default, `all`, `codemode_repl`, `all,-artifacts`, `model_speeds,rich_media`), config documents
+  (the new keys, `model_speeds` dropped, valid and invalid relay lists), schemas (fresh, migrated from a 2.4.5
+  database holding KV artifacts, migrated equal to fresh), and artifact list, get, view, update, delete and create
+  over artifacts 2.4.5 had written and over fresh ones, with the table rows they leave. Expected differences: the
+  served `/openapi.json` (2.4.6 serves the document with 16 duplicated schemas named `_1`/`_39`/`_49` where the
+  protocol package's has 2 hashed names, as 2.4.5 did; ocd serves the package's) and the two context routes (500
+  until S3). Left: S1 removes the speeds code (`oc-ai` catalog `speeds` switch, `ModelExperimental`/`ModelSpeed`,
+  the per-speed catalog cache, the TUI's `/speed`, `/fast` and speed selector, `scripts/parity/optmcp245.py`'s speed
+  scenarios); S3 the context routes; S4 the `experimental.server.pair` policy and the 403s; S9 artifacts as 2.4.6
+  has them (destinations, receipts, manifests, snapshots, `omitted` sizes, plugin audiences); S17 the
+  compatibility page.
+- **S1** (done): `model_speeds` is gone everywhere 2.4.5 put it (#68766). The catalog no longer lists service tiers
+  as models (no tier ranking or tier request settings, and the `service_tier` capability isn't read, so a malformed
+  one no longer drops its model), `Model.Info.experimental` and `Model.Speed` go, a "speed" is no longer disabled
+  with its model, and the catalog and the bundled snapshot are cached once rather than per speeds view. The TUI loses
+  `/speed` and `/fast`, the speed dialog, `speed.cycle`/`speed.list`, the footer speed and `model.json`'s `speed`
+  (kept on write like any unknown key, as upstream does), and a switch between what were a model's speeds reads
+  "Switched model to …" again; `optmcp245`'s two speed scenarios go. With the flag off nothing changes, as in 2.4.6.
+  The models.dev cache moves to `models-dev:v5:catalog[:<hash>]` as upstream has it (#68631, #68761): the row is
+  `{updatedAt, digest, version, base, dateCosts}`, `base` the base64 of the gzipped normalized snapshots, the check
+  row gains `version`; a row or check row of another version, or a row that doesn't decode, gunzip or hold snapshots,
+  is evicted or ignored, the `v4` rows are freed at startup, and a refresh normalizes once, caches that and hands it
+  to the next read without reading the cache again (with the check state kept in memory when the cache rejects the
+  row). ocd writes its version as `ocd-<version>` (`ocd-2.4.5` until S17 moves to 2.4.6): its rows hold ocd's own
+  normalization, so ocd and opencode sharing a database treat each other's rows as another version's, each evicting
+  the other's and refetching without an `ETag`, as two opencode versions do. The bundled catalog is the compiled
+  snapshot the 2.4.6 release binary embeds (332 providers, 10,438 models, 5 dated prices; extracted as S17 of 2.4.5
+  did: the object literal in the binary turned into JSON, a method that reproduces 2.4.5's file byte for byte), and
+  `snapshot.txt` is 2.4.6's (#68583). Tests: upstream's models.dev cache tests of #68631 (v5 caching smaller than the
+  raw body, version eviction with a refetch without `ETag`, misshapen rows, dated prices applied when read, the
+  handoff without a cache read, the check state in memory when writes fail), the reworded mode pricing test, and the
+  Bun cross-checks now on the 2.4.6 source (`decodeSnapshot`, `decodeSnapshotForCompile` with its `dateCosts`, and
+  `decodeCompiledSnapshot` of the bundled catalog), and the background refresh test reads the v5 row; the speed
+  tests are removed with the code. Side by side with the
+  2.4.6 binary: `/api/model`, `/api/provider` and `/api/model/default` identical on the bundled catalog (with and
+  without keys for five providers, 132 models with OpenAI's dated price) and on a mock models.dev (both fetch once
+  without `ETag` and cache the same digest); one database used by each in turn (2.4.6, ocd, 2.4.6, ocd, ocd): each
+  start after the other's evicts its row and refetches, the second ocd start uses its own row without a fetch, the
+  lists are the same each time, and both free `v4` rows at startup. Left: the compatibility page (S17).
+- **S6** (done): 2.4.6's Code Mode surface and language. `classify` (`opencode.tool.classify`, after
+  `video-generate`) is a Code Mode tool, registered only while a decision model is available; its input and
+  questions decode and fail as upstream's schema does (`crates/oc-tools/tests/fixtures/classify-2.4.6.json`: 57
+  inputs and 19 answer lines recorded from upstream's checkout by `scripts/classify-cases.ts`), the model is the one
+  named, else the session's provider's, else the first, with upstream's three errors, and answers come back keyed by
+  name, one content line each, with model, cost and tokens as metadata. `opencode.models` takes `type: "decision"`.
+  `opencode.session.interrupt` no longer needs `full_codemode` (an unknown session fails with the leaf, as 2.4.6
+  shows it). The execute description has #68950's text. A catalog update also names existing tools whose listing
+  becomes shown (the golden catalog cases regenerated from 2.4.6; 23 of 306 texts changed). Functions convert to
+  their source text as psychoscript 0.15.0 does. The language corpora are re-recorded through 2.4.6
+  (`language-2.4.6/`: 7 cases changed; `psychoscript-0.15.0*.json`: 4), with 38 new function-to-source programs and
+  three of upstream's `parity.test.ts` entries skipped in the replay with the reason. Upstream's catalog,
+  internal-flag interrupt, classify and models cases are ported. Side by side with the 2.4.6 binary (`codemode246`,
+  docs/PARITY.md): classify, the decision models, the interrupt and function source identical; the catalog
+  scenarios differ only in S4's system prompt line.
+- **S8** (done): slash autocomplete lists each command once (#68880): the aliases match through their own key,
+  a row shows the alias the search names (`/qu` lists `/quit`, `/resu` lists `/resume`), the pad width counts the
+  aliases and an alias match counts double; a command with arguments still inserts its own name. `prompt.hints`
+  (#68395) is in the TUI config schema (`prompt.hints`, the only key 2.4.6 adds there apart from `rich_media`'s, which
+  isn't ported) and in Settings → Input as "Shortcut hints" after "Image previews"; `false` hides "tab agents" and
+  "ctrl+p commands" under the prompt while the usage, goal and live items stay. `/usage` (#68413) lists the OpenCode
+  Go allowance first ("5-hour", "Weekly", "Monthly" under "OpenCode Go", "resets …", "N% used", red when limited,
+  selected first, enter opens nothing); with it, Console rows get the category "Console limits" and the header says
+  "Console limits reset …". `provider.go-access` (#68522, matched by name, so it works once S4's core class lands)
+  is handled like a Go limit: no notification or toast, the prompt comes back, no Go offer. Prompt history and stash
+  (#63056, the part a release build has) are rewritten through a temporary file and a rename, with the writes to one
+  path serialized; a server's file (`file:` without a path or an `@` mention) records `server`, the origin of the
+  client URL, unless it was recalled with one, and an entry without it reads as `server: ""`; `server` never reaches
+  the server, and a file under `<state>/prompt-media` goes without a `source`. The global `--server` (#68410) gives a
+  bare host `https://` (`http://` for a loopback host) and refuses a non-http(s) URL at parse time with upstream's
+  message; the CLI golden's six `--server u` cases now decode to `https://u`. Tests: upstream's autocomplete-mount,
+  prompt-footer, usage-limits, notifications, the history and persistence cases without videos (a random sequence of
+  rewrites and appends over blocked and free files, concurrent writers, saving and loading every kind of file for
+  each server), and server-connection's inference and error cases. Side by side with the 2.4.6 binary under the
+  guard: `--server` with `ftp://example.com` and `exa mple.com` (help and error identical, also on the root),
+  `localhost:1`, `127.0.0.1:1`, `[::1]:1`, `http://127.0.0.1:1` and `nohost.invalid:1` (the same URL tried each
+  time; the unreachable-host wording differs, as before); pty runs of `/qu`, `/resu` and `/` (the same rows; the
+  order of the description matches under `/resu` differs, as ocd's fuzzy ranking did before), Settings searched for
+  "hints" and toggled (same row, the same `cli.json`, hints gone from the footer), `/usage` against a mock Console with
+  a Go allowance (identical dialog), and history and stash files seeded with legacy entries, recalled, re-saved and
+  stashed by each binary (byte-identical files) and then read by the other (the same recalls and stash list). Left:
+  `rich_media` (videos kept in `<state>/prompt-media`, their pruning and re-reading on send) is not ported, so ocd
+  never writes there.
+- **S14** (done): the Code Mode REPL engine in `oc-codemode`, for S15 to host. `CodeMode::session` and
+  `CodeMode::restore_session` start a session; `Session::eval` runs a cell (cells may overlap);
+  `Session::bindings`, `Session::save` and `Session::unload` work on the session, and `SessionStore` is the
+  store unload writes to. `session::build_id` names the snapshot format. Nothing changes unless a session is
+  used. The REPL corpus (`tests/fixtures/repl-0.15.0.json`: 155 multi-cell scripts recorded from psychoscript
+  0.15.0 through upstream's checkout with `tests/recorder/repl-cases.ts`) matches in full, with no skips.
+  Snapshots are ocd's own JSON, so a few things don't survive a restore (`tests/repl_snapshot.rs`): a suspended
+  generator or iterator helper stops working, a pending promise never settles, and a function the host made
+  (a held fetch response's methods, for one) throws upstream's "was lost when the run was suspended" error when
+  called.
+- **S2** (done): media as 2.4.6 has it. One shared sniffer (`oc_util::media_type`) knows AVI, AIFF/AIFC, Matroska
+  (by its EBML DocType, else WebM), ID3 v2-4 only, ADTS and MPEG Layer II/III frames (not Layer I, which looks like a
+  UTF-16LE byte order mark), Ogg Theora as `video/ogg`, and the `mkv`/`avi`/`aif`/`aiff` extensions; the read tool,
+  attachments and stored media all use it, and an attachment whose bytes are binary takes its declared type, then
+  its extension's (#68384). The read tool returns the 15 Gemini audio and video types as media ("Audio/Video read
+  successfully"); requests refuse them unless the route's API is `generate-content` or `interactions`; audio and
+  video attachments and the AI SDK route's tool files go out as media; the media bound gives audio and video their
+  own budget (60 MiB or 4 items, down to 30 MiB or 2) with upstream's removal notice (#68388). Stored media is
+  classified by its bare type and MCP files and resource blobs carry it (#68390, #68361); compaction estimates video
+  and audio by size (#68645). Provider errors gain `media-limit` (400/413/422, never throttling), payload-too-large is
+  checked before context overflow with the new patterns (`request_too_large` moves there; a bare 413 counts only
+  after the overflow check); `oc_core::media_limit` learns per-route and per-session count and byte caps with 75%
+  windows; before any output a step trims older media and retries (at most 4 times, upstream's log line), a
+  payload-too-large error with no media to trim compacts like an overflow, neither is retried as is, a compaction
+  rejected for its media is resent as text, and compaction clears the learned caps (#68824). PDFs needing a
+  password (Standard security handler R2-R6 with RC4/AES and MD5/SHA-2, or any other filter; `/ID` must be an array)
+  become upstream's notice (#68911, #69022). Inline images with empty or invalid base64, or bytes that are not an
+  image, become notices, and a wrong declared image type is repaired, in tool outputs and outbound requests
+  (#69008). @-mentioned inline media gets upstream's attachment labels (#68157). Upstream's tests are ported (error
+  classification and executor, sniffer, read, image, MCP, media bound and hysteresis, unsupported media, PDF
+  password fixtures, compaction estimates, attachment labels, and the runner's media-limit, payload-too-large and
+  compaction cases against a scripted mock). Side by side with the 2.4.6 binary (`scripts/parity/media246.py`, 4
+  scenarios): reads of MP3, WAV, MP4, WebM, Matroska, AVI, a mislabelled JPEG and a broken PNG on the
+  OpenAI-compatible route, the same plus a password-protected, an owner-password and a plain PDF on generate-content,
+  a media-count 400 then success (3 images, retry trimmed to 1 with the removal notice), and a 413 that compacts and
+  continues. They are identical apart from the Code Mode instruction and system prompt texts (other batches) and the
+  completion order of parallel tool results.
+- **S4** (done): the remote access policy (#68919). While `experimental.server.pair` is denied for `*` in the
+  server's base config, `server.pair` and `server.connect` answer `403 ForbiddenError` "Blocked by configuration
+  policy: remote access is turned off", and a layer inside the gate refuses the same way requests from another
+  machine (the server now tracks the peer address; loopback, mapped or not, and requests without a socket are local)
+  and requests signed in with a paired session (token or cookie; the password wins over a cookie). The service logs
+  `<message>; not starting the remote access tunnel` and starts no tunnel. `pair --remote` (before the consent and
+  again once the service is up) and `service set remote true` first ask a running service for its global-config
+  policies (`config.get` at the config directory; the last matching all-star statement over the documents in
+  reverse) and refuse with "Blocked by configuration policy: remote access is turned off"; they never start a service
+  to ask. The system prompts' parallel tool-call line (#68947) and the `opencode` skill's API link (#68488) follow
+  2.4.6. A resume that arrives while an execution's drains settle waits for it and runs fresh (#68568). A window a
+  compaction hook supplies is stamped with the session's model (#68836); the hook result is decoded as upstream's
+  `{summary, native?, metadata?, tokens?}` (it was taken as a string), its tokens are billed, and hook messages and
+  stored windows given under `native` read the same as `providerMetadata` (#68531; hooks still see
+  `providerMetadata`). A 403 authentication error with an OpenCode Go refusal (reason and `org_`/`wrk_` workspace in
+  `metadata`) becomes `provider.go-access` (#68522). A video check re-reads its job and does nothing unless it is still
+  running, and a submission wakes the poller at once (#68762, #68428). ACP forwards a session's goal changes as
+  `session_info_update` with `_meta["opencode/goal"]` (`null` once cleared, #68394). `OSC7577_TOKEN` is removed from
+  the process environment at startup (#68676). On Windows the lock directory's mkdir waits out a directory still being
+  deleted (EPERM, 8 tries over about 2.5 s) and a breaker that loses that race is not acquired (#68770). The edit
+  tool's CRLF cases were checked against #68633's fast paths (same bytes; a test for the uniform cases added).
+  OpenTunnel follows 0.6.2: `OPENTUNNEL_API` (when set and not empty) picks the service, replacing the test-only
+  `OCD_TEST_OPENTUNNEL_API`, and the user agent is `opentunnel-sdk/0.6.2`; tests use only the loopback fake. The
+  persistent-PTY handoff call on service replacement waits at least 3 s (client side of #68168). Tests ported or
+  added: upstream's remote-access cases (deny, no policy, the engine reporting the denial) with injected peers, the
+  CLI refusal leaving `service.json` unchanged, the peer and policy-lookup rules, the session coordinator's resume
+  during settlement, a compaction hook window replaying on the session's model with no model call, the go-access
+  cases, the `native` key, the video wake-up, ACP goal updates, the token kept from a shell tool child, the lock
+  helpers and `OPENTUNNEL_API`. Side by side with the 2.4.6 binary (through the guard): `serve` with and without the
+  deny policy, 13 identical answers (pair, connect as JSON and HTML, info with the password, with nothing and with a
+  paired session); a service with a remote route under the deny policy, the same log line and no tunnel URL; `pair
+  --remote --yes` and `service set remote true` against a running service, both refused with the same message and
+  `service.json` unchanged (upstream also prints its stack trace); the parity scenarios `acp_246_goal_updates` (new,
+  identical) and `loop_llm_request`, whose system prompt carries the new line in both (left: the Code Mode catalog
+  lines, S6). A non-loopback peer was only checked with injected peer addresses, as upstream's own test does. Left:
+  the plugin host's between-plugin `native` → `providerMetadata` conversion comes with S17's helper rebuild.
+- **S5** (done): Responses replays end every `function_call` and `custom_tool_call` input item with
+  `status: "completed"` (after `arguments`/`input`, #68992). The WebSocket continuation compares only whether
+  `max_output_tokens` is present, so a step whose budget changed still continues from the previous response
+  (#68610; upstream's two cases ported). The OpenAI decisions route sends `description: ""` for a choice without
+  one, and System One criteria send `""` instead of `null` (#68743). Google reads its key from
+  `GOOGLE_GENERATIVE_AI_API_KEY`, then `GEMINI_API_KEY`, then `GOOGLE_API_KEY` for language (both packages),
+  image, video and decisions; an explicit `apiKey` still wins (#68544, `google_env_key.rs`). Websearch reads what
+  it needs (#68638): Firecrawl without `success`, Parallel without `search_id`/`session_id`/`warnings`/`usage`,
+  Exa whatever its `_meta`; 8 lenient bodies were run through upstream's own decoders under Bun 1.4.4 in the
+  2.4.5 and 2.4.6 checkouts and `lenient_bodies_match_upstream_2_4_6` encodes 2.4.6's answers (2.4.5 rejected 4
+  of them). Dropbox's MCP server is dialed without `?codemode` (#68582). OAuth loopbacks (#68640): GitLab and
+  Poe already matched the shared `codeFlow` (404 with no body on other paths and methods, state checked before
+  the error, 409 for a second callback, the held answer); ChatGPT and OpenAI's browser login keep their own
+  handlers in 2.4.6 (`Not found`, error checked first, any method), so the only change is the shared PKCE (a
+  base64url verifier of 32 random bytes); Google AI plan is local-only and not ported. Keyless (#68585) needed no
+  change: the native packages get no key, the AI SDK packages keep their settings. Recordings: the 12 of the 15
+  re-recorded for `status` that ocd copies are replaced (the two `responses/` GPT-5.5 ones were older copies), and
+  `wire_2_4_6.rs` replays 11 of them request by request, byte for byte (MiniMax's by value: its first request was
+  recorded with an older key order); the Cloudflare AI Gateway GPT-5 nano tool loop and the PDF OpenAI/xAI tool
+  results are not in ocd. The Alibaba effort matrix recordings 2.4.6 dropped are deleted (#68553); #68554 only
+  changes a comment (ocd never had the Seedance cassette). Side by side with the 2.4.6 binary (`providers246`):
+  identical decisions (both bodies) and OAuth loopback answers (4 sign-ins, 6 probes each, the pages, 409 and the
+  outcomes); the Responses round trip and the WebSocket budget chain match in every S5 field (4 replayed calls
+  with `status`, 6 continuation frames over budgets 32000/16000/28992/32000) and differ only in the 2.4.6 system
+  prompt and Code Mode text (other batches). The comparison found that ocd's callback page had a
+  `prefers-reduced-motion` rule no upstream page has; both copies (provider and MCP sign-ins) dropped it.
+  Re-run against 2.4.6: `image_http_decisions` and the `mcp227` OAuth scenarios identical, `websocket`,
+  `freeform230` and `providers245` differing only in the prompt, Code Mode text and the new `classify` and
+  `opencode_session_interrupt` tools; `mcp227_slow_server_misses_the_first_step` also shows the slow server
+  `connected` where 2.4.6 still has it `pending`. Fenced suite (on a machine shared with three other
+  batches' builds): 4,273 passed, 13 ignored, 6 failed in 5 timing-bound targets that pass when run alone
+  (`oc-backend` `local_providers`, `oc-codemode` `psychoscript_0_11_0` and `upstream_replay`, the TUI's frame-cost
+  test, `ocd` `acp`).
+- **S7** (done): automations. A subagent target may name the child's `model` (#68503): `"providerID/modelID"` or
+  `"providerID/modelID#variant"`, checked against upstream's pattern by the HTTP schema and the regenerated
+  automation tool schemas (`assets/automation/tools.json`, which also carry the new `CodeActionInput` text), never on
+  a `session` target, and in a code result's `send.to.model` (a malformed one fails to decode, a failed run, with
+  Effect's wording). It is resolved as `Model.resolveRef` does, in the agent's location, when the automation is
+  created and on every run (an `InvalidError` with the resolver's reason; a run whose model went away pauses without
+  starting a child). The child starts on the target's model, else the agent's, else the creating session's; an
+  adopted run child on another model is refused ("…has a different parent, agent, model or project", an absent
+  variant read as `default`). The tool text reads `prompt subagent X on p/m: …`. The resolver's messages moved into
+  shared helpers the subagent tool uses too, which now also names a video model as upstream's always did.
+  `Automation.Info.running: true` while a shell command (from launch until its result is recorded) or a code run of
+  that automation is in flight in this process, counted per automation; prompt runs never set it (#68521). A code
+  result Code Mode replaced with its output-limit notice fails with "The automation's return value exceeded the
+  32768-byte output limit; return a smaller value", keeping the logs (#68973). The served schemas
+  (`Automation.Info.running`, `Automation.Target.model`) were already S0's and serialise as upstream's; ocd ships no
+  `api/*.md` skill files (they come with the local-only `opencode_api`), so the skill line changes have nowhere to
+  go. Tests: upstream's automation.test additions (target model wins over agent and session, a model gone before
+  the next run, a code handoff's model, inheriting the session's model, an unavailable model at creation with the
+  resolver's other reasons, adopting a child on the same model, refusing one on another, the malformed and missing
+  send models, the oversized return), tool-automation's summary, the schema pattern cases, automation-shell's
+  `running`, a code run's `running`, and the decode cases captured from 2.4.6's `decodeCodeResult`. Side by side
+  with the 2.4.6 binary, the new `automation246` group is 3 of 3 identical (create/list/get with a target model:
+  valid, three bad patterns, a number, a session target with a model, missing, an unknown variant, an image model,
+  a code action; Run now starting the child on its model; `running` in run, get and list during a slow shell
+  command and gone after; an oversized code return and one under the limit). As regressions, the `automation` group's
+  `automation_api`, `_api_unattended`, `_config_off`, `_folder_gone` and `_shell` are identical; the other six differ
+  only by the Code Mode prompt, catalog and new tools of S6 (`automation_command` differs the same way with a
+  binary without S7). Full fenced suite: 4272 passed, 1 failed, 14 ignored; the failure,
+  `oc-tui` `perf_frame_cost_independent_of_transcript_length`, is a timing test under load and passes alone.
+- **S10** (done): `home_memory` and `sqlite_fts` as 2.4.6 has them. Home memory (#67230): a location's setup only
+  prepares the folders and never takes the maintenance lock (ocd's never did; the lock's comment now says why);
+  each run gets a fresh "Memory maintenance" session, archived in the home directory and created with
+  `metadata.homeMemoryMaintenance: true`, and a session so tagged is never read into a later run's transcripts
+  (sessions are otherwise listed as before: archived, so only `archived=true` lists it); the state gains `pending`,
+  written before the prompt so a prompt that fails is retried with the same session, and the watermark moves (and
+  `pending` clears) only once the prompt is accepted; a day with nothing new keeps `pending`; a message over 4,000
+  characters keeps its first 1,500 and last 2,500 around `\n[cut]\n` (UTF-16 units, as upstream slices). Session
+  search (#68632): snippet terms are parsed once per search, and the snippet offsets take an ASCII fast path (only
+  `^` and `` ` `` drop out), with the same snippets and ranking as before; batch row decoding with a per-row fallback
+  was already how ocd decodes. Tests: upstream's cut, tag, retry-with-`pending` (a prompt made to fail with a SQLite
+  trigger) and cold-home activation cases, the existing daily run updated for a fresh session per run, and the two
+  new search cases (snippet offsets across backticks, carets, ligatures and emoji with a title-only hit; a corrupt
+  row skipped in a read window) plus the terms parsing. Side by side with the 2.4.6 binary (`opt246`,
+  docs/PARITY.md): 2 of 2 identical, two maintenance runs (state, session metadata and archiving, the cut prompt,
+  answers, session lists, the first run's session left out of the second by its tag alone) and 13 queries' search
+  snippets. Fenced suite: 4,346 passed, 14 ignored, none failed.
+- **S11** (done): `machines`, the HTTP/WebSocket parts (still off unless the flag is on). A served link carries the
+  worker key its handshake proved, and `Machines::connect` refuses it (`UnknownKey`) once the machine wears another
+  key, even one that got past the handshake first (#68363); the backend closes it quietly, as upstream's handler does.
+  Pairing a machine again with a new key disconnects the old worker (its processes fail as `Machine.Unknown`); the
+  same key re-pairing is left alone. `disconnect` is split from `close`, which also serves nothing after it. A
+  unique-index clash on join was already an `InvalidJoin`; now tested. File replies are checked against the call
+  (stat/list/read results, `null` for the rest): another call's result fails that call only, with "Worker answered
+  <call> with an unexpected result", and only the refusals a call allows map to `NotFound` (stat, move, list, read)
+  or `WrongKind` (list, read); the rest are `Failed` with the worker's message. The outbox has two lanes (#68625):
+  control and small messages go ahead of `fs` writes and appends over 16 KiB, each lane FIFO, pieces never
+  interleaved, both lanes dropped when the link ends. A reconnect from the same worker instance drains the old link
+  for up to 5 s (`DRAIN_GRACE`): replies land on the link they come on, and a reply on the current link also
+  settles a call owed on a draining one; the old link ends once nothing is owed, a call given up on is forgotten,
+  `busy` counts draining links, a kill is sent again on the new link at once (it waits on `detached`), and a stdin
+  write owed on a draining link blocks a new one. A restarted instance fails the old link at once. A stdin producer
+  (`Process::pipe_stdin`, upstream's `spawn` `stdin` stream; ocd has no caller yet) that fails before its end still
+  closes remote stdin unless `end_on_done` is false (#68812). A frame read failure other than a closed carrier and a
+  message that does not decode are logged as warnings, as text (#68810). Tests: the non-peer parts of 2.4.6's
+  `machine.test` (served nothing after close, unexpected results, refusal mapping, stdin EOF on producer failure,
+  the same-instance drain: new calls on the new link, replies from either link, the 5 s timeout, restarted
+  instance, a process missing while draining, the kill resent, a pending stdin write), `machines.test` (key
+  replaced: old worker disconnected, process failed, the new key served; unique-index clash) and `machine-frames`
+  (stale key refused at connect, lane order and FIFO, lanes dropped at the end, the served link's priority by
+  message, the warning logs), on the scripted worker and the stand-in worker's in-memory carrier; a mutation run
+  confirmed the drain, reply-check, key and priority tests fail without the change. Not ported: `machine-link`'s new
+  test (workerd's resumable link state, which ocd does not have), the peer-link parts (#68363's `endedLinks`,
+  `closeLinks`, grant revocation; `peer-accept` on a draining link), relay throttling and `machine_relays`. No side by
+  side: 2.4.6 can only be run with `machines` on outside tests, which the machines rule forbids, so the ported tests
+  stand in for it. Left: video-generate's chunked machine input read (#68810) stays with the existing "Left" item,
+  since ocd's video-generate reads local files only. Fenced suite (on a machine shared with other batches' builds):
+  4,357 passed, 14 ignored, 2 failed in timing-bound targets that pass when run alone (the TUI's frame-cost test,
+  `ocd` `e2e` `run_stopped_by_a_signal_cancels_and_exits_at_once`).
+- **S9** (done): artifacts as 2.4.6 has them (#66227, all behind `artifacts`). Providers declare `audiences` and a
+  `defaultAudience` (`local`/`private`/`public`; a plugin provider that declares none is public), an artifact
+  records its `visibility`, and a provider names its `destination(target)`, pinned at create: one with `*` or `?`
+  is refused, an update or delete refuses while the provider publishes elsewhere, and an artifact published before
+  pinning takes the destination only once the provider reads it there (a write-only provider never confirms).
+  What a provider returns as a receipt is stored and passed back to `update`, `read` and `delete`. Reads are live
+  where the provider reads (the saved copy follows them; with an `artifact.json` only the assets are replaced),
+  otherwise from the saved copy, with text past 64 KiB a file or 256 KiB in all and binary files listed in
+  `omitted` by size, entry first; an update keeps the omitted files of the same layout. `artifact.json` bundles:
+  an assets folder (the only public files), `spa`, a server bundle, `sqlite`/`kv`/`blob` bindings with migration
+  folders, crons; its errors are upstream's Effect Schema texts (probed through the 2.4.6 checkout) and its path,
+  overlap, missing-folder and capability checks upstream's, and a provider gets the assets with their content types,
+  the server files and the manifest. The artifact tools take `visibility`, and `files` or a `directory` read
+  through file access (every file's own read rule asked once with the folder saved, a folder whose real path is
+  elsewhere approved there, symlinks and special files refused, dotfiles and `node_modules` skipped, 25 MiB a file
+  and 100 MiB in all, only what an `artifact.json` declares; a machine's folder through its driver); a directory is
+  the whole artifact. Publishing past this server asks the new `artifact_publish` permission on
+  `<destination>:<visibility>`, which a blanket allow doesn't grant (`policy::EXPLICIT_ACTIONS`, in `matchLast`,
+  the reachable effects and the scoped rules); the HTTP routes never ask. The read tool's text names the omitted
+  files, and the read and update descriptions are 2.4.6's; `assets/artifact/tools.json` is regenerated from 2.4.6.
+  Console: `audiences: ["private"]`, only `index.html`/`index.md` entries, destination `console:<orgID>`, else
+  `console:key-<sha256[0..12]>`, else `console:account-<id>`, with the host first for another Console server.
+  get/update/delete of an artifact whose provider is gone answer `ProviderNotFoundError` (a get still reads the
+  saved copy). Storage writes visibility, destination, manifest and receipt on update. The plugin helper's artifact
+  domain speaks the new definition (`destination`, an optional `read(id, receipt)`, `delete(id, receipt)`,
+  `ArtifactPublishInput` with base64 asset and server bytes; a plugin's `local` is ignored), and `host.js` is
+  rebuilt from it at the pinned 2.4.5 commit, whose Promise adapter still drops a definition's destination: Effect
+  plugins work now, Promise plugins once S17 rebuilds the helper at 2.4.6 (their test skips until the bundle
+  carries that adapter). Tests: upstream's artifact.test.ts additions (`oc-core/tests/artifacts.rs`, with native
+  providers registered by `artifact::transform`), the conformance suite as `tests/common/artifact_conformance.rs`
+  run over the local and Console providers with their pinned matrices, provider-opencode-artifacts' new cases, the
+  server's `ProviderNotFoundError`, the explicit-action permission cases, and the Effect and Promise plugin
+  fixtures through the routes. Side by side with the 2.4.6 binary (`artifact246`, 5 scenarios, a local mock
+  Console, the Effect and Promise fixtures with a scratch helper built at 2.4.6): all identical (bundles and every
+  manifest error, audiences, wildcard and moved destinations, receipts, live and saved reads, folders with their
+  edge cases and read prompts, `artifact_publish` asked, saved, allowed and denied, Console's destinations and
+  live reads). The comparison found that the tool's own refusals must reach the session as the cause of the
+  failure that wraps them (`tool.execution`, no repair note), as upstream's `mapError(failure)` has it. `artifact`
+  and `console231` against 2.4.6: identical apart from S7's automation `model` field in the tool schemas.
+  Not ported (excluded): the S3, Cloudflare and Vercel publishers. Fenced suite: 4,363 passed, 14 ignored, none
+  failed. Left for S17: rebuild the helper at 2.4.6 (2.4.6's Promise adapter: `...definition` spread with
+  `destination(target)`, an optional `read(id, receipt)`, `delete(id, receipt)`), after which the Promise test runs.

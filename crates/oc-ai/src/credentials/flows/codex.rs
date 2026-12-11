@@ -119,7 +119,7 @@ impl OAuthMethod for CodexBrowser {
     }
 
     async fn authorize(&self, _answer: FormAnswer, scope: CancellationToken) -> FlowResult<AuthorizeResult> {
-        let pkce = pkce::openai_pkce();
+        let pkce = pkce::base64_pkce(32);
         let state = pkce::random_state();
         let (once, rx) = Once::<FlowResult<String>>::new();
         let submit = redirect::submit(state.clone(), once.clone(), |code, _| code);
@@ -132,7 +132,7 @@ impl OAuthMethod for CodexBrowser {
             let value = request.param("code").filter(|c| !c.is_empty());
             if let Some(error) = error {
                 once.complete(Err(FlowError::new(error.clone())));
-                return Response::html(400, page::error(&error, &options()));
+                return Response::html(400, super::refused_page(super::declined(&request, &expected), &error, &options()));
             }
             match value {
                 Some(value) if request.param("state").as_deref() == Some(expected.as_str()) => {
