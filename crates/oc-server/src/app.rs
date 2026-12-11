@@ -100,12 +100,52 @@ pub(crate) fn is_pairing_connect(path: &str) -> bool {
     PAIRING_PATH.is_match(path)
 }
 
+/// `MACHINE_FILE_READ_PATH` (2.4.5).
+pub(crate) const MACHINE_FILE_READ_PATH: &str = "/api/experimental/machine/file/read";
+
+/// `singleSearchParam`: the value of a query key given exactly once and not empty.
+pub(crate) fn single_search_param<'a>(query: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    let mut values = query.iter().filter(|(k, _)| k == key);
+    let (_, value) = values.next()?;
+    (values.next().is_none() && !value.is_empty()).then_some(value.as_str())
+}
+
+/// `rawRequestURL` (2.4.5, #68279): a request target that may take a ticket bypass. Parsing before the router must
+/// not normalize `..` or `//host`, nor allow `;`, `#` or `\` in the path, where the router splits differently from a
+/// WHATWG URL; such a target never skips the credential check.
+pub(crate) fn raw_request_url_ok(target: &str) -> bool {
+    if !target.starts_with('/') || target.starts_with("//") {
+        return false;
+    }
+    let pathname = target.split_once('?').map_or(target, |(p, _)| p);
+    if pathname.contains([';', '#', '\\']) {
+        return false;
+    }
+    !pathname.split('/').any(|segment| {
+        let lower = segment.to_ascii_lowercase();
+        matches!(lower.as_str(), "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e.")
+    })
+}
+
 /// A ticketed PTY or client MCP connect (`hasPtyConnectTicketURL`, `hasPersistentPtyConnectTicketURL`,
 /// `hasMcpClientTicketURL`): browsers cannot set headers on WebSocket upgrades, so these skip the credential check and
-/// their handlers consume and validate the ticket.
-pub(crate) fn has_pty_ticket(path: &str, query: &[(String, String)]) -> bool {
-    (PTY_CONNECT_PATH.is_match(path) || PERSISTENT_CONNECT_PATH.is_match(path) || path == MCP_CLIENT_PATH)
-        && query.iter().any(|(k, v)| k == "ticket" && !v.is_empty())
+/// their handlers consume and validate the ticket. 2.4.5: only a GET carrying exactly one non-empty `ticket`.
+pub(crate) fn has_pty_ticket(method: &Method, path: &str, query: &[(String, String)]) -> bool {
+    method == Method::GET
+        && (PTY_CONNECT_PATH.is_match(path) || PERSISTENT_CONNECT_PATH.is_match(path) || path == MCP_CLIENT_PATH)
+        && single_search_param(query, "ticket").is_some()
+}
+
+/// A machine file read whose signed ticket verifies for its exact `path` (2.4.5): media elements cannot send
+/// credentials. With `machines` off no ticket is ever issued.
+pub(crate) fn has_machine_file_ticket(app: &App, method: &Method, path: &str, query: &[(String, String)]) -> bool {
+    if !(method == Method::GET || method == Method::HEAD) || path != MACHINE_FILE_READ_PATH {
+        return false;
+    }
+    match (single_search_param(query, "ticket"), single_search_param(query, "path")) {
+        (Some(ticket), Some(file)) => app.auth.verify_file_ticket(ticket, file),
+        _ => false,
+    }
 }
 
 fn unavailable(status: Status) -> Response {
@@ -152,8 +192,20 @@ pub(crate) async fn gate(State(app): State<Arc<App>>, req: Request, next: Next) 
         }
         return info_response(&app, status);
     }
+    let target = if req.uri().scheme().is_some() { "" } else { req.uri().path_and_query().map_or("", |p| p.as_str()) };
+    let ticket = raw_request_url_ok(target)
+        && (has_pty_ticket(req.method(), &path, &query) || has_machine_file_ticket(&app, req.method(), &path, &query));
+    // `isMachineLinkUpgrade` (2.4.5): the raw path up to its query, compared as sent. With machines off the link's path
+    // is an unknown route, and gets the 401 like one.
+    let raw_path = target.split('?').next().unwrap_or("");
+    let link = raw_path == crate::machine_link::PATH
+        && crate::browser_tunnel::is_websocket_upgrade(req.method(), req.headers())
+        && ready
+        && !ticket
+        && !app.auth.authorized_request(&query, req.headers())
+        && app.backend.machines_enabled().await;
     if !is_pairing_connect(&path)
-        && (!ready || !has_pty_ticket(&path, &query))
+        && (!ready || (!ticket && !link && !crate::browser_tunnel::has_upgrade(&path, req.method(), req.headers())))
         && !app.auth.authorized_request(&query, req.headers())
     {
         return unauthorized_response(req.headers());
@@ -162,4 +214,84 @@ pub(crate) async fn gate(State(app): State<Arc<App>>, req: Request, next: Next) 
         return next.run(req).await;
     }
     unavailable(status).into_response()
+}
+
+/// `remotePeer` (2.4.6): a request from another machine. Requests without a socket (embedded routes) have no peer
+/// address and never count; an IPv4-mapped loopback address is loopback.
+pub(crate) fn remote_peer(address: Option<std::net::IpAddr>) -> bool {
+    static LOOPBACK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(127\.|::1$|::ffff:127\.)").expect("regex"));
+    address.is_some_and(|ip| !LOOPBACK.is_match(&ip.to_string()))
+}
+
+/// `RemoteAccess.layer` (2.4.6, #68919): while managed policy denies `experimental.server.pair`, requests from other
+/// machines and from paired devices are refused. Tunnel traffic arrives over loopback, so a device on the tunnel is
+/// stopped by its paired session, and the tunnel itself does not start. Runs after the process-level gate, around
+/// every route.
+pub(crate) async fn remote_access(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+    if !remote_peer(peer) && !app.auth.paired_request(&parse_query(req.uri().query()), req.headers()) {
+        return next.run(req).await;
+    }
+    match app.backend.remote_access_denied().await {
+        None => next.run(req).await,
+        Some(message) => json_response(StatusCode::FORBIDDEN, &json!({ "_tag": "ForbiddenError", "message": message })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// `rawRequestURL` (2.4.5): targets that never get a ticket bypass.
+    #[test]
+    fn raw_request_urls_that_may_take_a_ticket() {
+        assert!(raw_request_url_ok("/api/pty/pty_1/connect?ticket=t"));
+        assert!(raw_request_url_ok("/api/pty/pty_1/connect?ticket=a;b#c"));
+        for bad in [
+            "http://host/api/pty/pty_1/connect?ticket=t",
+            "//host/api/pty/pty_1/connect",
+            "/api/pty/pty_1/connect;x?ticket=t",
+            "/api/pty/pty_1/connect#x",
+            "/api/pty\\pty_1/connect",
+            "/api/x/../pty/pty_1/connect",
+            "/api/./pty/pty_1/connect",
+            "/api/%2E%2e/pty/pty_1/connect",
+            "/api/.%2e/pty",
+            "/api/%2e/pty",
+        ] {
+            assert!(!raw_request_url_ok(bad), "{bad}");
+        }
+    }
+
+    /// The PTY and client MCP bypass needs a GET with exactly one non-empty `ticket` (#68279).
+    #[test]
+    fn pty_tickets_need_get_and_one_ticket() {
+        let path = "/api/pty/pty_1/connect";
+        assert!(has_pty_ticket(&Method::GET, path, &q(&[("ticket", "t")])));
+        assert!(has_pty_ticket(&Method::GET, MCP_CLIENT_PATH, &q(&[("name", "x"), ("ticket", "t")])));
+        assert!(!has_pty_ticket(&Method::POST, path, &q(&[("ticket", "t")])));
+        assert!(!has_pty_ticket(&Method::HEAD, path, &q(&[("ticket", "t")])));
+        assert!(!has_pty_ticket(&Method::GET, path, &q(&[("ticket", "t"), ("ticket", "u")])));
+        assert!(!has_pty_ticket(&Method::GET, path, &q(&[("ticket", "")])));
+        assert!(!has_pty_ticket(&Method::GET, "/api/pty/pty_1", &q(&[("ticket", "t")])));
+    }
+
+    /// `remotePeer`: loopback peers, mapped or not, are local; a missing peer (no socket) is never remote.
+    #[test]
+    fn remote_peers() {
+        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+        assert!(!remote_peer(None));
+        assert!(!remote_peer(ip("127.0.0.1")));
+        assert!(!remote_peer(ip("127.8.9.10")));
+        assert!(!remote_peer(ip("::1")));
+        assert!(!remote_peer(ip("::ffff:127.0.0.1")));
+        assert!(remote_peer(ip("192.168.1.20")));
+        assert!(remote_peer(ip("::ffff:192.168.1.20")));
+        assert!(remote_peer(ip("fe80::1")));
+        assert!(remote_peer(ip("10.0.0.1")));
+    }
 }

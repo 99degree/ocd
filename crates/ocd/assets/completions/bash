@@ -143,8 +143,8 @@ _ocd()
       --server=*) ;;
       --session|-s) _skip_next=1 ;;
       --session=*|-s=*) ;;
-      --prompt) _skip_next=1 ;;
-      --prompt=*) ;;
+      --prompt|-p) _skip_next=1 ;;
+      --prompt=*|-p=*) ;;
       upgrade)
         _ocd_upgrade "$i"
         return
@@ -232,7 +232,7 @@ _ocd()
       --auto|--no-auto) _used_2=1 ;;
       --continue|-c|--no-continue) _used_3=1 ;;
       --session|-s) _used_4=1 ;;
-      --prompt) _used_5=1 ;;
+      --prompt|-p) _used_5=1 ;;
     esac
   done
   local _filtered_flags=""
@@ -241,7 +241,7 @@ _ocd()
   [[ -n "$_used_2" ]] || _filtered_flags+=" --auto --no-auto"
   [[ -n "$_used_3" ]] || _filtered_flags+=" --continue -c --no-continue"
   [[ -n "$_used_4" ]] || _filtered_flags+=" --session -s"
-  [[ -n "$_used_5" ]] || _filtered_flags+=" --prompt"
+  [[ -n "$_used_5" ]] || _filtered_flags+=" --prompt -p"
 
   # Complete flags (filtered) and subcommands
   if [[ "$cur" == -* ]]; then
@@ -924,7 +924,7 @@ _ocd_mini()
       --replay-limit) _used_4=1 ;;
       --model|-m) _used_5=1 ;;
       --agent) _used_6=1 ;;
-      --prompt) _used_7=1 ;;
+      --prompt|-p) _used_7=1 ;;
     esac
   done
   local _filtered_flags=""
@@ -935,7 +935,7 @@ _ocd_mini()
   [[ -n "$_used_4" ]] || _filtered_flags+=" --replay-limit"
   [[ -n "$_used_5" ]] || _filtered_flags+=" --model -m"
   [[ -n "$_used_6" ]] || _filtered_flags+=" --agent"
-  [[ -n "$_used_7" ]] || _filtered_flags+=" --prompt"
+  [[ -n "$_used_7" ]] || _filtered_flags+=" --prompt -p"
 
   # Complete flags (filtered) and subcommands
   if [[ "$cur" == -* ]]; then
@@ -1273,6 +1273,10 @@ _ocd_machine()
         _ocd_machine_remove "$i"
         return
         ;;
+      update)
+        _ocd_machine_update "$i"
+        return
+        ;;
     esac
   done
 
@@ -1281,7 +1285,7 @@ _ocd_machine()
     return
   fi
 
-  COMPREPLY=( $(compgen -W 'add list remove' -- "$cur") )
+  COMPREPLY=( $(compgen -W 'add list remove update' -- "$cur") )
 }
 
 _ocd_machine_add()
@@ -1326,6 +1330,39 @@ _ocd_machine_remove()
   local cur prev words cword i
   local _command_index="$1"
   _init_completion -n "$COMP_WORDBREAKS" || return
+
+}
+
+_ocd_machine_update()
+{
+  local cur prev words cword i
+  local _command_index="$1"
+  _init_completion -n "$COMP_WORDBREAKS" || return
+
+  # Flag value completions
+  case "$prev" in
+  esac
+
+  local _used_0="" _used_1="" _used_2="" _used_3=""
+  for ((i = 1; i < cword; i++)); do
+    case "${words[i]%%=*}" in
+      --all|--no-all) _used_0=1 ;;
+      --to) _used_1=1 ;;
+      --force|--no-force) _used_2=1 ;;
+      --wait|--no-wait) _used_3=1 ;;
+    esac
+  done
+  local _filtered_flags=""
+  [[ -n "$_used_0" ]] || _filtered_flags+=" --all --no-all"
+  [[ -n "$_used_1" ]] || _filtered_flags+=" --to"
+  [[ -n "$_used_2" ]] || _filtered_flags+=" --force --no-force"
+  [[ -n "$_used_3" ]] || _filtered_flags+=" --wait --no-wait"
+
+  # Complete flags (filtered) and subcommands
+  if [[ "$cur" == -* ]]; then
+    COMPREPLY=( $(compgen -W "$_filtered_flags" -- "$cur") )
+    return
+  fi
 
 }
 

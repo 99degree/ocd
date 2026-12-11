@@ -8,6 +8,7 @@ use futures::future::FutureExt;
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
+use oc_ai::error::FailureClassification;
 use oc_ai::{AIError, Client, ErrorKind, LLMEvent, LLMRequest};
 use oc_schema::event::SessionEvent;
 use oc_schema::types::{FinishReason, Metadata, ModelRef, SessionError, ToolContent};
@@ -35,6 +36,9 @@ pub enum ToolRun {
 
 pub type Progress = Arc<dyn Fn(Metadata) + Send + Sync>;
 
+/// Stops the step's execution as the user's stop (`stopReason("user")`).
+pub type StopReason = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
 /// `session.retry` hook: receives the error, attempt and proposed decision JSON, returns the decision.
 pub type RetryHook = Arc<dyn Fn(SessionError, u32, serde_json::Value) -> futures::future::BoxFuture<'static, serde_json::Value> + Send + Sync>;
 
@@ -58,6 +62,11 @@ pub enum Outcome {
     Retry { error: SessionError, decision: Decision, fresh_assistant: bool },
     RecoverFull,
     Compacted,
+    /// The provider rejected the request's media (a count or the body size): the learned caps shrank, so the step is
+    /// sent again with older media trimmed (2.4.6, #68824).
+    TrimMedia,
+    /// The route rejected thinking sent back with an empty signature: retry the step requiring signatures.
+    RequireSignature,
     /// The step finished with `length`.
     OutputLimit { needs_continuation: bool },
 }
@@ -91,6 +100,9 @@ pub struct Input<'a> {
     pub location_closed: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Why the execution is being interrupted, once it is (`input.interruption`): `User` when someone stopped it.
     pub interruption: Option<Arc<dyn Fn() -> Option<crate::coordinator::Reason> + Send + Sync>>,
+    /// `input.stopReason("user")`: the step is about to stop the execution itself (a declined call), so it settles as
+    /// the user's stop rather than teardown.
+    pub stop_reason: Option<StopReason>,
     /// `session.retry` plugin hook: `(error, attempt, decision)` → decision.
     pub retry_hook: Option<RetryHook>,
     /// `session.http.request` / `session.http.response` middleware.
@@ -99,6 +111,18 @@ pub struct Input<'a> {
     pub web_socket: Option<Arc<dyn oc_ai::route::websocket::ChannelExecutor>>,
     /// Runner-owned overflow recovery (compaction); returns whether it succeeded.
     pub recover_overflow: Box<dyn FnOnce() -> futures::future::BoxFuture<'a, bool> + Send + 'a>,
+    /// Tightens the learned media bounds after a media-limit or payload-too-large rejection before durable output;
+    /// returns whether the retry will send less (`recoverMedia`).
+    pub recover_media: Box<dyn FnOnce(&AIError, &LLMRequest) -> bool + Send + 'a>,
+    /// Records that the route rejects empty thinking signatures, so the retry drops unsigned thinking; returns
+    /// whether to retry (2.4.5, #68182).
+    pub recover_signature: Box<dyn FnOnce() -> bool + Send + 'a>,
+    /// Whether this server is handing its work to the next one (`handingOff`, 2.4.5, #68329): with `full_codemode`, a
+    /// planned Code Mode handoff is in flight. An interrupted step then ends unsettled, as a crash would.
+    pub handing_off: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// A tool whose successful call ends this turn without another model step (`endsTurnTool`, 2.4.5): Code Mode
+    /// agents' `structured_output` in a child that must answer with a schema.
+    pub ends_turn_tool: Option<String>,
 }
 
 fn aborted(m: &str) -> SessionError {
@@ -111,6 +135,27 @@ fn is_interrupted_stream(e: &AIError) -> bool {
 
 fn recovery_full(e: &AIError) -> bool {
     matches!(&e.kind, ErrorKind::Transport { recovery: Some(r), .. } if r == "retry-full" || r == "rotate-and-retry-full")
+}
+
+/// `sendsEmptySignature`: thinking the route streamed with an empty signature goes back the same way unless config
+/// requires signatures.
+fn sends_empty_signature(request: &LLMRequest, key: &str) -> bool {
+    request.model.compatibility.as_ref().and_then(|c| c.require_signature).is_none()
+        && request.messages.iter().any(|message| {
+            message.role == oc_ai::Role::Assistant
+                && message.content.iter().any(|part| match part {
+                    oc_ai::ContentPart::Reasoning(r) => {
+                        !r.text.trim().is_empty()
+                            && r.provider_metadata
+                                .as_ref()
+                                .and_then(|pm| pm.get(key))
+                                .and_then(|v| v.get("signature"))
+                                .and_then(serde_json::Value::as_str)
+                                == Some("")
+                    }
+                    _ => false,
+                })
+        })
 }
 
 fn overflow_event(e: &LLMEvent) -> bool {
@@ -210,12 +255,16 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         },
     );
     let mut runs: Vec<Run> = Vec::new();
+    let ends_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut overflow: Option<LLMEvent> = None;
     let stream_cancel = input.cancel.child_token();
 
     // ---- provider stream ----
     // The drain now waits for the provider: background work that waited for it to yield runs.
     crate::yields::reached(&input.session_id);
+    // A publisher failure is an invariant violation in provider data (a repeated tool call ID, say): a defect, not a
+    // provider error, so it is neither retried nor reported as the provider's (#68075).
+    let mut stream_defect: Option<anyhow::Error> = None;
     let stream_result: Result<(), AIError> = async {
         let options = oc_ai::StreamOptions { http: input.http_hook.clone(), web_socket: input.web_socket.clone() };
         let mut stream = input.client.stream_opts(input.request.clone(), stream_cancel.clone(), options).await?;
@@ -238,7 +287,10 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                 overflow = Some(event);
                 continue;
             }
-            publisher.publish(&event).await.map_err(|e| AIError::new(ErrorKind::UnknownProvider, e.to_string()))?;
+            if let Err(defect) = publisher.publish(&event).await {
+                stream_defect = Some(defect);
+                return Ok(());
+            }
             if let LLMEvent::ToolCall { id, name, input: args, provider_executed, .. } = &event {
                 if *provider_executed == Some(true) {
                     continue;
@@ -257,6 +309,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                 let st = stop.clone();
                 let none = input.tool_choice_none;
                 let p = publisher.clone();
+                let ends_turn = (input.ends_turn_tool.as_deref() == Some(name.as_str())).then(|| ends_turn.clone());
                 // Each tool publishes its terminal event as soon as it settles, concurrently with the stream.
                 let task = async move {
                     let run = if none {
@@ -269,7 +322,12 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                     };
                     match run {
                         ToolRun::Ok { content, metadata } => match p.tool_execution(&call.id, &call.name, content, metadata) {
-                            Ok(()) => ToolRun::Ok { content: vec![], metadata: None },
+                            Ok(()) => {
+                                if let Some(ends_turn) = ends_turn {
+                                    ends_turn.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                ToolRun::Ok { content: vec![], metadata: None }
+                            }
                             Err(e) => ToolRun::Defect(e.to_string()),
                         },
                         ToolRun::Failed { error, metadata } => match p.fail_tool(&call.id, error, metadata) {
@@ -304,62 +362,70 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     start_tools(&mut runs);
 
     // ---- join tools ----
-    // Await every call. Interrupted while waiting, the step stops its tools (`stopTools`) and still reads each exit
-    // once all have ended, so what they raised while stopping (a decline, a defect) counts; a user's stop waits up to
-    // `COOPERATIVE_STOP` for the calls it asked to stop before interrupting them.
+    // Await every call. The first call that fails (a decline, an interruption, a defect) stops its siblings rather
+    // than leaving the step waiting behind one that keeps running (#68077). Interrupted while waiting, the step stops
+    // its tools (`stopTools`) too. Either way it still reads each exit once all have ended, so what they raised while
+    // stopping (a decline, a defect) counts; a user's stop waits up to `COOPERATIVE_STOP` for the calls it asked to
+    // stop before interrupting them.
     let mut interrupted_while_waiting = false;
     let results: Vec<ToolRun> = {
         let tokens: Vec<CancellationToken> = runs.iter().map(|r| r.cancel.clone()).collect();
         let interrupt_all = || tokens.iter().for_each(CancellationToken::cancel);
-        let handles: Vec<_> = runs
+        let mut pending: futures::stream::FuturesUnordered<_> = runs
             .iter_mut()
-            .map(|r| {
+            .enumerate()
+            .map(|(index, r)| {
                 let handle = r.handle.take();
                 async move {
                     // A tool that panics is a defect of that call (upstream: a tool fiber that dies), not an
                     // interruption of the step: the call fails with the panic message and the run continues.
-                    match handle {
+                    let run = match handle {
                         None => ToolRun::Interrupted,
                         Some(handle) => match handle.await {
                             Ok(run) => run,
                             Err(e) if e.is_panic() => ToolRun::Defect(panic_message(e.into_panic())),
                             Err(_) => ToolRun::Interrupted,
                         },
-                    }
+                    };
+                    (index, run)
                 }
             })
             .collect();
-        let mut all = std::pin::pin!(futures::future::join_all(handles));
-        let mut cooperative = stream_interrupted && !runs.iter().all(|r| r.cancel.is_cancelled());
-        let joined = if stream_interrupted {
-            None
-        } else {
+        let mut results: Vec<Option<ToolRun>> = (0..pending.len()).map(|_| None).collect();
+        // A stop that asked tools to settle their own calls interrupts them at this deadline.
+        let mut deadline: Option<tokio::time::Instant> = None;
+        let mut stopping = stream_interrupted;
+        if stream_interrupted && !runs.iter().all(|r| r.cancel.is_cancelled()) {
+            deadline = Some(tokio::time::Instant::now() + COOPERATIVE_STOP);
+        }
+        while !pending.is_empty() {
             tokio::select! {
-                results = &mut all => Some(results),
-                _ = input.cancel.cancelled() => None,
-            }
-        };
-        match joined {
-            Some(results) => results,
-            None => {
-                if !stream_interrupted {
-                    interrupted_while_waiting = true;
-                    cooperative = !stop_tools(&mut runs, user_stop());
-                }
-                if cooperative {
-                    match tokio::time::timeout(COOPERATIVE_STOP, &mut all).await {
-                        Ok(results) => results,
-                        Err(_) => {
-                            interrupt_all();
-                            all.await
+                next = pending.next() => {
+                    let Some((index, run)) = next else { break };
+                    if !stopping && !matches!(run, ToolRun::Ok { .. } | ToolRun::Failed { .. }) {
+                        stopping = true;
+                        if !stop_tools(&mut runs, user_stop()) {
+                            deadline = Some(tokio::time::Instant::now() + COOPERATIVE_STOP);
                         }
                     }
-                } else {
+                    results[index] = Some(run);
+                }
+                _ = input.cancel.cancelled(), if !stream_interrupted && !interrupted_while_waiting => {
+                    interrupted_while_waiting = true;
+                    if !stopping {
+                        stopping = true;
+                        if !stop_tools(&mut runs, user_stop()) {
+                            deadline = Some(tokio::time::Instant::now() + COOPERATIVE_STOP);
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
                     interrupt_all();
-                    all.await
+                    deadline = None;
                 }
             }
         }
+        results.into_iter().map(|r| r.unwrap_or(ToolRun::Interrupted)).collect()
     };
 
     let mut declines: Vec<(String, Option<String>)> = Vec::new();
@@ -376,37 +442,105 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         }
     }
 
+    // A server handing its Code Mode scripts over leaves the step as a crash would: unsettled calls and no step end.
+    // The next server settles them when the session resumes. Any other interrupt settles the calls here.
+    if (stream_interrupted || tools_interrupted)
+        && declines.is_empty()
+        && !user_stop()
+        && input.handing_off.as_ref().is_some_and(|handing_off| handing_off())
+    {
+        return Err(StepError::Interrupted);
+    }
+
     // An interrupted stream is not a provider failure: upstream's stream exit is an interruption, not an
     // `AIError`, so the aborted request (`Request aborted`) must not be retried or reported
     // (session/runner/step.ts `llmFailure = streamFailure instanceof AIError ? ...`).
     let provider_failure = if stream_interrupted { None } else { stream_failure.clone() };
 
-    // ---- overflow recovery ----
-    let overflow_failure = overflow.is_some() || provider_failure.as_ref().is_some_and(AIError::is_context_overflow);
+    // ---- media and overflow recovery ----
+    let classification = provider_failure.as_ref().and_then(AIError::classification);
+    let media_failure = matches!(classification, Some(FailureClassification::MediaLimit | FailureClassification::PayloadTooLarge));
+    if !publisher.record().output_started
+        && media_failure
+        && let Some(failure) = &provider_failure
+        && (input.recover_media)(failure, &input.request)
+    {
+        tracing::warn!(
+            sessionID = %input.session_id,
+            provider = %input.model.provider_id,
+            model = %input.model.id,
+            kind = classification.map_or("", |c| c.as_str()),
+            message = %failure.message,
+            "provider rejected request media; trimming older media and retrying"
+        );
+        return Ok(Outcome::TrimMedia);
+    }
+    let overflow_failure =
+        overflow.is_some() || matches!(classification, Some(FailureClassification::ContextOverflow | FailureClassification::PayloadTooLarge));
     if !publisher.record().output_started && overflow_failure && (input.recover_overflow)().await {
-        tracing::warn!(sessionID = %input.session_id, "provider rejected the request as too long; compacting");
+        tracing::warn!(
+            sessionID = %input.session_id,
+            provider = %input.model.provider_id,
+            model = %input.model.id,
+            kind = if overflow.is_some() { "context-overflow" } else { classification.map_or("", |c| c.as_str()) },
+            "provider rejected the request as too long; compacting"
+        );
         return Ok(Outcome::Compacted);
+    }
+    if !publisher.record().output_started
+        && provider_failure.as_ref().is_some_and(|f| f.classification() == Some(oc_ai::error::FailureClassification::InvalidReasoning))
+        && sends_empty_signature(&input.request, &input.provider_metadata_key)
+        && (input.recover_signature)()
+    {
+        tracing::warn!(
+            sessionID = %input.session_id,
+            provider = %input.model.provider_id,
+            model = %input.model.id,
+            "provider rejected thinking with an empty signature; requiring signatures"
+        );
+        return Ok(Outcome::RequireSignature);
     }
     if let Some(ev) = overflow.take() {
         publisher.publish(&ev).await?;
     }
     let recorded = publisher.record();
-    let unknown_finish = stream_failure.is_none()
-        && recorded.finish.as_ref().is_some_and(|f| f.finish == FinishReason::Unknown);
-    let llm_failure: Option<AIError> = provider_failure.clone().or_else(|| {
-        unknown_finish.then(|| {
-            AIError::new(
-                ErrorKind::InvalidProviderOutput { classification: Some("incomplete-stream".into()), route: None },
-                "The provider response ended with an unknown finish reason.",
-            )
+    // `Exit.isSuccess(stream)`: the provider stream ended, without an error or a defect.
+    let stream_ok = stream_failure.is_none() && stream_defect.is_none();
+    let unknown_finish = stream_ok && recorded.finish.as_ref().is_some_and(|f| f.finish == FinishReason::Unknown);
+    // A `content-filter` finish goes through the retry policy and hooks as a `ContentPolicyError` (#67757); the step's
+    // own failure (`provider.content-filter`) stays its error.
+    let content_filtered = recorded
+        .failure
+        .clone()
+        .filter(|_| stream_ok && recorded.finish.as_ref().is_some_and(|f| f.finish == FinishReason::ContentFilter));
+    let llm_failure: Option<AIError> = provider_failure
+        .clone()
+        .or_else(|| {
+            unknown_finish.then(|| {
+                AIError::new(
+                    ErrorKind::InvalidProviderOutput { classification: Some("incomplete-stream".into()), route: None },
+                    "The provider response ended with an unknown finish reason.",
+                )
+            })
         })
-    });
-    let llm_error = llm_failure.as_ref().filter(|_| !recorded.provider_failed).map(from_ai);
+        .or_else(|| content_filtered.as_ref().map(|f| AIError::new(ErrorKind::ContentPolicy, f.message.clone())));
+    // A stream defect after output started settles the assistant and its tools with that defect before it leaves the
+    // step (#68075).
+    let llm_error = content_filtered
+        .clone()
+        .or_else(|| llm_failure.as_ref().filter(|_| !recorded.provider_failed).map(from_ai))
+        .or_else(|| stream_defect.as_ref().filter(|_| recorded.output_started).map(crate::errors::unknown));
     if input.recover_continuation && llm_failure.as_ref().is_some_and(recovery_full) && !recorded.output_started {
         return Ok(Outcome::RecoverFull);
     }
     let retry = match (&llm_failure, &llm_error) {
-        (Some(f), Some(_)) if !f.is_context_overflow() => {
+        // Neither an overflow nor a rejection of the request's size or media is retried as sent.
+        (Some(f), Some(_))
+            if !matches!(
+                f.classification(),
+                Some(FailureClassification::ContextOverflow | FailureClassification::PayloadTooLarge | FailureClassification::MediaLimit)
+            ) =>
+        {
             let retryable = f.is_retryable() || (recorded.output_started && is_interrupted_stream(f));
             match (input.retry.decide_raw(f, retryable), &input.retry_hook, &llm_error) {
                 (None, _, _) => None,
@@ -464,7 +598,9 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     if interrupted {
         publisher.fail_assistant(aborted("Step interrupted")).await?;
     }
-    if llm_error.is_some() || (stream_failure.is_none() && !recorded.provider_failed) {
+    // Parsers may leave unfinished calls without an execution event. Skip when the provider already failed the step
+    // (a content filter, which also sets `llm_error`): its tools were settled above.
+    if !recorded.provider_failed && (llm_error.is_some() || stream_ok) {
         let missing = SessionError::new("tool.result-missing", "Provider did not return a tool result");
         let any = publisher.fail_unsettled_tools(&missing, "hosted")?;
         if any && llm_error.is_none() && recorded.finish.is_none() {
@@ -486,7 +622,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
             _ => None,
         };
         // What an endpoint says it charged beats the catalog; a reported zero is authoritative.
-        let usage = record.finish.as_ref().map(|f| (f.cost.unwrap_or_else(|| calculate_cost(&input.cost, &f.tokens)), f.tokens));
+        let usage = record.finish.as_ref().map(|f| (f.cost.unwrap_or_else(|| calculate_cost(&input.cost, &f.billed, f.context_tokens)), f.tokens));
         if record.failure.is_some() {
             publisher.publish_step_failure(usage.map(|u| u.0), usage.map(|u| u.1), end.clone(), files.clone()).await?;
         } else if let (Some(f), Some((cost, tokens))) = (&record.finish, usage) {
@@ -516,9 +652,17 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         }
         return Err(StepError::Defect(f.into()));
     }
+    if let Some(defect) = stream_defect {
+        return Err(StepError::Defect(defect));
+    }
     if !declines.is_empty() {
         if (input.location_closed)() {
             return Ok(Outcome::Completed { needs_continuation: true });
+        }
+        // A decline is the user stopping the turn, not a shutdown: it must release the claim, not resume on restart
+        // (#68079).
+        if let Some(stop) = &input.stop_reason {
+            stop().await;
         }
         return Err(StepError::Interrupted);
     }
@@ -534,7 +678,8 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     if stream_interrupted {
         return Err(StepError::Interrupted);
     }
-    let needs_continuation = !input.tool_choice_none && record.needs_continuation;
+    let ends_turn = ends_turn.load(std::sync::atomic::Ordering::SeqCst);
+    let needs_continuation = !ends_turn && !input.tool_choice_none && record.needs_continuation;
     if record.finish.as_ref().is_some_and(|f| f.finish == oc_schema::types::FinishReason::Length) {
         return Ok(Outcome::OutputLimit { needs_continuation });
     }

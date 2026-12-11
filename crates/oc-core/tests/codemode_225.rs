@@ -84,6 +84,8 @@ fn context(host: Arc<Host>, progress: Arc<Mutex<Vec<Metadata>>>) -> ToolContext 
     let dir = std::env::temp_dir();
     ToolContext {
         codemode: false,
+        parent_call_id: None,
+        calls: None,
         session_id: "ses_execute".into(),
         message_id: "msg_execute".into(),
         call_id: "call_execute".into(),
@@ -229,7 +231,7 @@ async fn fetch_asks_the_webfetch_permission() {
     assert_eq!(*hits.lock().unwrap(), vec!["POST /allowed".to_string()]);
     let asked = allowed.asked.lock().unwrap();
     assert_eq!(asked.len(), 1);
-    assert_eq!((asked[0].action.as_str(), &asked[0].resources, &asked[0].save), ("webfetch", &vec![url.clone()], &Some(vec!["*".to_string()])));
+    assert_eq!((asked[0].action.as_str(), &asked[0].resources, &asked[0].save), ("webfetch", &vec![url.clone()], &Some(vec![origin.clone(), format!("{origin}/*")])));
     assert_eq!(Value::Object(asked[0].metadata.clone().unwrap().into_iter().collect()), json!({ "method": "POST", "url": url }));
     assert_eq!((asked[0].session_id.as_str(), asked[0].agent.as_deref()), ("ses_execute", Some("build")));
     assert_eq!((asked[0].source.message_id.as_str(), asked[0].source.call_id.as_str()), ("msg_execute", "call_execute"));

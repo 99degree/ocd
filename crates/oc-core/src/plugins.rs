@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 100] = [
+pub const BUILTIN_PLUGINS: [&str; 105] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -64,6 +64,8 @@ pub const BUILTIN_PLUGINS: [&str; 100] = [
     "opencode.provider.digitalocean",
     "opencode.provider.github.copilot",
     "opencode.provider.gitlab",
+    // 2.4.5: Sign in with Google (AI Ultra), local builds only (`google_ai_plan`); nothing in a release build.
+    "opencode.provider.google-ai-plan",
     "opencode.provider.google.vertex",
     "opencode.provider.kilo",
     "opencode.provider.llmgateway",
@@ -92,7 +94,6 @@ pub const BUILTIN_PLUGINS: [&str; 100] = [
     "opencode.tool.patch",
     "opencode.prompt.openai",
     "opencode.prompt.anthropic",
-    "opencode.prompt.kimi",
     "opencode.prompt.arcee",
     "opencode.prompt.meta",
     "opencode.prompt.verbosity",
@@ -103,6 +104,8 @@ pub const BUILTIN_PLUGINS: [&str; 100] = [
     "opencode.tool.image-generate",
     // 2.4.1: on in releases (`generate_video`, while a video model is available).
     "opencode.tool.video-generate",
+    // 2.4.6: `classify` in Code Mode, while a decision model is available.
+    "opencode.tool.classify",
     "opencode.tools",
     // 2.4.1: adds `list_mcp_events` (2.3.0's `watch_mcp_event` behind the `mcp_events` flag before).
     "opencode.tools.mcp-events",
@@ -112,14 +115,19 @@ pub const BUILTIN_PLUGINS: [&str; 100] = [
     "opencode.tool.artifact",
     // 2.3.1: replaces `opencode.tool.schedule`; its tools and `/automation` need automations enabled (top-level `automations`, 2.4.1).
     "opencode.tool.automation",
-    // 2.4.1: machine paths (`machines`), `opencode.session.interrupt` (`full_codemode`) and session search
-    // (`sqlite_fts`); none adds a tool without its flag.
+    // 2.4.5: the `cancel` tool for background work, added only with `full_codemode`.
+    "opencode.tool.cancel",
+    // 2.4.3: the `cd` tool (`machines`). 2.4.1: machine paths (`machines`), `opencode.session.interrupt` (a Code
+    // Mode tool, `full_codemode` until 2.4.6) and session search (`sqlite_fts`).
+    "opencode.tool.cd",
     "opencode.tool.machine",
     "opencode.tool.session-interrupt",
     "opencode.tool.session-search",
     "opencode.tool.shell",
     "opencode.tool.skill",
     "opencode.tool.subagent",
+    // 2.4.3: `agent()` and `llm()` in Code Mode (`codemode_agents`); nothing without its flag.
+    "opencode.tool.codemode-agents",
     "opencode.tool.todo",
     "opencode.tool.webfetch",
     "opencode.tool.websearch",
@@ -141,6 +149,8 @@ pub const BUILTIN_PLUGINS: [&str; 100] = [
     "opencode.config.tool-output",
     "opencode.config.compatibility",
     "opencode.config.skill",
+    // 2.4.3: skills from MCP servers (`mcp_skills`); nothing without its flag.
+    "opencode.mcp.skill",
     "opencode.config.provider",
     // Runs the dynamic npm SDK loader after SDK, instance and external plugins registered their `sdk` hooks (#60380).
     "opencode.provider.dynamic",
@@ -149,7 +159,7 @@ pub const BUILTIN_PLUGINS: [&str; 100] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 81;
+const POST_START: usize = 85;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {
@@ -251,6 +261,7 @@ pub fn tool_plugin(tool: &dyn Tool) -> Option<&'static str> {
         "grep" => "opencode.tool.grep",
         oc_tools::tools::image_generate::NAME => "opencode.tool.image-generate",
         oc_tools::tools::video_generate::NAME => "opencode.tool.video-generate",
+        oc_tools::tools::classify::NAME => oc_tools::tools::classify::PLUGIN_ID,
         "list_mcp_resources" | "read_mcp_resource" => "opencode.tools.mcp-resources",
         "question" => "opencode.tool.question",
         "read" => "opencode.tool.read",
@@ -267,6 +278,11 @@ pub fn tool_plugin(tool: &dyn Tool) -> Option<&'static str> {
             crate::mcp_events::PLUGIN_ID
         }
         _ if crate::console_watches::is_watch_tool(tool) => crate::console_config::PLUGIN_ID,
+        _ if crate::session_interrupt_tool::is_interrupt_tool(tool) => crate::session_interrupt_tool::PLUGIN_ID,
+        "cd" if tool.options().namespace.is_none() => oc_tools::tools::machine::CD_PLUGIN_ID,
+        _ if oc_tools::tools::machine::is_machine_tool(tool) => oc_tools::tools::machine::MACHINE_PLUGIN_ID,
+        crate::cancel_tool::NAME if tool.options().namespace.is_none() && !tool.options().codemode => crate::cancel_tool::PLUGIN_ID,
+        _ if crate::session_search::tools::is_search_tool(tool) => crate::session_search::tools::PLUGIN_ID,
         _ if matches!(tool.options().namespace.as_deref(), Some("opencode" | "opencode.session")) => "opencode.tools",
         _ => return None,
     })
@@ -276,6 +292,10 @@ pub fn tool_plugin(tool: &dyn Tool) -> Option<&'static str> {
 pub fn tool_handle(id: &str) -> String {
     format!("rs:tool.{id}")
 }
+
+/// The native function behind a plugin tool's `context.tool.call(name, input)` (2.4.3): the helper calls it with the
+/// calling tool's call ID, the name and the input.
+pub const TOOL_CALL_HANDLE: &str = "rs:tool-call";
 
 /// Native function handle of a command.
 pub fn command_handle(name: &str) -> String {
@@ -379,6 +399,8 @@ pub struct Plugins {
     app_info: Value,
     /// The built-in GitHub Copilot plugin's runtime state and hooks.
     pub copilot: Arc<crate::copilot::Copilot>,
+    /// The Sign in with ChatGPT account list and the OpenRouter user models (2.4.5).
+    pub account_models: Arc<crate::account_models::AccountModels>,
     /// The built-in OpenAI provider plugins' loaded sign-in state.
     pub openai: Arc<crate::openai::OpenAi>,
     /// The built-in Azure provider plugin's Entra ID token hooks.
@@ -413,6 +435,9 @@ pub struct Plugins {
     /// Decoded catalog transform results per (location, domain): (revision, input hash, value).
     catalog_cache: Mutex<HashMap<(String, String), (u64, u64, CatalogValue)>>,
     watched: Mutex<HashSet<PathBuf>>,
+    /// Configured local plugin targets watched as trees (`watchConfiguredSources`), each folder below them except
+    /// `FSUtil.ignoreGlobs`' (2.4.3, #66471).
+    trees: Mutex<HashSet<PathBuf>>,
     /// Bumped whenever cached plugin `provider`/`model`/`integration` results are dropped (a
     /// reload, new registrations, a (re)activation): part of [`Plugins::catalog_state`].
     catalog_epoch: std::sync::atomic::AtomicU64,
@@ -450,6 +475,7 @@ impl Plugins {
             local: crate::local_providers::LocalProviders::new(bus.clone(), me.clone()),
             db,
             copilot: crate::copilot::Copilot::new(bus.clone(), version),
+            account_models: crate::account_models::AccountModels::new(bus.clone(), version),
             openai: Arc::new(crate::openai::OpenAi::new()),
             azure: Arc::default(),
             browsers: crate::browser::Browsers::new(bus.clone(), version, cache),
@@ -471,6 +497,7 @@ impl Plugins {
             websearch_by_key: Mutex::new(HashMap::new()),
             catalog_cache: Mutex::new(HashMap::new()),
             watched: Mutex::new(HashSet::new()),
+            trees: Mutex::new(HashSet::new()),
             catalog_epoch: std::sync::atomic::AtomicU64::new(0),
             published: Mutex::new(HashMap::new()),
             projector: RwLock::new(None),
@@ -834,6 +861,45 @@ impl Plugins {
         if oc_config::discovery::filewatcher_disabled() || !self.watched.lock().insert(file.clone()) {
             return;
         }
+        self.watch_path(&file);
+    }
+
+    /// `watchConfiguredSources`: a configured local plugin outside the config roots is watched where it lives, a
+    /// folder with every folder below it except dependency and VCS folders (`ignore: FSUtil.ignoreGlobs`, 2.4.3
+    /// #66471), so `bun install` or a commit there doesn't reload plugins. Watches start on first sighting and stay.
+    fn watch_configured(&self, target: &Path) {
+        if oc_config::discovery::filewatcher_disabled() || !self.trees.lock().insert(target.to_path_buf()) {
+            return;
+        }
+        if target.is_dir() {
+            self.watch_folders(target);
+        } else {
+            self.watch_path(target);
+        }
+    }
+
+    /// Watches `folder` and the folders below it that no ignored folder holds.
+    fn watch_folders(&self, folder: &Path) {
+        let mut pending = vec![folder.to_path_buf()];
+        while let Some(next) = pending.pop() {
+            self.watch_path(&next);
+            let Ok(entries) = std::fs::read_dir(&next) else { continue };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let ignored = name.to_str().is_some_and(|n| oc_config::discovery::IGNORED_DIRECTORIES.contains(&n));
+                if !ignored && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    pending.push(entry.path());
+                }
+            }
+        }
+    }
+
+    /// Whether a change at `path` comes from a watched tree, outside its ignored folders.
+    fn in_tree(&self, path: &Path) -> bool {
+        self.trees.lock().iter().any(|root| in_tree(root, path))
+    }
+
+    fn watch_path(&self, file: &Path) {
         let mut watcher = self.watcher.lock();
         if watcher.is_none() {
             let weak = self.me.clone();
@@ -870,22 +936,28 @@ impl Plugins {
         }
         if let Some(w) = watcher.as_mut() {
             use notify::Watcher;
-            if let Err(error) = w.watch(&file, notify::RecursiveMode::NonRecursive) {
+            if let Err(error) = w.watch(file, notify::RecursiveMode::NonRecursive) {
                 tracing::debug!(%error, file = %file.display(), "cannot watch plugin file");
             }
         }
     }
 
     async fn files_changed(&self, files: &[PathBuf]) {
-        let targets: Vec<Arc<Location>> = {
+        // A folder created in a watched tree is watched too.
+        for file in files.iter().filter(|f| f.is_dir() && self.in_tree(f)) {
+            self.watch_folders(file);
+        }
+        // Changes a module the plugin loaded did not make count only outside the ignored folders of a configured
+        // target (2.4.3, #66471).
+        let counted: Vec<&PathBuf> = {
             let watched = self.watched.lock();
+            files.iter().filter(|f| watched.contains(*f) || self.in_tree(f)).collect()
+        };
+        let targets: Vec<Arc<Location>> = {
             let locations = self.locations.lock();
             locations
                 .values()
-                .filter(|s| {
-                    files.iter().any(|f| watched.contains(f) && s.locals.iter().any(|l| f.starts_with(l) || f == l))
-                        || files.iter().any(|f| s.locals.iter().any(|l| f.starts_with(l)))
-                })
+                .filter(|s| counted.iter().any(|f| s.locals.iter().any(|l| f.starts_with(l) || *f == l)))
                 .filter_map(|s| s.location.clone())
                 .collect()
         };
@@ -1015,6 +1087,10 @@ impl Plugins {
                     _ => None,
                 })
                 .collect();
+        }
+        let locals = self.locations.lock().get(&key).map(|s| s.locals.clone()).unwrap_or_default();
+        for target in &locals {
+            self.watch_configured(target);
         }
         let browser = self.browser_generation(&key);
         let warming = self.generation_through(&key, crate::warming::PLUGIN_ID);
@@ -1159,6 +1235,7 @@ impl Plugins {
     pub async fn close(&self, key: &str) {
         self.browsers.close_location(key);
         self.copilot.close(key);
+        self.account_models.close(key);
         // The Claude Agent plugin's scope ends; live `claude` processes are handed over to the next owner.
         self.claude.close(key);
         self.local.close(key);
@@ -1405,6 +1482,9 @@ impl Plugins {
 
     /// Calls a native (`rs:`) function handle on behalf of a plugin.
     pub async fn invoke_native(&self, location: &LocationRef, handle: &str, args: Vec<Value>) -> Result<Value, ApiError> {
+        if handle == TOOL_CALL_HANDLE {
+            return self.call_tool(args).await;
+        }
         let f = self.natives.lock().get(&location.key()).and_then(|m| m.get(handle).cloned());
         match f {
             Some(f) => f(args).await,
@@ -1470,6 +1550,10 @@ impl Plugins {
                 crate::skills::add(&mut builtin, skill);
             }
         }
+        // `opencode.tool.codemode-agents` (with `codemode_agents`) adds the "Code Mode agents" skill.
+        if oc_config::flag::enabled(&location.entries, "codemode_agents") && self.builtin_enabled(&location.key, crate::codemode_agents::PLUGIN_ID) {
+            crate::skills::add(&mut builtin, crate::codemode_agents::skill());
+        }
         let builtin = if self.host.get().is_some() {
             // The files travel with the snapshot: a plugin's `add` (which takes no files) or `remove` drops a skill's
             // files, `update` keeps them (`Skill` editor).
@@ -1498,6 +1582,14 @@ impl Plugins {
         let compat = self.builtin_enabled(&location.key, "opencode.config.compatibility");
         let config = self.builtin_enabled(&location.key, "opencode.config.skill");
         let mut skills = crate::skills::with_sources(builtin, location, global, compat, config).await;
+        // `opencode.mcp.skill` (with `mcp_skills`) registers the skills MCP servers serve after every other source,
+        // under IDs no other skill has.
+        if self.builtin_enabled(&location.key, "opencode.mcp.skill")
+            && let Some(mcp) = crate::mcp_skills::get(&location.key)
+        {
+            let local: std::collections::HashSet<String> = skills.iter().map(|s| s.id.clone()).collect();
+            skills.extend(mcp.skills(&|id| local.contains(id)));
+        }
         let policies = self.policies(location);
         skills.retain(|skill| crate::policy::skill_allowed(&policies, &skill.id));
         skills
@@ -1507,6 +1599,21 @@ impl Plugins {
     pub async fn references(&self, location: &Location, global: &oc_util::Global) -> Vec<crate::reference::Info> {
         let configured =
             if self.builtin_enabled(&location.key, "opencode.config.reference") { crate::reference::list(location, global) } else { vec![] };
+        // `opencode.home-memory` (a `pre` plugin) adds the `files` workspace first; a configured `files` replaces it.
+        let configured = if self.builtin_enabled(&location.key, crate::home_memory::PLUGIN_ID)
+            && oc_config::flag::enabled(&location.entries, "home_memory")
+        {
+            let mut out = vec![crate::home_memory::reference(global)];
+            for info in configured {
+                match out.iter_mut().find(|i| i.name == info.name) {
+                    Some(existing) => *existing = info,
+                    None => out.push(info),
+                }
+            }
+            out
+        } else {
+            configured
+        };
         if self.host.get().is_none() {
             return configured;
         }
@@ -2027,6 +2134,21 @@ impl Plugins {
         result
     }
 
+    /// `context.tool.call` from a running plugin tool (2.4.3, #66919): `args` are the calling call's ID, the tool's
+    /// name and its input. The call runs nested in the caller's, with the request's checks and hooks; a failure
+    /// crosses as the `Tool.Error` (or decline) a native tool's would.
+    async fn call_tool(&self, args: Vec<Value>) -> Result<Value, ApiError> {
+        let parent = args.first().and_then(Value::as_str).unwrap_or_default().to_string();
+        let name = args.get(1).and_then(Value::as_str).unwrap_or_default().to_string();
+        let input = args.get(2).cloned().unwrap_or(Value::Null);
+        let ctx = self.inflight.lock().get(&parent).cloned().ok_or_else(|| ApiError::new(format!("Tool call context is unavailable: {parent}")))?;
+        let result = match ctx.calls.clone() {
+            Some(calls) => calls.call(&ctx, &name, input).await,
+            None => Err(ToolError::new(format!("No tool named \"{name}\" is available to this call."))),
+        };
+        result.map(|result| result_json(&result)).map_err(native_tool_error)
+    }
+
     /// Executes a plugin command handle (`Command.execute`).
     pub async fn execute_command(&self, key: &str, handle: &str, invocation: Value) -> Result<(), String> {
         let host = self.host.get().ok_or_else(|| "Plugin host is not running".to_string())?;
@@ -2242,6 +2364,7 @@ fn skill_from_json(v: &Value) -> Option<oc_config::sources::Skill> {
         path: PathBuf::from(v.get("path").and_then(Value::as_str).unwrap_or_default()),
         content: v.get("content").and_then(Value::as_str).unwrap_or_default().to_string(),
         files: Vec::new(),
+        origin: None,
     })
 }
 
@@ -2271,9 +2394,17 @@ fn options_json(options: &ToolOptions) -> Value {
     if let Some(p) = &options.permission {
         v.insert("permission".into(), json!(p));
     }
-    // 2.4.1 pins a tool with `codemode: { pinned: true }` (#65208).
-    if options.codemode && options.pinned {
-        v.insert("codemode".into(), json!({ "pinned": true }));
+    // 2.4.1 pins a tool with `codemode: { pinned: true }` (#65208); 2.4.5 marks one safe to repeat with
+    // `idempotent: true`.
+    if options.codemode && (options.pinned || options.idempotent) {
+        let mut codemode = serde_json::Map::new();
+        if options.pinned {
+            codemode.insert("pinned".into(), json!(true));
+        }
+        if options.idempotent {
+            codemode.insert("idempotent".into(), json!(true));
+        }
+        v.insert("codemode".into(), Value::Object(codemode));
     } else {
         v.insert("codemode".into(), json!(options.codemode));
     }
@@ -2291,6 +2422,7 @@ fn options_from_json(v: Option<&Value>) -> ToolOptions {
         permission: get("permission").and_then(Value::as_str).map(String::from),
         codemode: codemode.and_then(Value::as_bool) != Some(false),
         pinned: pinned == Some(true),
+        idempotent: codemode.and_then(|c| c.get("idempotent")).and_then(Value::as_bool) == Some(true),
     }
 }
 
@@ -3019,6 +3151,25 @@ impl PluginApi for CoreApi {
 mod tests {
     use super::{activation_notifications, skill_files_from_json, skill_files_json};
 
+    /// 2.4.5's `internal.ts`: `cancel` after `automation` and before `cd`, `cd` before `machine`, `codemode-agents`
+    /// after `subagent` in `pre`, `google-ai-plan` among the providers, and `opencode.mcp.skill` after
+    /// `opencode.config.skill` in `post`, which starts with `opencode.config.instruction`.
+    #[test]
+    fn the_2_4_5_builtins_in_upstream_order() {
+        let ids = super::internal_plugins();
+        let after = |list: &[String], id: &str| list[list.iter().position(|x| x == id).unwrap() + 1].clone();
+        assert_eq!(ids.pre.last().unwrap(), "opencode.warming");
+        assert_eq!(ids.post.first().unwrap(), "opencode.config.instruction");
+        assert_eq!(after(&ids.pre, "opencode.tool.automation"), "opencode.tool.cancel");
+        assert_eq!(after(&ids.pre, "opencode.tool.cancel"), "opencode.tool.cd");
+        assert_eq!(after(&ids.pre, "opencode.provider.gitlab"), "opencode.provider.google-ai-plan");
+        assert_eq!(after(&ids.pre, "opencode.provider.google-ai-plan"), "opencode.provider.google.vertex");
+        assert_eq!(after(&ids.pre, "opencode.tool.cd"), "opencode.tool.machine");
+        assert_eq!(after(&ids.pre, "opencode.tool.subagent"), "opencode.tool.codemode-agents");
+        assert_eq!(after(&ids.post, "opencode.config.skill"), "opencode.mcp.skill");
+        assert_eq!(after(&ids.post, "opencode.mcp.skill"), "opencode.config.provider");
+    }
+
     /// The skill domain's files cross the sidecar as `[[id, [[path, text]]]]`; skills without files are left out.
     #[test]
     fn skill_files_round_trip() {
@@ -3030,6 +3181,7 @@ mod tests {
             path: format!("skill://{id}/SKILL.md").into(),
             content: String::new(),
             files: files.into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+            origin: None,
         };
         let json = skill_files_json(&[skill("deploy", vec![("a.md", "A"), ("b/c.sh", "C")]), skill("plain", vec![])]);
         assert_eq!(json, serde_json::json!([["deploy", [["a.md", "A"], ["b/c.sh", "C"]]]]));
@@ -3051,5 +3203,32 @@ mod tests {
         assert_eq!(order, ["skill", "provider", "model", "websearch", "integration", "command", "agent", "reference"]);
         let order: Vec<&str> = activation_notifications(false, false).collect();
         assert_eq!(order, ["skill", "websearch", "integration", "command", "agent", "reference"]);
+    }
+}
+
+/// Whether `path` is `root` or below it outside the folders `FSUtil.ignoreGlobs` names (`node_modules`, `.git`, ...).
+fn in_tree(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|rel| {
+        !rel.components().any(|c| c.as_os_str().to_str().is_some_and(|n| oc_config::discovery::IGNORED_DIRECTORIES.contains(&n)))
+    })
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::in_tree;
+    use std::path::Path;
+
+    // 2.4.3 (#66471): a configured plugin folder's watch ignores its dependency and VCS folders.
+    #[test]
+    fn a_configured_plugin_folder_ignores_dependency_and_vcs_folders() {
+        let root = Path::new("/p/tree");
+        for counted in ["/p/tree", "/p/tree/server.ts", "/p/tree/lib/a.ts", "/p/tree/gitx/a"] {
+            assert!(in_tree(root, Path::new(counted)), "{counted}");
+        }
+        for ignored in ["/p/tree/node_modules", "/p/tree/node_modules/x/index.js", "/p/tree/.git/HEAD", "/p/tree/lib/__pycache__/a", "/p/tree/.venv/x", "/p/other/a.ts"] {
+            assert!(!in_tree(root, Path::new(ignored)), "{ignored}");
+        }
+        // The root itself may sit inside an ignored folder.
+        assert!(in_tree(Path::new("/p/node_modules/pkg"), Path::new("/p/node_modules/pkg/index.ts")));
     }
 }

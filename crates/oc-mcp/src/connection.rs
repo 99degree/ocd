@@ -27,20 +27,35 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(5_000);
 /// SEP-2243 HeaderMismatch; the SDK does not export the constant.
 const HEADER_MISMATCH: i64 = -32020;
 
+/// Why connecting the same way again would fail the same way (`ConnectError.refusal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The server was reached but refused or broke the handshake, so only different connect options might succeed.
+    Answered,
+    /// The server isn't there: a local command or working directory that doesn't exist, or a URL that answers 404 or
+    /// 410.
+    Missing,
+}
+
 /// Why a connect failed (`MCP.NeedsAuthError` / `MCP.ConnectError`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectError {
     #[error("{message}")]
     NeedsAuth { server: String, message: String },
-    /// `answered`: the server was reached but refused or broke the handshake, so connecting again, or differently,
-    /// would not necessarily fail the same way.
     #[error("{message}")]
-    Connect { server: String, message: String, answered: bool },
+    Connect { server: String, message: String, refusal: Option<Refusal> },
 }
 
 impl ConnectError {
     pub fn connect(server: &str, message: impl Into<String>) -> ConnectError {
-        ConnectError::Connect { server: server.to_string(), message: message.into(), answered: false }
+        ConnectError::Connect { server: server.to_string(), message: message.into(), refusal: None }
+    }
+
+    pub fn refusal(&self) -> Option<Refusal> {
+        match self {
+            ConnectError::Connect { refusal, .. } => *refusal,
+            ConnectError::NeedsAuth { .. } => None,
+        }
     }
 }
 
@@ -59,6 +74,8 @@ pub struct ConnectOptions<'a> {
     /// Experimental: declares MCP Events, a beta extension, and exposes [`crate::events::Events`] for a 2026-07-28
     /// server that offers them.
     pub events: bool,
+    /// Experimental: declares MCP Skills, a beta extension, for a server that offers them with resources.
+    pub skills: bool,
 }
 
 type Callback = Arc<dyn Fn() + Send + Sync>;
@@ -80,6 +97,67 @@ pub struct Connection {
     closed: Mutex<bool>,
     /// MCP Events, when the connection declared them and negotiated 2026-07-28 with a server that offers them.
     events: Option<Arc<crate::events::EventsState>>,
+    /// Holds the list-change listen stream of a 2026-07-28 connection open.
+    listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// MCP Skills, when the connection declared them and the server offers them with resources.
+    skills: bool,
+}
+
+/// On a modern connection list changes arrive on the `subscriptions/listen` stream opened during connect, which the
+/// client never reopens. Held for the connection's life like the event list listen: a listen the server ends or
+/// drops, or that failed to open, is reopened after the same backoff (`reopen`), then each list is relisted to catch
+/// changes missed while it was closed. A refusal is not retried.
+fn hold_list_changes(server: &str, client: &Arc<Client>, timeout: Duration) -> Option<tokio::task::JoinHandle<()>> {
+    if !client.is_modern() {
+        return None;
+    }
+    let filter = client.list_changed_filter()?;
+    let opened = client.take_auto_listen();
+    let (weak, server) = (Arc::downgrade(client), server.to_string());
+    Some(tokio::spawn(async move {
+        let mut opened = opened;
+        let mut attempt = 0;
+        loop {
+            let error = match opened.take() {
+                Some(mut listen) => {
+                    let _ = (&mut listen.closed).await;
+                    McpError::other("the server closed the listen stream")
+                }
+                None => {
+                    let Some(client) = weak.upgrade() else { return };
+                    match client.listen(filter.clone(), timeout, None).await {
+                        Ok(mut listen) => {
+                            client.relist_all();
+                            drop(client);
+                            let _ = (&mut listen.closed).await;
+                            McpError::other("the server closed the listen stream")
+                        }
+                        Err(error) => error,
+                    }
+                }
+            };
+            tracing::warn!(server = %server, error = %error.describe(), "MCP list change listener stopped");
+            if matches!(error, McpError::Protocol { .. } | McpError::UnsupportedProtocolVersion { .. }) {
+                return;
+            }
+            tokio::time::sleep(crate::events::reopen_delay(attempt)).await;
+            attempt += 1;
+        }
+    }))
+}
+
+/// MCP Skills results on 2026-07-28 extend `CacheableResult`, so a page without `ttlMs` and `cacheScope` is invalid;
+/// the 2025-11-25 backport has neither.
+fn cache_fields(result: &Value, modern: bool) -> Result<(), McpError> {
+    if !modern {
+        return Ok(());
+    }
+    let ttl = result.get("ttlMs").and_then(Value::as_u64).is_some();
+    let scope = matches!(result.get("cacheScope").and_then(Value::as_str), Some("public" | "private"));
+    if ttl && scope {
+        return Ok(());
+    }
+    Err(McpError::sdk(crate::error::SdkErrorCode::InvalidResult, "Invalid result: ttlMs and cacheScope are required"))
 }
 
 /// `file://` URL for a directory (`pathToFileURL(directory).href`).
@@ -187,6 +265,7 @@ async fn initialize(
             client_info: options.client_info,
             roots: options.roots,
             events: options.events,
+            skills: options.skills,
             negotiation: Some(protocol),
             probe: (protocol == Protocol::Auto).then(|| PROBE_TIMEOUT.min(configured)),
             startup,
@@ -205,6 +284,7 @@ struct Handshake<'a> {
     client_info: &'a ClientInfo,
     roots: bool,
     events: bool,
+    skills: bool,
     negotiation: Option<crate::config::Protocol>,
     /// How long the version probe waits, when shorter than `startup`.
     probe: Option<Duration>,
@@ -230,6 +310,7 @@ async fn handshake(
             root_uri: file_url(options.directory),
             without_roots: !options.roots,
             events: options.events,
+            skills: options.skills,
         },
     );
     let name = server.to_string();
@@ -260,8 +341,31 @@ fn map_failure(
     error: McpError,
 ) -> McpError {
     // A tool call that relists first can fail with the list's already mapped expiry.
-    if matches!(error, McpError::SessionExpired { .. }) {
+    if matches!(
+        error,
+        McpError::SessionExpired { .. }
+            | McpError::RequestInterrupted { .. }
+            | McpError::ReplyLost { .. }
+            | McpError::NeedsAuth { .. }
+    ) {
         return error;
+    }
+    // The server refused the credential even after a refresh, or there is none it would take: only a new login helps.
+    // A 403 for more scope is left to fail the one request: servers ask for it per tool, and a new login asks for the
+    // scope of the first challenge, so ending the connection would only take the server's other tools down with it.
+    if matches!(
+        error,
+        McpError::Unauthorized(_) | McpError::Http { code: SdkErrorCode::ClientHttpAuthentication, .. }
+    ) {
+        return McpError::NeedsAuth { server: server.to_string(), message: error.describe() };
+    }
+    // Upstream's SDK patch fails a request whose response stream ended once nothing is left to resume it from.
+    if error.sdk_code() == Some(SdkErrorCode::ResponseStreamEnded) {
+        return McpError::ReplyLost { server: server.to_string() };
+    }
+    // Reconnecting after an expiry closes this client, aborting any other calls still in flight on it.
+    if session.lock().reported && error.is_connection_closed() {
+        return McpError::RequestInterrupted { server: server.to_string() };
     }
     let status = error.http_status();
     let Some(status) = status else { return McpError::other(explain(&error, last_error)) };
@@ -272,7 +376,10 @@ fn map_failure(
         McpError::Http { text, .. } => text.clone().unwrap_or_default(),
         _ => String::new(),
     };
-    let expired = status == 404 || (status == 400 && text.contains("Bad Request: Server not initialized"));
+    // Some servers answer a method they don't implement with a 404 that carries a JSON-RPC method-not-found error.
+    let expired = (status == 404 && !method_not_found(&text))
+        || (status == 400
+            && (text.contains("Bad Request: Server not initialized") || text.contains("No valid session ID provided")));
     if !expired {
         return McpError::other(explain(&error, last_error));
     }
@@ -291,23 +398,46 @@ fn map_failure(
     McpError::SessionExpired { server: server.to_string() }
 }
 
+/// `decodeMethodNotFound`: a body of `{"error": {"code": -32601, ...}, ...}`.
+fn method_not_found(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| value.get("error")?.get("code")?.as_f64())
+        .is_some_and(|code| code == crate::error::codes::METHOD_NOT_FOUND as f64)
+}
+
 /// The execution timeout of an attached client's tool calls (`ATTACHED_EXECUTION_TIMEOUT`).
 pub const ATTACHED_EXECUTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 fn connect_error(server: &str, error: &McpError, last_error: &Mutex<Option<String>>) -> ConnectError {
-    match error {
+    let cause = error.negotiated();
+    // A server that refuses a token it just saw refreshed needs a new login; connecting again would refresh in a loop.
+    match cause {
         McpError::Unauthorized(message) | McpError::InsufficientScope(message) => {
-            ConnectError::NeedsAuth { server: server.to_string(), message: message.clone() }
+            return ConnectError::NeedsAuth { server: server.to_string(), message: message.clone() };
         }
-        McpError::UnsupportedProtocolVersion { message, supported, .. } => ConnectError::connect(
+        McpError::Http { code: SdkErrorCode::ClientHttpAuthentication, message, .. } => {
+            return ConnectError::NeedsAuth { server: server.to_string(), message: message.clone() };
+        }
+        _ => {}
+    }
+    if let McpError::UnsupportedProtocolVersion { message, supported, .. } = error {
+        return ConnectError::connect(
             server,
             format!(
                 "{message}; the server supports {}. Set \"protocol\" for this server to one of those or to \"legacy\".",
                 supported.join(", ")
             ),
-        ),
-        other => ConnectError::Connect { server: server.to_string(), message: explain(other, last_error), answered: !other.repeats() },
+        );
     }
+    let refusal = if cause.missing() {
+        Some(Refusal::Missing)
+    } else if cause.repeats() {
+        None
+    } else {
+        Some(Refusal::Answered)
+    };
+    ConnectError::Connect { server: server.to_string(), message: explain(error, last_error), refusal }
 }
 
 impl Connection {
@@ -321,7 +451,7 @@ impl Connection {
         elicitation: Option<Arc<dyn ElicitationHandler>>,
         client_info: &ClientInfo,
     ) -> Result<Connection, ConnectError> {
-        Self::open(ConnectOptions { server, config, directory, auth_provider, elicitation, client_info, roots: true, events: false })
+        Self::open(ConnectOptions { server, config, directory, auth_provider, elicitation, client_info, roots: true, events: false, skills: false })
             .await
     }
 
@@ -409,15 +539,20 @@ impl Connection {
                         initialize(options, transport, rx, last_error, protocol, startup).await
                     }
                 };
-                // Over HTTP an unanswered auto probe looks like an outage, but slow legacy servers may still
-                // initialize within what is left of the startup timeout.
+                // Over HTTP an unanswered auto probe looks like an outage and a 5xx answer like a failed connect, but
+                // slow legacy servers may still initialize within what is left of the startup timeout, and many
+                // (Spring AI among them) answer the unknown server/discover with a 500.
                 let negotiate = |url: Url| {
                     let open = &open;
                     async move {
                         match open(url.clone(), protocol, startup).await {
                             Err(error)
                                 if protocol == Protocol::Auto
-                                    && error.sdk_code() == Some(SdkErrorCode::RequestTimeout) =>
+                                    && (error.sdk_code() == Some(SdkErrorCode::RequestTimeout)
+                                        || matches!(
+                                            error,
+                                            McpError::Http { code: SdkErrorCode::EraNegotiationFailed, .. }
+                                        )) =>
                             {
                                 let now = Instant::now();
                                 if now < deadline { open(url, Protocol::Legacy, deadline - now).await } else { Err(error) }
@@ -454,6 +589,11 @@ impl Connection {
                 Arc::new(move |error| map_failure(&client, &name, &session, &last_error, error));
             crate::events::EventsState::start(server, opened.client.clone(), catalog, failure)
         });
+        let listener = hold_list_changes(server, &opened.client, catalog);
+        // MCP Skills (SEP-2640), a beta extension, serves skill files as resources.
+        let skills = options.skills
+            && opened.client.has_resources()
+            && crate::skills::declared(opened.client.server_capabilities().as_ref());
         Ok(Connection {
             server: server.to_string(),
             client: opened.client,
@@ -463,6 +603,8 @@ impl Connection {
             execution: Duration::from_millis(TimeoutConfig::execution_ms(config.timeout())),
             closed: Mutex::new(false),
             events,
+            listener: Mutex::new(listener),
+            skills,
         })
     }
 
@@ -487,6 +629,7 @@ impl Connection {
                 client_info,
                 roots: true,
                 events: false,
+                skills: false,
                 negotiation: Some(crate::config::Protocol::Legacy),
                 probe: None,
                 startup: Duration::from_millis(TimeoutConfig::startup_ms(None)),
@@ -506,6 +649,8 @@ impl Connection {
             execution: ATTACHED_EXECUTION_TIMEOUT,
             closed: Mutex::new(false),
             events: None,
+            listener: Mutex::new(None),
+            skills: false,
         })
     }
 
@@ -662,6 +807,79 @@ impl Connection {
     }
 
     /// `tools/call` with `arguments: args ?? {}` and `_meta["ai.opencode/sessionID"]` when known.
+    /// MCP Skills, when the connection declared them and the server offers them with resources. Experimental: MCP
+    /// Skills is a beta extension.
+    pub fn offers_skills(&self) -> bool {
+        self.skills
+    }
+
+    /// Every valid skill the server lists (`skills/list`, every page); invalid entries are logged and skipped. No file
+    /// is read.
+    pub async fn skills(&self) -> Result<Vec<crate::skills::SkillEntry>, McpError> {
+        let options = self.catalog_options();
+        let modern = self.modern();
+        let items = self
+            .list_value("list MCP skills", || {
+                self.client.list_checked(crate::skills::SKILLS_LIST_METHOD, "skills", &options, |page| cache_fields(page, modern))
+            })
+            .await?;
+        let (skills, invalid) = crate::skills::partition_entries(&items);
+        for entry in invalid {
+            tracing::warn!(server = %self.server, uri = ?entry.uri, reason = %entry.reason, "skipping invalid MCP skill");
+        }
+        Ok(skills)
+    }
+
+    /// One skill by its `SKILL.md` URI, listed or not (`skills/get`). No file is read.
+    pub async fn get_skill(&self, uri: &str) -> Result<crate::skills::SkillEntry, McpError> {
+        let result = self.request("get MCP skill", crate::skills::SKILLS_GET_METHOD, json!({"uri": uri}), false, None).await?;
+        let invalid = |message: String| McpError::sdk(crate::error::SdkErrorCode::InvalidResult, message);
+        cache_fields(&result, self.modern()).map_err(|e| self.failure(e))?;
+        let entry = match crate::skills::check_entry(result.get("skill").unwrap_or(&Value::Null)) {
+            Ok(entry) => entry,
+            Err(problems) => return Err(invalid(format!("skills/get returned an invalid entry for {uri}: {}", problems.join("; ")))),
+        };
+        let listed = crate::skills::entry_uri(&entry);
+        if crate::skills::uri::canonical_uri(listed) != crate::skills::uri::canonical_uri(uri) {
+            return Err(invalid(format!("skills/get for {uri} returned {listed}")));
+        }
+        Ok(entry)
+    }
+
+    /// Reads one file of a listed skill, its `SKILL.md` when `reference` is `None`, and checks its size, digest and,
+    /// for `SKILL.md`, frontmatter against the entry.
+    pub async fn read_skill(&self, entry: &crate::skills::SkillEntry, reference: Option<&str>) -> Result<crate::skills::SkillFile, McpError> {
+        use crate::skills::ReadFailure;
+        let failure = |failure: ReadFailure| match failure {
+            ReadFailure::Mismatch { check, uri, message } => McpError::SkillMismatch { uri, check: check.as_str().to_string(), message },
+            ReadFailure::Invalid(message) => McpError::sdk(crate::error::SdkErrorCode::InvalidResult, message),
+        };
+        let result = async {
+            if let Err(problems) = crate::skills::check_entry(&Value::Object(entry.clone())) {
+                return Err(McpError::other(format!(
+                    "{} is not a valid skill entry: {}",
+                    crate::skills::entry_uri(entry),
+                    problems.join("; ")
+                )));
+            }
+            let target = crate::skills::resolve_target(entry, reference).map_err(failure)?;
+            let read = self.request("read MCP resource", "resources/read", json!({"uri": target.uri}), false, None).await?;
+            // On 2026-07-28 a read result is cacheable too.
+            if cache_fields(&read, self.modern()).is_err() {
+                return Err(McpError::sdk(
+                    crate::error::SdkErrorCode::InvalidResult,
+                    "Invalid result for resources/read: ttlMs and cacheScope are required",
+                ));
+            }
+            crate::skills::verify(entry, &target, &read).map_err(failure)
+        }
+        .await;
+        if let Err(error) = &result {
+            tracing::warn!(server = %self.server, error = %error, "failed to read MCP skill file");
+        }
+        result
+    }
+
     pub async fn call_tool(&self, name: &str, args: Option<Value>, session_id: Option<&str>) -> Result<CallToolResult, McpError> {
         self.call_tool_for(name, args, session_id, None).await
     }
@@ -724,6 +942,9 @@ impl Connection {
         if let Some(events) = &self.events {
             events.stop();
         }
+        if let Some(listener) = self.listener.lock().take() {
+            listener.abort();
+        }
         let transport = self.client.transport().clone();
         let reported = self.session.lock().reported;
         if transport.session_id().is_some() && !reported {
@@ -759,6 +980,10 @@ pub fn rejects_unknown_query(url: &Url) -> bool {
     if ZOHO.is_match(&host) {
         return true;
     }
+    // Dropbox MCP returns 429, which the configured-URL retry does not cover.
+    if host == "mcp.dropbox.com" {
+        return true;
+    }
     // Loopback servers run on this machine (Figma Desktop's Dev Mode MCP returns 404), so they are not
     // hosted Code Mode servers.
     static LOOPBACK: std::sync::LazyLock<regex::Regex> =
@@ -789,13 +1014,14 @@ mod query_tests {
             "https://gmailmcp.googleapis.com/mcp/v1",
             "https://mcp.zohomcp.com/x",
             "https://zohomcp.eu/x",
+            "https://mcp.dropbox.com/mcp",
             "http://localhost:3845/mcp",
             "http://127.0.0.1:3845/mcp",
             "http://[::1]:3845/mcp",
         ] {
             assert!(rejects_unknown_query(&Url::parse(url).unwrap()), "{url}");
         }
-        for url in ["https://mcp.example.com/mcp", "https://googleapis.com.evil.example/x", "http://10.0.0.1/mcp", "https://notzohomcp.com/x"] {
+        for url in ["https://mcp.example.com/mcp", "https://googleapis.com.evil.example/x", "http://10.0.0.1/mcp", "https://notzohomcp.com/x", "https://dropbox.com/mcp", "https://x.mcp.dropbox.com/mcp"] {
             assert!(!rejects_unknown_query(&Url::parse(url).unwrap()), "{url}");
         }
     }

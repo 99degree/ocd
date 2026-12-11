@@ -1,9 +1,13 @@
 # Differential parity: upstream opencode v2 vs ocd
 
-Upstream reference: since the 2.4.1 catch-up, a local build of `anomalyco/opencode` at tag `v2.4.1` (commit
-`6f05140`, built in `packages/cli` with `OPENCODE_CHANNEL=detached bun run script/build.ts --single`; reports
-`0.0.0-detached-<timestamp>`, channel `detached`, and serves its web UI). Port: `target/debug/ocd` (workspace version
-2.4.1, channel `latest`). From 2026-11-22 to 2026-11-25 the reference was the same kind of build at tag `v2.3.2`
+Upstream reference: since the 2.4.5 catch-up (2026-12-06), the official opencode 2.4.5 release binary for Linux x64
+(tag `v2.4.5`, commit `891bb1b`, checksum-verified; reports `2.4.5`, channel `latest`, and serves its web UI). Port:
+`target/debug/ocd` (workspace version 2.4.5, channel `latest`, with the 2.4.5 release's web UI embedded). From
+2026-12-01 to 2026-12-05 the reference was the official 2.4.3 release binary (tag `v2.4.3`, commit `4e517ca`).
+From 2026-11-26 to 2026-11-30 the reference was a local
+build of `anomalyco/opencode` at tag `v2.4.1` (commit `6f05140`, built in `packages/cli` with
+`OPENCODE_CHANNEL=detached bun run script/build.ts --single`; reports `0.0.0-detached-<timestamp>`, channel
+`detached`, and serves its web UI). From 2026-11-22 to 2026-11-25 the reference was the same kind of build at tag `v2.3.2`
 (commit `c0ad18b`, without the web UI); from 2026-11-18 to 2026-11-21 it was the same kind of build at tag `v2.3.1` (commit
 `c769de8`); from 2026-11-17 to 2026-11-18 the reference was the same kind of build at tag `v2.3.0` (commit
 `a6b15d3`); from 2026-11-11 to 2026-11-16 the reference was the same kind of build at tag `v2.2.7` (commit
@@ -21,7 +25,7 @@ export PATH=$HOME/.cargo/bin:$PATH
 cargo build -p ocd                          # debug build is enough
 python3 scripts/parity.py --list            # scenarios and groups
 python3 scripts/parity.py -q                # everything (about 25 minutes with a debug build)
-python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal background tools22 hg browser shell225 api225 session225 claude automation image artifact media api227 wire227 tools227 mcp227 run227 acp local api230 freeform230 auth230 subagent tls230 codemode231 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 claude241
+python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal background tools22 hg browser shell225 api225 session225 claude automation image artifact media api227 wire227 tools227 mcp227 run227 acp local api230 freeform230 auth230 subagent tls230 codemode231 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 claude241 api243 session243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 providers246 codemode246 automation246 opt246 artifact246
 python3 scripts/parity.py 'loop_*' cli_run  # by name or glob
 ```
 
@@ -107,19 +111,29 @@ upstream 2.2.2 (legacy interpreter) and upstream 2.3.0, where the bytecode VM is
 1 843 recorded programs and 3 339 of the 3 340 sampled test262 files give the identical `Result`; the rest are the
 two permanent divergences of the 2.2 corpus (`crates/oc-codemode/tests/fixtures/replay-skips-2.3.0.txt`). 2.3.0's
 BM25 `search` ranking and namespace-call suggestions are also checked on a generated 400-tool catalog
-(`crates/oc-codemode/tests/search_ranking.rs`, 272 programs). Streaming `fetch` responses are checked against upstream core 2.3.0's `execute` outputs on 46 programs read from a local server (`crates/oc-codemode/tests/fetch_stream.rs`). No recorded program differs because of the engine change.
+(`crates/oc-codemode/tests/search_ranking.rs`, 272 programs). Streaming `fetch` responses are checked against upstream core 2.4.5's `execute` outputs on 103 programs read from a local server (26 of them on request bodies: what is sent, and the object bodies refused) (`crates/oc-codemode/tests/fetch_stream.rs`). No recorded program differs because of the engine change.
 Probing past upstream's tests (the `tests/stdlib_*.rs` cases and targeted programs, run through 2.2.7 and 2.3.0) did
 find VM differences: the VM's standard library is partly program code, so some error texts, coercions and nested
-imports changed. ocd follows them (`crates/oc-codemode/tests/upstream_2_3_0.rs`) except the VM's lazy check of an
-iterator's `next`.
+imports changed. ocd follows them (`crates/oc-codemode/tests/language_2_4_5.rs`, `vm-2.3.0.json`) except the VM's
+lazy check of an iterator's `next`.
 
-## Scenarios (288)
+The language corpora are recorded through 2.4.5's Code Mode (psychoscript 0.11.0), which ships no tests of its own:
+`crates/oc-codemode/tests/fixtures/language-2.4.5/` holds the 4 926 programs first recorded for 2.2.7 to 2.4.3 (the
+2.3.1 and 2.4.1 cases, the 2.3.0 VM programs, psychoscript's former language tests, the 0.3.0 programs with BigInt and
+number formatting, the module programs), and `psychoscript-0.11.0*.json` 559 programs written for 0.11.0. All are
+identical but 14 gap cases: 9 where upstream reads an iterator's `next` lazily, and 5 number formats in a locale ocd
+has no data for (`es-AR`, `es-419`, `ar-EG`, `hi-IN`, `tr-TR`). The search, `path`, `scanTools` and fetch recordings
+are also 2.4.5's. The replay corpora above stay as recorded (2.2.2, 2.3.0, 2.3.1); 2.4.5's failure text is mapped back
+to theirs, and the records whose result a later version changed are in the skip lists, most of them naming the
+2.4.5 recording that holds the new result.
+
+## Scenarios (381)
 
 | group | scenarios |
 |---|---|
 | loop | trace headers of every outgoing request (title, steps, `webfetch`) over two prompts incl. an incoming `traceparent`, text only, read tool, reasoning, three parallel tools (read/glob/grep), write + edit, patch, shell tool, tool errors (missing file, unknown tool, malformed JSON args), HTTP 500 (retry scheduled, then interrupt), HTTP 400, 429 + Retry-After, stream cut mid-way, context overflow → compaction, manual compaction, steer/queue inbox (list/update/cancel), session `!` shell + synthetic, slash command + skill activation, full first LLM request (system prompt, tool schemas, headers), text followed by a failing finish reason in the same read (`network_error`, an unknown one: the text is kept and the run retries into a fresh message; since 2.3.0 without a "continue" notice, the failed message replayed cut at its last local call that ran), a location reload while a permission ask is pending (the run continues) |
 | stop | how a run ends (slow, real-time retries and timeouts): chat-completions finish reasons (`stop` with tool calls, `tool_calls` without, `length` mid tool call and on text, `content_filter`, unknown, `network_error`, an empty stream, no `finish_reason`, no `[DONE]`), Anthropic stop reasons (`end_turn` with a tool call, `max_tokens`, `pause_turn`, unknown, a stream cut before `message_delta`, an `error` event after text), `chunkTimeout`/`headerTimeout` stalls up to the timeout-retry cap, HTTP 503 until the 10 retries are spent, a 24-step tool run with an auto compaction and an overflow compaction in the middle, a background shell command resuming a finished turn, `stop_shell_keeps_output` (2.3.0: a stopped shell call fails with the output so far, the output file and the shell ID, its command stays listed as killed, the next request replays the failed call; a silent command), `stop_first_token` (2.3.0: `session.step.first-token` and `time.firstToken` for reasoning, a tool call and a step retried after a 429) |
-| session | CRUD (create/get/update title/metadata/permissions, list with limit/cursor next+previous/order/search/parentID/directory, bad cursor/limit, active, remove incl. children), messages (paging, get, context, inbox, diff, log, export, instruction entries, stats in three tool modes), export/import, fork (all / before), revert (stage with files, clear, stage, commit) in a git repo, interrupt of a hanging request, experimental wait, agent/model switch incl. plan reminders |
+| session | CRUD (create/get/update title/metadata/permissions, list with limit/cursor next+previous/order/search/parentID/directory, bad cursor/limit, active, remove incl. children), messages (paging, get, context, inbox, diff, log, export, instruction entries, stats in three tool modes), export/import, fork (all / before), revert (stage with files, clear, stage, commit) in a git repo, interrupt of a hanging request, experimental wait, agent/model switch incl. Plan mode (agent instructions from 2.4.3) |
 | permission | read `.env` → ask → once / always (second read auto-approved) / reject / reject with feedback; client-created requests, saved list/remove, errors |
 | form | form API (create, list, get, invalid answers, reply, reply again, cancel, global list, invalid field), question tool round trip |
 | readonly | server info, location, config, shells, agents, commands, skills, models (+default), providers, integrations, MCP, plugins, credentials, websearch providers, references, forms, permissions, PTYs, shells, projects, debug locations, v1 migration status; fs list/read/find (incl. traversal and content types); vcs in a git repo (status, branches, base, three diff modes, bad mode, worktree list) and outside one (incl. `vcs.init`); instruction entries + full LLM request with AGENTS.md/skill/command present; debug location evict + reload |
@@ -140,11 +154,29 @@ iterator's `next`.
 | session225 | reasoning across model switches and an interrupt, `read`/`edit` misses and `bash` as `shell`, MCP stdio framing, quiet location close, Code Mode `fetch` permissions, well-known config, terminal rename and removal with the session, restart recovery only under `serve --service` |
 | claude | the Claude Agent provider against a scripted stand-in for `claude` (both binaries use the same stand-in, which logs its arguments, environment and every message): sign-in states, prices, a missing or crashing executable, text and tool turns, an unoffered tool, errors, cancel, fork and compaction; 2.3.1: a chat's `claude` reporting a model the saved catalog doesn't know (one full check for its context size, none on the next chat) |
 
-| automation | automations, on by default since 2.4.1 (`scripts/parity/automation.py`; `OPENCODE_FLAGS=automations` against 2.3.1): the automation API and its errors (triggers, targets, sessionless automations, shell actions, list filters, the command list), unattended creation over HTTP, `automations: false` turning them off while the removed `experimental` keys don't, automations whose folder is gone staying manageable where they are off, a prompt automation firing into its session and into a new subagent child, `/automation` and the `automation` tools through Code Mode (`tools.automation.create`) and directly (`automation_create`; summaries, input errors), code actions (programs refused at creation, state, sends to the creator and to a child, an invalid result pausing, failures), shell actions (`automation_shell`: exit codes and output recorded, refused asks, no prompt), two servers on one data directory running an automation once (KV `automation:leader`) |
-| image | image generation and decisions over HTTP (with the one-shot retry), the image tool by default, edits, model choice, turned off, failures, restart recovery, the plugin API, background jobs at the idle boundary |
+| automation | automations, on by default since 2.4.1 (`scripts/parity/automation.py`; `OPENCODE_FLAGS=automations` against 2.3.1): the automation API and its errors (triggers, targets, sessionless automations, shell actions, list filters, the command list), unattended creation over HTTP, `automations: false` turning them off while the removed `experimental` keys don't, automations whose folder is gone staying manageable where they are off, a prompt automation firing into its session and into a new subagent child, `/automation` and the `automation` tools through Code Mode (`tools.automation.create`) and directly (`automation_create`; summaries, input errors), code actions (programs refused at creation, state, sends to the creator and to a child, an invalid result recorded as a failed run (2.4.3; it paused before), failures), shell actions (`automation_shell`: exit codes and output recorded, refused asks, no prompt), two servers on one data directory running an automation once (KV `automation:leader`) |
+| image | image generation and decisions over HTTP (with the one-shot retry), the image tool by default (called through Code Mode since 2.4.3), edits, model choice, turned off, failures, restart recovery, the plugin API, background jobs at the idle boundary |
 | claude241 | 2.4.1's local agent CLI provider changes (`scripts/parity/claude241.py`, on the `claude` group's stand-in, every config folder under the isolated HOME): `claude_config_dir`, a provider `configDir: "~/.claude-work"` (the login check and chats in that folder, the transcript written there) and a model's own logged-out folder (the chat fails before any prompt with the command that logs in to it; the provider's status stays); `claude_config_dir_default`, `configDir: "~/.claude"` run without naming it; `claude_accounts`, a two-folder list: a plan-limit refusal retried unseen on the next folder, the next turn staying there, a turn refused on both showing one error with the reset time, then a web search on the folder chats used last; `claude_session_deleted`, the CLI process stopping when its session is deleted; `claude_renamed_models`, a model listed under a new ID keeping the one it was offered under and the IDs no longer listed `deprecated`; `claude_websearch`, the web search provider listed only once connected, a query's one-off CLI (spawn arguments, environment, `initialize` and prompt) and its results with the summary on the first link, a refusal and a reply without a search failing, and no default provider |
-| video | 2.4.1 video generation (`scripts/parity/video.py`, an xAI video model on the mock): `POST /generate/video` at the base config (the submit body, typed errors for unknown and chat models and unknown jobs), the server polling the job and storing the video as a `blob_` blob, `GET /generate/video/{id}` and `/blob/{id}`; the `generate_video` tool offered with a video model, its background job saving the file and the `<background-result kind="video">` notice resuming the session; `experimental.video_generate: false` |
+| video | 2.4.1 video generation (`scripts/parity/video.py`, an xAI video model on the mock): `POST /generate/video` at the base config (the submit body, typed errors for unknown and chat models and unknown jobs), the server polling the job and storing the video as a `blob_` blob, `GET /generate/video/{id}`, `/blob/{id}` (its metadata since 2.4.5) and `/blob/{id}/content`; the `generate_video` tool offered with a video model (in the Code Mode catalog and called through `execute` since 2.4.3), its background job saving the file and the `<background-result kind="video">` notice resuming the session; `experimental.video_generate: false` |
+| session241 | 2.4.1 session and tool changes the model sees (`scripts/parity/session241.py`): misplaced tool calls run under their tool with a `<tool-repair>` note, small fields before large output in structured tool results, a command the shell scanner can't analyze asking for approval, the `<background-result>` block a background shell reports in, and the job cancel route with `experimental.job.updated` |
+| wire241 | 2.4.1 provider wire changes (`scripts/parity/wire241.py`): a Google Interactions response continued across two requests, an undeclared replayed tool name in provider-safe form, OpenAI's `cyber_policy` and Gemini's terms-of-use refusals as content policy, and the ChatGPT workspace usage limit's own error type |
+| api243 | 2.4.3 foundation (`scripts/parity/api243.py`): the OpenAPI document (operation and schema lists), `GET /api/experimental/flag` and the four new flag keys, skill files (bodies, dot segments, unsafe, missing and undecodable paths), the browser stream tunnel route with no tickets (credentials, upgrades, origins), `server.connected`'s stream ID, the default agent rules, the built-in plugin ids, and the routes that bring an archived session back |
+| session243 | 2.4.3 session and tools (`scripts/parity/session243.py`): Plan mode as agent instructions (a session started in plan, switching to and from it, switching away and back, the agent list's `instructions`), `read`'s whole lines and oversized-line excerpt, grep's match window and note, a patch's final empty `+` line, "Allow always" on a webfetch saving the site, a Markdown agent's `name`, an unborn git repository's project ID and branch lists with `/HEAD` names and symbolic refs |
+| cli243 | 2.4.3 CLI (`scripts/parity/cli243.py`): an invalid `service.json` (bad JSON, a wrong type, every issue at once, a remote without a route, a legacy boolean `remote` with a bad port, not an object) refused by `service get/set/unset`, `serve --service` on a free port and `models`, and left as it was, while `service status`, `service stop` and `debug heap-dump` read only the registration file; a legacy `remote: false` still repaired; `run` in the process's directory with `PWD` naming another one (the project's config and a relative `--file` found, a file beside `PWD` not) |
+| providers243 | 2.4.3 provider changes at the mock (`scripts/parity/providers243.py`): a plugin tool declaring `freeform: {type: "text", field: "script"}` beside `timeout` and `background` (fixture `freeform-options-plugin`) as a custom tool with the `// @options:` line's grammar and description, a streamed call with the line run with its parsed input and replayed as written, a malformed line, and the same tool on a text-only model; the base system prompt by model ID (GPT-6.2, GPT, the default for Kimi, Meta appended for Muse); the catalog v4 embedding, transcription and realtime models of the bundled snapshot listed by type |
+| providers245 | 2.4.5 provider changes at the mock (`scripts/parity/providers245.py`): the catalog's Gemini models routed by models.dev's `recommended_api` (Interactions for 3.5 Flash, streamGenerateContent for 2.5 Flash), an Interactions error naming the API (`google/interactions`), thinking streamed with an empty signature replayed until the gateway rejects it and then left out, a NewAPI `sensitive_words_detected` 500 as content policy, and an OpenAI-compatible model without a base URL |
+| providers246 | 2.4.6 provider changes at the mock (`scripts/parity/providers246.py`): a Responses read tool round trip whose replayed `function_call` carries `status: "completed"`, a Responses WebSocket chain that continues (`previous_response_id` and only the new input) across steps whose `max_output_tokens` changed (the context left after large reported inputs), choice options without a description on the OpenAI decisions route (`description: ""`) and in System One criteria (`""`), and the provider sign-ins' loopback servers (Poe, OpenAI's browser login, ChatGPT token sharing, GitLab on a local instance): another path, a POST (which OpenAI's handlers accept, ending that sign-in), the wrong state with an error, no code, a declined sign-in, a good redirect (held until GitLab's local token endpoint refuses it, a second one meanwhile getting 409), with the pages and the attempts' outcomes (only the status of an exchange that met the dead proxy) |
+| space243 | 2.4.3 experimental spaces (`scripts/parity/space243.py`, each event stream read on its own `/api/event` connection): `space243_write_sync`, writes across spaces (heads in first-appearance order, deletes as tombstones, a delete of an unset key taking no revision), snapshots and deltas from a cursor, unusable cursors (ahead, another epoch, unparsed, a snapshot continuation), a 510-key snapshot in pages with writes between them, several spaces sharing the 500-row batch, the 1 MiB cap on a write's values, the request checks, and the `space` table with the epoch the server made at start; `space243_streams`, a stream's catch-up and live changes of its spaces only whatever its `types`, a stream following nothing, a subscription replaced and a space unsubscribed, resync for unusable cursors and a catch-up past the batch, the errors (unknown and closed streams, repeated, missing and too many spaces); `space243_restart_and_reset`, the epoch and revisions kept across a restart, a new stream catching up from a cursor saved before it, a reset making saved cursors unusable |
+| push243 | 2.4.3 push notifications (`scripts/parity/push243.py`; no scenario lets either binary send one: no turn, question, permission or failure while a phone is registered, and nothing sent, so nothing to clear): `push243_devices`, registering, renewing and replacing a phone (the server key kept for the same phone key; with the P-256 generator as the phone's key, the stored secret checked against the HKDF of the server key's x coordinate), updates, a phone's and the shared bells, the pause, every refusal (13 callback URLs, bare `?` and `#` accepted, 6 bad keys, past times, unknown phones, bad IDs and levels, bells on a subagent), removal and the `kv` rows; `push243_events_and_sessions`, `experimental.push.updated` for each change and none for a change that changes nothing, a deleted session's bells dropped and an archived one's kept, everything kept across a restart, an expired phone dropped |
+| session245 | 2.4.5 session correctness (`scripts/parity/session245.py`): a message read mid-stream (list and single message) with the text streamed so far, then the committed text; the default model without a configured one (the newest unarchived top-level session's, a subagent's and an archived one's skipped) and a session without a model staying on its last step's; a deleted session and one moved to another directory (applied at once while idle, no inbox handoff) cancelling their pending forms and rejecting their permission requests, and a move within the directory keeping them |
+| opt245 | 2.4.5's core opt-ins, each turned on in config (`scripts/parity/opt245.py`): `opt245_compaction_jobs`, a manual compaction after a subagent ran (the checkpoint's `subagents` list, the compaction prompt, the next request's rendering); `opt245_sqlite_fts`, `opencode.session.search` and `read` through Code Mode (a query, the list, a read around a match, `scope: "all"`, a phrase) and the catalog line; `opt245_home_memory`, the `files` reference in a project and at home, its folders and the instructions naming it; `opt245_project_overlay`, `<config>/project/<project-id>/` skills, agents and config winning over the repo's, and staying out with the flag off in the repo; `opt245_console_watches` and `opt245_console_artifacts` against the mock Console of `console231.py`: an unattended watch, two status changes settling into one wake, a CI failure flushed by a review, `gh pr create` and `opencode-console artifact share` (in a child session, watched from the root) watched from the shell result, a child session's artifact published with the root session, its files read back, and a read Console can't serve |
+| tools245 | 2.4.5 tools, policy and push (`scripts/parity/tools245.py`; no scenario lets either binary send a notification): `t245_shell_output_keeps_both_ends`, a 3000-line command keeping its first and last lines with the note naming the cut part, an empty result read as `(no output, exit code N)`, a single long line keeping both ends; `t245_policy_actions`, `experimental.tool.auto` asking every time with `metadata.required` and no saving, `experimental.permission.save` saving nothing on Allow always, `tool.use` refusing with its message; `t245_api_shell_cwd`, `POST /api/shell` resolving a relative cwd and answering 503 for the shell service; `t245_push_register`, any https callback URL accepted and http, credentials and a missing scheme refused |
+| stream245 | 2.4.5's opt-in browser stream tunnel (`scripts/parity/stream245.py`, on the stand-in desktop of `browser.py`): without the flag, no capabilities and `tunnel.ticket`, `tunnel.grant` and the route refused; with `experimental.browser_stream_tunnel`, the attached event's capabilities, a ticket's shape, the route's refusals (a ticket in the query, empty or unknown tickets, a wrong session, connection or protocol, an untrusted origin, no credentials), one upgrade per ticket, `tunnel.grant`'s refusals, a stream to a loopback echo server, the egress policy's refusals before connecting (the server's own port, port 22, a closed port, the metadata addresses, a private address, 0.0.0.0), PING, a newer socket superseding the older, a text frame and a client OPENED closing the socket, a replacement attach ending it with GOAWAY, the attachment outliving its `attach` request while a socket is open, and a ticket expiring after 30 s; every target is on 127.0.0.1 or refused by policy, and no name is resolved |
+| codemode246 | 2.4.6's Code Mode surface (`scripts/parity/codemode246.py`): the whole first request of a Code Mode session with and without a decision model (the catalog with `classify` and `opencode.session`, the execute description); `tools.classify` from a script (a predicate, a numeric choice and a score about one JSON object, the decision request on the wire, a named model, the three model errors and a refused question) and `opencode.models` with `type: "decision"`; `opencode.session.interrupt` without `full_codemode`; a function converted to its source text |
+| automation246 | 2.4.6 automations (`scripts/parity/automation246.py`): a subagent target's `model` over HTTP (valid with and without a variant, the pattern's refusals, a session target with a model, a missing model, an unknown variant, a variant on a model without any, an image model, a code action naming one), list and get, then Run now starting the child on that model; `running` in run, get and list while a slow shell command runs and gone once it exits, never on a prompt run; a code action whose return value exceeds the 32768-byte output limit failing with the reason and its logs, and one under it running |
+| opt246 | 2.4.6's fixes to two core opt-ins, each turned on in config (`scripts/parity/opt246.py`): `opt246_home_memory_maintenance`, two maintenance runs (the server stopped, the plugin's stored watermark moved two days back, the server started again and the project loaded; the global config names the mock, since the session runs in the home directory): the stored state, the maintenance session (archived, in the home directory, `metadata.homeMemoryMaintenance`), its prompt with a long user message and a long answer each cut to head and tail around `\n[cut]\n`, its answer, the session lists with and without `archived`, and a second run that gets a fresh session and leaves the first out by its tag alone; `opt246_sqlite_fts_snippets`, `opencode.session.search` through Code Mode for 13 queries over titles, user text and answers with accents, `ß`, ligatures, emoji, backticks and carets (ranking, matches and each snippet's window and ellipses) |
 | artifact | `experimental.artifacts`: the HTTP routes and `view`, location resolution, the tools directly and through Code Mode, a plugin provider and its failures |
+| artifact246 | 2.4.6 artifacts (`scripts/parity/artifact246.py`): `a246_effect_providers_http`, Effect plugin providers (fixture `artifact-effect-plugin`) over HTTP: audiences and default audiences, a plugin's `local` ignored, `artifact.json` bundles (what a provider is sent, every Effect Schema, path, overlap, missing-folder, binding and capability error), audiences no provider has, a wildcard destination, receipts passed back, live and saved reads with `omitted`, a moved and an unpinned destination, a provider that is gone, with the table rows; `a246_tools_directory`, folders through the tools (dotfiles and `node_modules` skipped, `artifact.json` reading only what it declares, a symlink, a file over 25 MiB, a missing folder, a file, files and a directory together or neither, a denied read rule, an invalid manifest, a folder through a symlink elsewhere) and `artifact_publish` asked despite `"*": "allow"` (once, always then saved, rejected), the read text with omitted files and an update from a folder; `a246_publish_permission_rules`, `artifact_publish` rules that allow, deny and ask, and the routes never asking; `a246_promise_provider`, a Promise plugin provider with 2.4.6's definition (fixture `artifact-plugin`; ocd needs `OCD_PLUGIN_HOST_JS` set to a helper built at 2.4.6 until S17); `a246_console`, the Console provider against a mock Console that also serves reads (private audience, destinations by workspace and by a key's fingerprint, entries it can't open, an `artifact.json` whose assets are all Console gets, live reads, adoption of an unpinned destination) |
 | media | `experimental.media_blob`: images stored from a prompt and from the read tool, reads with and without the media capability, the media route, fork, import, cancel, revert and delete, a fork from a location without the flag |
 
 | api227 | 2.2.7's cross-site 403, `session.generate` tokens and cost, the legacy `auth.json` import into a fresh database, the new config keys and their order, download headers, input for a session whose directory is gone |
@@ -154,7 +186,7 @@ iterator's `next`.
 | mcpopt231 | 2.3.1's opt-in MCP features against `scripts/parity/fake_mcp_modern.py`, a stdio server speaking the 2026-07-28 revision (or only the legacy handshake): `mcpopt231_pool_shares_local_servers`, two Locations of one server with `pool: true` servers (a modern one with a fixed `cwd` spawned once, a legacy one private per Location after one shared attempt, one without a fixed `cwd` per directory, an unpooled one per Location; spawn counts, wire methods, the `mcp.*` events per Location), and the shared process kept by one Location after the other disconnects, stopped by the last; `mcpopt231_automation_event_fires` (`automations: true`): the model creates event automations with `opencode_automation_create` (a poll-only type and bad arguments refused, then a watch of `job.finished`), the event fires the prompt into the session, `event_position` before and after, and an event the payload schema refuses dropped by the MCP client (2.4.1). 2.3.x's `mcpopt231_watch_wakes_session` went with the `watch_mcp_event` tool |
 | mcp241 | 2.4.1's MCP changes (`scripts/parity/mcp241.py`, on `fake_mcp_modern.py`): `mcp241_unset_protocol_negotiates_auto`, unpooled local servers with no `protocol` (a 2026-07-28 one, a legacy one refusing the probe, one exiting on it and spawned again, one never answering it with a 2 s startup timeout, an explicit `legacy` one; statuses, spawn counts, wire methods); `mcp241_list_mcp_events`, `opencode_list_mcp_events` with no flag (Code Mode off) listing a server's push types and failing for a legacy connection, with the tool's definition in the recorded model requests (automations and media generation off, so other batches' tools stay out of the requests); `mcp241_event_watch_wire`, an event automation created through Code Mode's `tools.automation.create`: `events/list` and `events/stream` params, the event firing the prompt, `event_position`, and an event the payload schema refuses dropped while the watch stays active |
 | run227 | the rewritten `run`: message arguments, waiting for background jobs, retry notices, a permission question it cannot answer, `--worktree`, `--archived`, SIGTERM |
-| acp | `opencode acp` over stdio (`scripts/parity/acp227.py`, a minimal ACP client with the child-session capability that answers permission requests `once`): a background subagent outliving the root turn (2.3.0: and the root's answer to its report, streamed after the prompt's response), outliving a cancelled turn with its `read: ask` permission request, and a session closed while it runs. Every JSON-RPC message the client received is compared in three ordered lists (the root's updates with responses and requests, the child updates, everything after the prompt response), plus the root's and the child's model requests each in order: the server publishes a background child's start concurrently with the root's tool result, so how those interleave during the turn is a race in both binaries. 2.3.1 (`acp231.py`): a prompt that ends while its background shell runs, the turn the shell's notice wakes streamed after the response, a fast shell's reaction and a follow-up prompt |
+| acp | `opencode acp` over stdio (`scripts/parity/acp227.py`, a minimal ACP client with the child-session capability that answers permission requests `once`): a background subagent outliving the root turn (2.3.0: and the root's answer to its report, streamed after the prompt's response), outliving a cancelled turn with its `read: ask` permission request, and a session closed while it runs. Every JSON-RPC message the client received is compared in three ordered lists (the root's updates with responses and requests, the child updates, everything after the prompt response), plus the root's and the child's model requests each in order: the server publishes a background child's start concurrently with the root's tool result, so how those interleave during the turn is a race in both binaries. 2.3.1 (`acp231.py`): a prompt that ends while its background shell runs, the turn the shell's notice wakes streamed after the response, a fast shell's reaction and a follow-up prompt. 2.4.3 (`acp243.py`): the model options with the provider's display name, the commands with the skills no command shadows, a `/notes` prompt and the skill it attaches to the model request, the generated title as `session_info_update`, a failing `/goal` and `/goal pause` reporting the command's own message; the usage cost of a prompt after a subagent finished (its cost added) and `session/list` linking the subagent session to its parent; `session/load` from a subdirectory of the session's git project and from a directory outside it (the error naming the session's directory). 2.4.6 (`acp246.py`): a session's goal changes (active, complete, cleared) as `session_info_update` with `_meta["opencode/goal"]` |
 | local | the LM Studio, Ollama and vLLM discovery plugins against mock servers (`scripts/parity/local.py`, ephemeral ports shared by both runs, configured `baseURL`s only): the discovery requests (paths, bearer keys, Ollama's `/api/show` bodies), the provider, model and integration lists they produce (embedding, foreign and failing models left out, contexts, families, capabilities), `apiKey` and `/api`/`/api/v1` base URLs, a chat through a discovered vLLM model (path, key, model), a 30 s outage keeping the inventory and the next answer replacing it, a config change moving LM Studio to another server and key and dropping vLLM's endpoint; the `*.updated` counts of the boot and of each change. 2.3.0: an LM Studio decision model (`max_context_length: null`, `has_vision_adapter`) in the lists and through `/generate/decisions` (the System One request and answer), a key saved through `/api/credential` while LM Studio refuses requests without it, and the integration's env key `LMSTUDIO_API_KEY` |
 | api230 | 2.3.0's config keys: the flags `shell_timeout_background` and `mcp_events`, the deprecated `codemode_vm` and the retired `codemodeVm` alias, provider `settings.tls` (echoed by `/api/config` and `/api/provider`, never a model setting; malformed ones invalidate the provider), model `capabilities.freeform` in config (and on the listed model), and the event filter with the new public types |
 | api231 | 2.3.1's API and config (`scripts/parity/api231.py`): `compaction.background` and the reworked flag keys (`automations`, `video_generate`, `full_codemode`, `schedules` after the registry; the retired `background_compaction` and `shell_timeout_background` dropped) echoed by `/api/config`, invalid values; the schedule routes gone; the automation routes' checks and 403s with the flag off; the tool plugins in `plugin.list` and the commands; the video routes' decoding and 403s; blobs served from `<data>/blobs/` (type sniffing, ETag, 304, ranges, `If-Range`, 416, 404) |
@@ -170,9 +202,229 @@ iterator's `next`.
 | codemode231 | 2.3.1 Code Mode (`scripts/parity/codemode231.py`): `Buffer` (text in each encoding, number reads and writes, views, Node's error codes, the `buffer` module, a Buffer returned and logged, a logging-only program with no `null` line); arguments of fake MCP calls crossing as host copies then JSON (a `toJSON` not run, functions left out, promises awaited, Dates/Sets/URLs/errors converted; an iterator, a symbol, `tools`, a Uint8Array and a Buffer refused; a rejected promise), `search("text")` and its input error's suggestion, the reworded diagnostics; a plugin (`crates/oc-plugin/tests/fixtures/codemode-rename-plugin`) renaming calls inside a program to another Code Mode tool (structured output returned) or to a direct or unknown tool (not available); a nested `worktree_remove` asking `edit`, whose `permission.asked` names the `execute` call as its source |
 | console231 | OpenCode Console opt-in features against a local mock Console signed in with a fake API key (`scripts/parity/console231.py`; the mock answers the config with the headers a scenario turns on, the event stream over a WebSocket or long polls, the watch and artifact routes, and records every request with its sign-in headers). `console_watches` (2.2.7, `experimental.console_watches` + `x-opencode-event-watches`): the `console_watch` tools through Code Mode (a target, an MCP event type with minutes, the list, an unwatch of another session's watch, both kinds at once, the event types) and the catalog's `console_watch` namespace; a teammate's review waking the session (the steer and the model request it resumes), another machine's event left unacknowledged, a lease end reconnecting at once, two shell calls that printed a pull request URL (2.3.1's shell result has `exitCode` where the watch reads `exit`: neither binary watches them), a deleted session's watches cancelled and its later event acknowledged, the upgrade's sign-in headers. `console_watches_poll`: a refused upgrade, long polls with Console's cursor, a CI failure waking the session. `console_watches_off`: no flag, or no header: no socket, no request, no tools. `console_artifacts` (2.3.1, `artifacts` + `x-opencode-artifacts`): the providers, a publish over HTTP (prepare, only missing blobs, the publish with the session), an update over the same slug, a read Console can't serve, a name another member took, `artifact_create` from a session, the list and a delete, `artifact.updated`. `console_artifacts_quiet`: without watches the publish names no session; without the header `local` stays the default |
 | clientmcp231 | Experimental client-hosted MCP (`scripts/parity/clientmcp231.py`; a scripted client over the harness's own WebSocket client, `scripts/parity/wsclient.py`): `clientmcp231_model_calls_client_tool`, a client named `tui` hosting `open_terminal` and `write_terminal` (the `initialize` it is sent, `/api/mcp` not listing it, the model calling both and a missing one through Code Mode with the session in `_meta`, the catalog update after it disconnects); `clientmcp231_stacked_clients`, two clients under one name (the newer, answering in binary frames, takes the calls; the older one after the newer disconnects); `clientmcp231_tickets_and_refusals`, the ticket route's checks and envelope, the socket's 401/403/400/404 refusals in order, a ticket presented for another name or directory staying valid for its own, a used one refused, a rejected `initialize` closing with 1011 and a reload with 1012 before the client attaches again |
-| fcm231 | 2.3.1 opt-in `full_codemode` (`scripts/parity/fullcodemode231.py`): with `experimental.full_codemode` the tool definitions and Code Mode catalog the model sees (shell, read, edit, write, patch and websearch in Code Mode, the first five pinned; grep, glob and webfetch gone), two parallel `tools.shell` calls, a read, a write and an edit through Code Mode, a `background` input (ignored), Node's `path` (both flavours, `node:path`, `require("path")`); `OPENCODE_FLAGS=full_codemode`; `experimental.all_flags` leaving the tools direct and programs without `path`; a script still running after 10 s returning its receipt, listed as a running `codemode` job, and its `<codemode>` result waking the session; a session-wide background request moving a script at once (only the parts are recorded: where the request's own notice lands relative to the receipt is a race) |
+| mcp243 | 2.4.3's MCP changes (`scripts/parity/mcp243.py`): `mcp243_invalid_configs`, servers with an empty command, an invalid URL, `redirect_uri` or `auth_server_metadata_url` (`failed` with the reason, no sign-in) beside an empty `redirect_uri` (unset), and the MCP sign-in integrations; `mcp243_prompt_arguments`, an MCP prompt as a command (`fake_mcp.py --prompts`): a missing required argument's usage line, a prompt the server refuses, the optional argument left out and the embedded text resource kept in the model request; `mcp243_legacy_http_quirks`, a legacy HTTP server answering the probe with a 500 (connected over the legacy handshake), its 404 with method-not-found for template listing (one session), then a 401 on every request (the prompt fails, `needs_auth`) |
+| mcp245 | 2.4.5's MCP resilience (`scripts/parity/mcp245.py`, on `fake_mcp_resilient.py`, a legacy stdio server steered through a control folder, and a legacy HTTP fake): `mcp245_drop`, a server that exits during a tool call (the call's error, `failed` with the exit and stderr tail, its tools still in the next model request, the next call reconnecting it on a second spawn); `mcp245_saved_tools`, a restart with the server broken (`failed`, the saved tools and instructions still in the model request, a call that tries once more and says the server lost its connection); `mcp245_restart`, a legacy HTTP server answering a forgotten session with a 400 `No valid session ID provided` (the call reconnects on a new session) beside a server without OAuth answering the probe with a 401 (`needs_auth`) |
+| optmcp245 | 2.4.5's opt-in `mcp_skills` (`scripts/parity/optmcp245.py`, on `fake_mcp_modern.py --skills`, a stdio server speaking 2026-07-28 that offers MCP Skills): `optmcp245_skills`, the listing (`team:deploy`), the skill file route, the skill tool on a listed skill, on one the server confirms (`team:skill://billing/disputes/SKILL.md`) and on one it doesn't, `read` on a skill file and a missing one, activating the skill and an unknown one, and the skill lines of each model request; `optmcp245_skills_off`, the same server with the flag off (no skills listed and no `skills/*` or `resources/*` request); `optmcp245_skills_tampered`, files that no longer match their listed digests refused by the file route, `read` and the skill tool. Its `model_speeds` scenarios went with the flag in 2.4.6 (#68766) |
+| fcm231 | 2.3.1 opt-in `full_codemode` (`scripts/parity/fullcodemode231.py`), as 2.4.5 has it since S9: with `experimental.full_codemode` the tool definitions and Code Mode catalog the model sees (shell, read, edit, write, patch and websearch in Code Mode, all pinned; grep, glob and webfetch gone; `execute` with `timeout` and `background`), two parallel `tools.shell` calls, a read, a write and an edit through Code Mode, a Code Mode shell's `background` key (dropped), Node's `path` (both flavours, `node:path`, `require("path")`); `OPENCODE_FLAGS=full_codemode`; `experimental.all_flags` leaving the tools direct and programs without `path`; a script still running after its `timeout` (3 s) returning its receipt, listed as a running `codemode` job, and its `<background-result>` waking the session; a session-wide background request moving a script at once (only the parts are recorded: where the request's own notice lands relative to the receipt is a race) |
+| fcm245 | 2.4.5 full Code Mode (`scripts/parity/fullcodemode231.py`): `background: true` starting a script as a job at once (a Code Mode shell's `timeout` dropped, so the command runs until it exits), the `Bun` global and `bun` module (a write, a read, a glob scan, a missing file's error, `typeof Bun.spawn`), and the `cancel` tool cancelling a background script quietly and answering an unknown ID as missing |
+| cma245 | 2.4.5 opt-in `codemode_agents` (`scripts/parity/codemodeagents245.py`): the globals' shape and the argument errors a script catches; `agent()` with a schema, its first answer corrected and the second returned, the child marked closed and refusing a prompt with a 409; a worker's two asks answered in call order (one with a wrapped string schema), `jobs()`, `close()` and the closed handle's errors; `llm()` with a schema (forced `respond`, the system text and the identity, a retry naming what was wrong) and without; an `agent()` call the script never yields after starting nothing while an unawaited `llm()` is sent; and the script's end closing two workers and stopping an `agent()` child while their turns hang |
 
 ## Results
+
+**2.4.6 `home_memory` and `sqlite_fts` fixes (batch S10; debug build, 2026-12-10):** against the official 2.4.6
+binary, the new `opt246` group is **2 of 2 identical**: two home memory maintenance runs (the state with `pending`
+cleared, a fresh archived session per run tagged `homeMemoryMaintenance`, the cut prompt, the answers, the session
+lists) and 13 session searches' snippets and ranking.
+**2.4.6 artifacts (batch S9; debug build, 2026-12-10):** against the official 2.4.6 binary, the new `artifact246`
+group (5 scenarios) is **5 of 5 identical**, with ocd running a scratch plugin helper built at 2.4.6
+(`OCD_PLUGIN_HOST_JS`) for the Promise fixture. The first runs differed in a receipt's artifact ID inside a URL and
+the mock Console's address and slugs (recordings now mask them), in a reply waited for 15 s on a loaded machine and a
+Console provider offered after the first request (the scenarios now wait for both), and in the tool's own refusals,
+which ocd reported as `unknown` with a repair note where 2.4.6 reports `tool.execution` without one (fixed: they
+reach the session as the cause of the failure that wraps them). `artifact` (4 of 6 identical; `artifact_tools_direct`
+and `artifact_plugin_provider` differ only in the automation tool's `model` field, batch S7) and `console231` (5 of 5)
+are unchanged.
+
+**2.4.6 Code Mode surface (batch S6; debug build, 2026-12-10):** against the official 2.4.6 binary, the new
+`codemode246` group (5 scenarios) is **3 of 5 identical**: `classify` from a script (the decision request on the wire,
+answers by name, a named model, the three model errors, a refused question) with `opencode.models` and
+`type: "decision"`, `opencode.session.interrupt` without `full_codemode`, and a function converted to its source text.
+The two catalog scenarios differ only in the system prompt's line about parallel tool calls (#68947, batch S4); their
+catalogs, execute descriptions and tool lists are identical. The first run also differed in an unknown session's
+interrupt error (2.4.6 shows the leaf, `Unable to interrupt session …`; fixed) and in the chat models listing (a free
+model the 2.4.6 bundled catalog adds, batch S1; the scenario now lists only decision models). The older Code Mode
+groups against 2.4.6: `codemode230_search`, `codemode231_buffer`, `codemode231_plugin_rename`,
+`codemode231_nested_permission`, `session225_codemode_fetch_allowed`/`_denied`, `fcm231_background_request`,
+`fcm245_cancel` and 5 of 6 `cma245` scenarios identical; `artifact_tools_codemode` differs only in the S4 prompt
+line, `cma245_script_end` as under 2.4.5, `fcm231_tools`/`fcm231_env_flag`/`fcm245_bun` only in where a foreground
+script's `experimental.job.updated` lands (as under 2.4.5), and `codemode231_crossing`, `codemode230_fetch_stream`,
+`tools227_codemode` and `tools22_repair_codemode_mcp` only in whether the last throttled `session.tool.progress`
+(all calls completed) is sent before the result (both binaries drop a pending one at success, so it depends on
+timing; it went either way). `fcm231_slow_script` and `fcm245_background_input` differed on a loaded machine (load
+about 22) because the debug build ended the receipt's step only after the script had finished, so the result arrived
+inside the step; both were identical under 2.4.5.
+
+**Run after the 2.4.5 catch-up (batch S17; debug build, 2026-12-07):** 380 of the 381 scenarios against the official
+2.4.5 binary (`fcm231_all_flags` left out: `experimental.all_flags` turns on `machines`, which opens an iroh endpoint,
+not plain HTTP; no scenario registers a phone with a real relay, so the push watcher never sends): **364 of 380
+identical**. The run (two parallel shards, then every difference rerun alone) found four differences that are fixed:
+on the AI SDK route a step now starts with the first event the SDK streams, so a request that fails before streaming
+(`plugin_aisdk`'s 400) publishes no `session.step.streamed`; a shell command the tool starts in the background carries
+`background: true` in its metadata (`tools227_job_list`, `stop_background_shell`, `daemon231_restart_background_shell`,
+`subagent_report_running_work`); session warming pings each start a trace of their own (`warming231_cycle`,
+`warming231_anthropic_miss`); and the web UI is built with the release's version, so ocd serves the same pages as the
+2.4.5 binary and `errors_not_found` no longer needs the harness's empty web UI. `video_http_generate` now reads a
+blob's bytes from `/content`, since 2.4.5's blob route answers its metadata. `stop_shell_keeps_output`,
+`image_tool_models`, `automation_command`, `fcm245_background_input`, `mcp243_legacy_http_quirks`,
+`session241_background_result` and `subagent_run_waits_for_report` differed only in the loaded shard run. Left, 16:
+- a foreground job's `experimental.job.updated` arriving before the step's `session.usage.updated` (2.4.5 publishes it
+  after resuming the call): the shell scenarios `loop_shell_tool`, `tools227_shell`, `tools22_repair_builtin`,
+  `session225_tool_misses`, `session241_tool_repair`, `stop_long_run_compaction`, and the full Code Mode scenarios
+  `fcm231_tools`, `fcm231_env_flag`, `fcm245_bun`, `session241_structured_order`;
+- timing: `run227_signal` (the SIGTERM after 1 s reaches the debug build before it prints that it waits for the
+  background job), `stop_retry_exhausted` (upstream's extra ephemeral `project.updated`), `stop_shell_keeps_output`
+  (2.4.5 itself settles the stopped command's job `cancelled` or `completed` depending on which fiber sees the exit
+  first; ocd always waits for the exit, so `completed`);
+- `readonly_fs` (two directories with the same fuzzy score);
+- `cli_help` (the renames and `upgrade`'s own help);
+- `push243_devices` (each server's push key is random).
+
+**2.4.6 automations (batch S7 of the 2.4.6 catch-up; debug build, 2026-12-10):** against the official 2.4.6
+binary, the new `automation246` group is **3 of 3 identical** (a subagent target's `model`: valid, bad patterns, a
+session target with one, unresolvable models, Run now starting the child on it; `running` during a slow shell
+command; an oversized code return).
+
+**Find in session and TUI tools (batch S13; debug build, 2026-12-06):** TUI changes, so checked in a pty with `scripts/tui_capture.py` rather than this suite, against the official 2.4.5 binary with both experiments on (`{"experimental":{"session-find":true,"client-mcp":true}}` in `cli.json`), 100x30. Find: a seeded session (a prompt, then an answer with bold text, a code block, a table and concealed markers), `<leader>f`, a query, Enter three times, Up, Esc, with the screen taken every 2 s and replayed with its colours: for the queries `needle` (4 matches), `foobar` (1, across `**foo**bar`) and `e` (21, none in the fence's language), all six screens of each are identical in text and colours (the current match, the other matches keeping their own foreground, the bar, the counter, the keys, "Jump to latest" over the slack, and the prompt back after Esc) apart from the turn's duration and the work directory's name. TUI tools: a session where the mock calls `tools.tui.open_terminal({})` through Code Mode, then, after a second prompt typed into the TUI, `tools.tui.write_terminal({ text: "echo hi-from-tool\n" })`: both open the session's terminal beside the transcript without taking the keyboard (the second prompt goes to the prompt) and run the line in it; the final screens are identical apart from the work directory's name and durations (ocd's debug build, on a loaded machine, finished the first turn later). ocd's server took `@opencode/pty` from a local copy (`OPENCODE_PTY_BIN`), since the network is fenced. Not compared: Shift+Enter (the pty sends no kitty keyboard protocol), the Experiments dialog (upstream opens it from its DevTools bar, which ocd does not draw).
+
+**Markdown math and diagrams (batch S16; debug build, 2026-12-06):** a TUI change, so checked in a pty with `scripts/tui_capture.py` rather than this suite: the official 2.4.5 binary and ocd, the mock streaming an answer with inline and display math and a flowchart (100 columns), a sequence diagram and a state diagram that folds to top-down (100), and a flowchart that fits only at the terminal width (118), each streamed and then reopened from a seeded session: the transcript rows are identical in all five (the reopened session's tab title differs only by the dot 2.4.5 puts before it).
+
+**2.4.5 browser stream tunnel (batch S14; debug build, 2026-12-06):** against the official 2.4.5 binary, the new
+`stream245` group is **5 of 5 identical**, in two runs (flag off; ticket issuing, the route's refusals and grants; a stream to a
+loopback echo server and the policy's refusals before connecting; superseding, protocol errors, replacement and
+detaching; expiry). The first run differed in the close code a client saw after closing the socket itself (1006: ocd
+did not send the close reply; fixed). As regressions, `browser` (15 scenarios) and `api243` (6) are identical, but
+`browser_location_end` once differed under load in whether a desktop reattached within the wait after a config
+change; alone it is identical. Only loopback targets and refusals decided before connecting are compared; public and
+granted private targets, hosts-file aliases and DNS pins need name resolution or outside connections and are left to
+the ported unit tests.
+
+**Run after the 2.4.3 catch-up (batch S10; debug build, 2026-12-01):** 340 of the 341 scenarios against the official
+2.4.3 binary (`fcm231_all_flags` left out: `experimental.all_flags` turns on `machines`, which opens an iroh endpoint,
+not plain HTTP; no scenario registers a phone, so the push watcher never sends): **321 of 340 identical**. The run (two
+parallel shards, every difference then rerun alone) found one difference that is fixed: 2.4.3 publishes a
+subagent's `experimental.job.updated` (started, finished, cancelled) with no location, since the job runs in the
+global context `SubagentJob.start` captured (`subagent_report_per_idle`, `subagent_report_running_work`,
+`subagent_stopped_child`). `plugin_copilot_unsynced` now waits up to 180 s for its first turn, which waits out the
+retries against the unreachable Copilot host in both binaries and came close to the old 90 s limit in the debug build;
+`plugin_copilot_auto` and `image_tool_models` differed only in the loaded shard run. Left, 19:
+- a foreground shell command's `experimental.job.updated` arriving before the step's `session.usage.updated`
+  (2.4.3 publishes it after resuming the call): `loop_shell_tool`, `tools227_shell`, `tools22_repair_builtin`,
+  `session225_tool_misses`, `session241_tool_repair`, `stop_long_run_compaction`;
+- timing: `run227_signal` (the SIGTERM after 1 s reaches the debug build before it prints that it waits for the
+  background job), `video_tool_generate` (an ephemeral progress update the debug build sends because the call took
+  over 100 ms), `stop_retry_exhausted` (upstream's extra ephemeral `project.updated`);
+- `loop_tool_error` (the order of instantly failing calls) and `readonly_fs` (two directories with the same fuzzy
+  score);
+- `cli_help` (the renames and `upgrade`'s own help);
+- `errors_not_found`: the reference serves its web UI for an unknown root path, and the harness points ocd at an
+  empty web UI;
+- opt-in features ported only partly: `fcm231_tools`, `fcm231_env_flag`, `fcm231_slow_script` and
+  `session241_structured_order` (full Code Mode). `console_artifacts` and `console_watches` were on this list until
+  S11 ported the Console's fixes.
+
+**2.4.5 core opt-ins (batch S11; debug build, 2026-12-06):** against the official 2.4.5 binary, the new `opt245`
+group is **6 of 6 identical**: `compaction_jobs` (the checkpoint's subagent list, the compaction prompt and the next
+request), `sqlite_fts` (search, list, read, `scope: "all"` and a phrase through Code Mode), `home_memory` (the `files`
+reference and its folders), `project_overlay` (overlay skills, agents and config over the repo's, and out with the
+flag off), and the Console's 2.4.5 watches and artifacts. The `console231` group is **5 of 5 identical**. Its
+`console_watches` scenario now expects 2.4.5's watch of a shell result's `exitCode`, and the mock Console answers the
+refused watch 3 seconds late, so the notice wakes the session after the turn on both binaries. A refused watch's
+notice ID hashes the session ID, so the harness masks it (`msg_watch_<hash>`) as it does MCP wakes; the Rust test
+checks the hash. Three races in the first runs were fixed in the scenarios, not the port:
+- the subagent's result reaching the parent before or after its own follow-up;
+- which request took an unkeyed mock turn;
+- the minute the search tools print.
+Not compared: the daily maintenance run (it starts a day after the first hourly tick), the burst's 30-second cap (only
+the 15 quiet seconds are run), and an overlay created while the server runs.
+
+**2.4.5 TUI, CLI and ACP (batch S7; debug build, 2026-12-06):** against the official 2.4.5 binary, `cli_help`
+differs only by the known renames, version and `upgrade` texts (the `-p` alias of `--prompt` shows the same on both
+sides); `cli_run`, `cli_run_last_step` and `run227_*` identical apart from the known `run227_signal` timing; the `acp`
+group 6 of 7 identical, `acp_243_catalog_and_skills` (like `cli_inventory`) differing only in the free models of the
+bundled catalog (S5/S17), and `acp_child_after_turn` identical in three of four runs (once, under load, the debug build
+had not woken the parent within the scenario's wait). Pty screens through `scripts/tui_capture.py`, side by side: a
+session ID typed into the command palette offers the same "Session · project" row, and `/undo` then the redo key
+put back the same prompt text and then clear it.
+
+**2.4.5 MCP skills and model speeds (batch S12; debug build, 2026-12-06):** against the official 2.4.5 binary, the new
+`optmcp245` group is 5 of 5 identical. As regressions: `mcp245_*`, `mcpopt231_pool_shares_local_servers`,
+`mcpopt231_automation_event_fires`, `api243_skill_file`, `freeform_models_dev_openai` and `providers243_model_types`
+are identical, and `tools227_read` and `loop_command_skill` differ only by the version line of the `report` skill.
+Not compared side by side: the Sign in with ChatGPT account's tiers narrowing the speeds (it needs a sign-in), the
+TUI speed selector and pickers (unit tests), and skills over a pooled connection (an oc-mcp test).
+
+**2.4.5 tools, policy and plugins (batch S3; debug build, 2026-12-06):** against the official 2.4.5 binary, the new
+`tools245` group is 4 of 4 identical. As regressions: `push243_events_and_sessions` identical, and `push243_devices`
+differs only by the random server key of the callback URLs 2.4.5 now accepts (both binaries accept and refuse the same
+ones); `session245` as after S2; `permission_*` (but `permission_api`, identical), `shell225_*` and most `plugin_*` differ
+only by the Code Mode instructions, the system prompt, the `report` skill text, the versioned-skill rule plugin agents
+still carry (S17) and the Copilot model list (S5). `plugin_aisdk` differed: a stream cut on the AI SDK route settled
+as `Step interrupted` instead of being retried, since the route reported no incomplete stream and S2 made the
+publisher's rejection a defect; the AI SDK stream now applies 2.4.5's terminal-event rule, so the cut is retried.
+
+**2.4.5 Code Mode surface and automations (batch S4; debug build, 2026-12-06):** against the official 2.4.5 binary,
+with the catalog listing only namespaces and pinned tools: `providers245`, `wire241`, `providers243` and
+`clientmcp231` are **16 of 16 identical** (S5 and S6 had left them differing in the catalog line), and `automation`,
+`codemode230`, `codemode231`, `providers231`, `auth230`, `mcp241`, `mcpopt231` and `mcp245` are 32 of 33.
+`automation_command` stops at the automation's `session.execution.started` in the debug build, as the binary before
+this batch does too: `wait_fired` waits for idle from the first turn's terminal, so only the 1 s settle covers the
+automation's turn. The 5 `fcm231` scenarios differ in S9's durable execute, `cancel` tool and background notice.
+
+**2.4.5 full Code Mode (batch S9; debug build, 2026-12-06):** against the official 2.4.5 binary, `fcm231` (4 scenarios,
+`fcm231_all_flags` left out as before) and the new `fcm245` group (3 scenarios): **4 of 7 identical**
+(`fcm231_slow_script`, `fcm231_background_request`, `fcm245_background_input`, `fcm245_cancel`; before this batch none
+of the 4 `fcm231` scenarios was). The first run also differed in the catalog's `opencode` namespace (2.4.5 adds
+`opencode.session.interrupt` with the flag, now ported) and in where `session.tool.durable` lands for a script started
+in the background (2.4.5 saves the run as the job starts, before the receipt; fixed). `fcm231_tools`, `fcm231_env_flag`
+and `fcm245_bun` differ only in where a foreground script's `experimental.job.updated` (completed) lands: 2.4.5
+publishes it after the next step's `session.usage.updated`, the same class as the foreground shell command's below.
+
+**2.4.5 Code Mode agents (batch S10; debug build, 2026-12-06):** against the official 2.4.5 binary, the new `cma245`
+group (6 scenarios) is **5 of 6 identical**: the globals and argument errors, `agent()` with a schema correction and
+the closed child's 409, a worker's ordered asks and closed handle, `llm()` with and without a schema, and the script's
+end closing two workers and stopping an `agent()` child. The first run also differed in `llm()`'s system text (2.4.5's
+`generate` hooks add the identity; now ported) and in an `agent()` call the script never yields after (2.4.5 queues a
+durable call and never starts it; fixed). `cma245_script_end` still differs in the unawaited `llm()` of the same
+script: 2.4.5 sends its request before the run's end aborts it, while ocd drops the call before it is sent. Not
+compared: a restart with a worker running (the harness keeps no server across a restart; `codemode_agents` covers it),
+a usage or rate limit stopping later calls (unit tests), and the `respond` fallback when a provider rejects the tool
+choice.
+
+**2.4.5 session correctness (batch S2; debug build, 2026-12-06):** against the official 2.4.5 binary, the new
+`session245` group: `s245_live_text` and `s245_settle_interactions` identical; `s245_default_model` differs only in
+the default before any session has a model (the first available free OpenCode model of the bundled catalog, S5/S17).
+
+**2.4.3 ACP (batch S6; debug build, 2026-12-01):** against the official 2.4.3 binary, the `acp` group with the three
+new `acp243` scenarios is **7 of 7 identical**: provider display names in the model options, skills among the
+commands and attached to a `/notes` prompt, the title update, `/goal`'s own failure messages, the subagent's cost in the usage update, the child
+link in `session/list`, and both `session/load` cases.
+
+**2.4.3 push notifications (batch S8; debug build, 2026-12-01):** against the official 2.4.3 binary, the new
+`push243` group is 2 of 2 identical (`push243_devices`, `push243_events_and_sessions`), the stored secret agreeing
+with the key agreement on both; `api243` (6 of 6), `space243` (3 of 3), `loop_text_only`, `loop_read_tool`,
+`session_crud` and `errors_validation` are identical with the watcher running. Sending is not compared side by side:
+upstream would post to its relays, so the sealed messages, clears and relay answers are checked against upstream's
+own tests instead (`oc-core/tests/push.rs`).
+
+**2.4.3 experimental spaces (batch S7; debug build, 2026-12-01):** against the official 2.4.3 binary, the new
+`space243` group is 3 of 3 identical (`space243_write_sync`, `space243_streams`, `space243_restart_and_reset`), and
+with the event stream now carrying each stream's own space events, `api243` (6 of 6), `loop_text_only`,
+`loop_read_tool`, `loop_reasoning`, `loop_inbox`, `session_crud`, `errors_validation` and `errors_auth` are identical.
+
+**2.4.3 Code Mode surface and automations (batch S2; debug build, 2026-12-01):** against the official 2.4.3 binary,
+103 scenarios (the `loop`, `tools227`, `tools22`, `permission`, `readonly`, `codemode230`, `codemode231`,
+`session225`, `session243`, `automation`, `image`, `video`, `mcp241`, `artifact` and `mcpopt231` groups; the
+differing ones rerun alone on top of S3): **96 identical**. The `execute` text and the catalog with `generate_image`
+and `generate_video` now match everywhere, and so do S3's `freeform*`, `wire22_*`, `wire241_*` and
+`providers231_reasoning_replay` (22 of 22). Scenario changes: the image and video tools are called through `execute`
+(the video call names `vids/director`, since 2.4.3's catalog lists an OpenCode video model first),
+`automation_checks` pauses the invalid-result automation once its run failed, and `automation_shell` waits for its
+third command instead of racing it. Left: the shell job event order (`loop_shell_tool`, `tools227_shell`,
+`tools22_repair_builtin`, `session225_tool_misses`), `loop_tool_error` and `readonly_fs` as before, and
+`video_tool_generate`, which differs only in an ephemeral `session.tool.progress` the debug build publishes because
+the call took over 100 ms (upstream's finished sooner and dropped it).
+
+**2.4.3 MCP (batch S4; debug build, 2026-12-01, on top of S2):** against the official 2.4.3 binary, **21 of 21
+identical**: the new `mcp243` group (3), `mcp227` (5), `auth230` (5), `mcp241` (3), `mcpopt231` (2) and `clientmcp231`
+(3). A first run had `auth230_oauth_refresh_ahead` and `mcp227_oauth_refresh_rotation` differ only in the
+`credential.create` response: both binaries list the stored row after the create, and ocd's connection had already
+refreshed it by then (a race, not an OAuth difference; the token requests, bearers and final rows were the same), so
+the scenarios now record only the created row's identity.
+
+**2.4.3 TUI and CLI (batch S5; debug build, 2026-12-01):** against the official 2.4.3 binary, the new `cli243` group
+is 2 of 2 identical (Bun's stack frames under the refused config are scrubbed; ocd prints the error without them),
+`cli_run` and `cli_run_last_step` are identical, `cli_help` differs only in the known rename, version and `upgrade`
+lines, and `cli_inventory` only in a free model the 2.4.3 catalog lists (S3).
 
 **Run after porting 2.4.1's browser plugin (debug build, 2026-11-29):** the scenarios this port touches rerun against
 the local v2.4.1 build: the nine it left (`browser_tools`, `browser_tool_errors`, `browser_disconnected`,
@@ -742,19 +994,20 @@ classified below; none is an unexplained behavioral difference.
 | The GitHub Copilot plugin's own HTTP calls (the `/models` sync, the utility title) are sent by ocd's Rust HTTP client: lowercase header names, `accept-encoding: gzip,br`, no `Connection: keep-alive` (upstream: Bun's `fetch`); the first catalog build of a location waits for the initial model sync (at most 5 s), where upstream syncs in the background after activation and then reloads the providers (core/src/plugin/provider/github-copilot.ts:172-251) | same URLs, header values and bodies; the model requests go through Bun in both (AI SDK routes) or the native routes as for every provider |
 | `--version`, report-skill diagnostics, User-Agent channel/version | local build `0.0.0-detached-…`/channel `detached` (before: `0.0.0-v2-…`/`v2`) vs port 2.1.4/`latest`; masked |
 | `debug paths` db `opencode-detached.db` (before: `opencode-v2.db`) vs `opencode.db`; service config file name | derived from the channel of the local build |
-| Web UI | the local upstream build is made with `--skip-web-ui` (404 for web pages); ocd embeds the UI, so the harness points ocd at an empty web UI directory (`OCD_WEB_UI`, unless already set) |
+| Web UI | until 2.4.1 the local upstream build was made with `--skip-web-ui` (404 for web pages), so the harness pointed ocd at an empty web UI directory; since 2.4.5 both serve the same release's app (ocd built with `scripts/build-web-ui.sh`), and the harness leaves `OCD_WEB_UI` alone |
 | Program name `ocd`: help `DESCRIPTION` reads `ocd command line interface` (upstream `OpenCode command line interface`), completion function names | rename; masked where it is just the name |
 | `upgrade` help: ocd's description ("Upgrade ocd to the latest GitHub release, or to the given version"), the `--method` description ("Ignored: ocd installs only from its GitHub releases") and the extra `--yes, -y` flag | ocd upgrades from its own GitHub releases, not through upstream's install methods |
 | `pair --yes` parses but has nothing to accept | ocd has no OpenTunnel, so `pair --remote` stops before upstream's consent prompt |
 | `POST /api/debug/heap-dump` writes a V8 heap snapshot upstream; ocd answers `500 UnknownError` ("Failed to write heap snapshot: ocd has no JavaScript heap, …"), after the same `400` for a relative directory | no JavaScript heap in ocd |
 | Upstream 500s on bad input reproduced on purpose (relative directories, `NaN` stats range) | deterministic upstream behavior kept |
+| `/openapi.json` component schemas: a binary builds its document at runtime (2.4.3: 575 schemas, some names hashed or suffixed `_1`); ocd serves the published `packages/protocol/openapi.json` (561). The 195 operations are the same | the published document is what clients are generated from |
 
 ### Inherent races and upstream quirks (not fixed, worked around in the harness)
 
 | behavior | upstream reference |
 |---|---|
 | Title rename vs first step: commit order depends on which LLM call finishes first | core/src/session/runner/llm.ts:174 forks `title.generate` |
-| On the AI SDK route the step starts before the provider request goes out, so title vs first step is a race even with the mock's title hold (ocd's title round trip through the sidecar is slower than upstream's in-process call); the `plugin_aisdk*` scenarios use titled sessions | core/src/aisdk.ts `streamLanguage` (`stepStart` first) |
+| Until 2.4.3, on the AI SDK route the step started before the provider request went out (since 2.4.5 it starts with the first streamed event, like the other routes), so title vs first step is a race even with the mock's title hold (ocd's title round trip through the sidecar is slower than upstream's in-process call); the `plugin_aisdk*` scenarios use titled sessions | core/src/aisdk.ts `streamLanguage` (`stepStart` first) |
 | Location services are built lazily and filled by asynchronously activated plugins: the first `agent.list` of a location answers `[]` (so `ocd debug agents` prints agents where upstream prints `[]`), early permission asks evaluate to `deny`, the plan plugin misses an agent switch right after boot, config agents/commands/skills appear only after the config plugins' debounced reload | core/src/state.ts, core/src/plugin.ts `activate`, core/src/config/plugin/agent.ts reload |
 | First `vcs.get` of a location answers `{"branch": {}}` while the forked refresh runs | core/src/vcs.ts `refresh` via `State.reconcile` |
 | `location.reload` boots the replacement location's plugins asynchronously; an evict right after it cancels that (no boot notifications) | core/src/location-service-map.ts `reload` |
@@ -809,3 +1062,19 @@ isolated global config therefore has an `opencode.jsonc` (a file no scenario wri
 `lmstudio`, `ollama` and `vllm` to the dead port `127.0.0.1:9`, and the `local` scenarios configure their own mock
 servers on top. (The configured providers are `enabled`, so every scenario's provider, model and integration lists now
 include LM Studio's models.dev models and `ollama`/`vllm` entries, the same on both sides.)
+
+Machines (S15) are not compared side by side. Upstream's home side opens an iroh endpoint, which reaches public
+relays over UDP, as soon as `machines` is on, so neither upstream's binary, its code nor its tests are run with the
+flag on, and ocd is run with it on only by its own Rust tests. Machines were checked against upstream's source, its
+tests (ported as Rust tests) and its pinned fixtures: `noise-xx-vectors.json` and `link-v1-transcript.json`
+reproduce byte for byte, and the driver's messages match `machine-v3.json`. Every worker in those tests is a
+stand-in written in Rust that speaks the link protocol on 127.0.0.1; no public host, model provider or local model
+server is reached.
+
+The environment layer, the `cd` and `machine` tools and the machine instructions (S15, second part) were checked the
+same way: against upstream's source (`file-access.ts`, `environment/`, `shell.ts`, `shell/capture.ts`,
+`session/instructions.ts`, `session/cwd-instructions.ts`, `instructions/builtins.ts`, `machine/instructions.ts`,
+`tool/plugin/cd.ts`, `tool/plugin/machine.ts`, `server/src/handlers/shell.ts`) and its tests, ported as Rust tests.
+The `cd` and `machine` tool schemas were generated with upstream's own `tool/runtime.ts` from the same Schema structs.
+`crates/oc-backend/tests/machine_tools.rs` drives the mock provider against a stand-in worker on 127.0.0.1: the file
+tools, the shell, `cd`, copy and move, and `/api/shell` on `gpu:` paths.

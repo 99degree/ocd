@@ -38,6 +38,10 @@ fn main() {
     // child process inherits.
     // SAFETY: nothing else runs yet; this is the first thing the process does.
     unsafe { oc_util::proxy::merge_process_no_proxy() };
+    // The pane's OSC 7577 program resume token must not reach any child: the service, shells or session environments
+    // (2.4.6, #68676).
+    // SAFETY: as above, still single-threaded.
+    unsafe { std::env::remove_var("OSC7577_TOKEN") };
     // SSH askpass helper mode never parses CLI args (`index.ts:23-26`).
     if std::env::var_os("OPENCODE_SSH_ASKPASS_PORT").is_some_and(|v| !v.is_empty()) {
         std::process::exit(askpass::run());
@@ -119,7 +123,9 @@ fn main() {
     // proxy settings, and an incumbent ends the process), so merging it here, before the runtime's
     // threads start, is equivalent.
     if inv.name == "serve" && inv.input.flag("service") && !inv.input.flag("stdio") {
-        for (key, value) in service::ServiceConfig::new(&global).read().env.unwrap_or_default() {
+        // An invalid config fails the command itself, once it reads the config.
+        let env = service::ServiceConfig::new(&global).read().ok().and_then(|info| info.env);
+        for (key, value) in env.unwrap_or_default() {
             // SAFETY: single-threaded here except the log-trim thread, which never reads the environment.
             unsafe { std::env::set_var(key, value) };
         }

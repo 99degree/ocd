@@ -28,7 +28,9 @@ pub fn notice(id: &str, state: &str, body: &str) -> String {
     crate::background_result::render(&format!("kind=\"video\" id=\"{id}\" state=\"{state}\""), body)
 }
 
-/// Where the job's `index`th video is saved: the path itself for the first, then `cat-1.mp4`, `cat-2.mp4`, …
+/// `VideoGeneration.videoPath` (2.4.5): where the job's `index`th video is saved: the path itself for the first, then
+/// `cat-1.mp4`, `cat-2.mp4`, … A Windows drive or UNC path takes Windows rules on any host, an absolute POSIX path
+/// POSIX rules, anything else this host's.
 pub fn video_path(file: &str, index: usize) -> String {
     if index == 0 {
         return file.to_string();
@@ -37,9 +39,26 @@ pub fn video_path(file: &str, index: usize) -> String {
     format!("{}-{index}{extension}", &file[..file.len() - extension.len()])
 }
 
+/// `^(?:[A-Za-z]:[\\/]|\\\\|\/\/)`.
+fn windows_drive_or_unc(file: &str) -> bool {
+    let b = file.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || file.starts_with("\\\\")
+        || file.starts_with("//")
+}
+
 /// `path.extname`: the last `.` suffix of the base name, unless the name starts with it.
 fn extname(file: &str) -> &str {
-    let base_start = file.rfind(['/', std::path::MAIN_SEPARATOR]).map(|i| i + 1).unwrap_or(0);
+    let separators: &[char] = if windows_drive_or_unc(file) {
+        &['/', '\\']
+    } else if file.starts_with('/') {
+        &['/']
+    } else if cfg!(windows) {
+        &['/', '\\']
+    } else {
+        &['/']
+    };
+    let base_start = file.rfind(separators).map(|i| i + 1).unwrap_or(0);
     let base = &file[base_start..];
     match base.rfind('.') {
         Some(i) if i > 0 && base[..i].chars().any(|c| c != '.') => &base[i..],
@@ -111,7 +130,7 @@ struct Input {
 }
 
 /// `Model.Ref.parse`: `providerID/modelID[#variant]`.
-fn parse_ref(input: &str) -> Option<(String, String)> {
+pub(crate) fn parse_ref(input: &str) -> Option<(String, String)> {
     let provider_end = input.find('/').filter(|i| *i > 0)?;
     let provider = &input[..provider_end];
     let rest = &input[provider_end + 1..];
@@ -160,7 +179,7 @@ impl VideoGenerateTool {
             let mut metadata = Metadata::new();
             metadata.insert("url".into(), json!(value));
             ctx.host
-                .ask_permission(ctx.permission("webfetch", vec![value.to_string()], Some(vec!["*".into()]), Some(metadata)))
+                .ask_permission(ctx.permission("webfetch", vec![value.to_string()], Some(crate::policy::site(value)), Some(metadata)))
                 .await
                 .map_err(|e| e.into_tool_error(LEAF))?;
             let mime = url_type(value);
@@ -203,8 +222,9 @@ impl Tool for VideoGenerateTool {
         NAME
     }
 
+    // A Code Mode tool since 2.4.3 (#66465): it leaves the direct list for the Code Mode catalog.
     fn options(&self) -> ToolOptions {
-        ToolOptions::direct()
+        ToolOptions { codemode: true, ..ToolOptions::default() }
     }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
@@ -275,7 +295,11 @@ impl Tool for VideoGenerateTool {
         }
         let id = ctx
             .host
-            .video_start(&ctx.session_id, Value::Object(request))
+            .video_start(
+                &ctx.session_id,
+                Value::Object(request),
+                target.as_ref().and_then(|t| t.absolute.file_name()).map(|n| n.to_string_lossy().into_owned()),
+            )
             .await
             .map_err(|m| ToolError::with_cause(LEAF, ErrorCause::Error(m)))?;
         let file = match &target {
@@ -303,8 +327,9 @@ impl Tool for VideoGenerateTool {
             "Work on other tasks, or briefly tell the user what you started and end your response.".to_string(),
         ]
         .join("\n");
-        Ok(ToolResult::text(content)
-            .with_output(json!({ "id": id, "path": file, "model": reference }))
+        // The output is the start notice (2.4.3, #66465); the job's ID, path and model are in the metadata.
+        Ok(ToolResult::text(content.clone())
+            .with_output(json!(content))
             .with_metadata(meta(vec![("path", json!(file)), ("model", json!(reference)), ("jobID", json!(id))])))
     }
 }
@@ -330,6 +355,11 @@ mod tests {
         assert_eq!(video_path("/w/cat", 1), "/w/cat-1");
         assert_eq!(video_path("/w/.env", 1), "/w/.env-1");
         assert_eq!(video_path("/w.d/clip", 1), "/w.d/clip-1");
+        // 2.4.5: Windows drive and UNC paths take Windows rules on any host, absolute POSIX paths POSIX rules.
+        assert_eq!(video_path("C:\\w.d\\clip", 1), "C:\\w.d\\clip-1");
+        assert_eq!(video_path("C:\\w\\cat.mp4", 2), "C:\\w\\cat-2.mp4");
+        assert_eq!(video_path("\\\\host\\share.d\\clip", 1), "\\\\host\\share.d\\clip-1");
+        assert_eq!(video_path("/w\\x.d/clip.mp4", 1), "/w\\x.d/clip-1.mp4");
     }
 
     #[test]
@@ -383,7 +413,7 @@ mod tests {
             let model = self.session_provider.lock().clone().map(|p| oc_schema::ModelRef { id: "chat".into(), provider_id: p, variant: None });
             Ok(SessionSummary { id: session_id.into(), parent_id: None, agent: None, model, directory: String::new() })
         }
-        async fn video_start(&self, session_id: &str, request: Value) -> Result<String, String> {
+        async fn video_start(&self, session_id: &str, request: Value, _name: Option<String>) -> Result<String, String> {
             assert_eq!(session_id, "ses_test");
             if let Some(message) = self.reject.lock().clone() {
                 return Err(message);
@@ -418,6 +448,8 @@ mod tests {
         global.home = dir.path().join(".home");
         let ctx = ToolContext {
             codemode: false,
+            parent_call_id: None,
+            calls: None,
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_1".into(),
@@ -463,7 +495,12 @@ mod tests {
         let result = run(&ctx, input).await.unwrap();
         let id = "video_0123456789abABCDEFGHIJKLMN";
         let file = dir.path().join("kite.mp4").display().to_string();
-        assert_eq!(result.output, Some(json!({ "id": id, "path": file, "model": "test/director" })));
+        assert_eq!(
+            result.metadata.clone().map(|m| Value::Object(m.into_iter().collect())),
+            Some(json!({ "path": file, "model": "test/director", "jobID": id }))
+        );
+        // A string output since 2.4.3 (#66465): the start notice.
+        assert_eq!(result.output, Some(json!(result.text_content())));
         assert_eq!(
             result.text_content(),
             [
@@ -516,8 +553,8 @@ mod tests {
         let (_dir, ctx) = setup(fake.clone(), Some(ConfiguredModel { provider_id: "test".into(), model: "director".into() }));
         let result = run(&ctx, json!({ "prompt": "waves" })).await.unwrap();
         let file = ctx.global.tmp.join("videos").join("ses_test").join("video_0123456789abABCDEFGHIJKLMN.mp4").display().to_string();
-        assert_eq!(result.output.as_ref().unwrap()["path"], json!(file));
-        assert_eq!(result.output.as_ref().unwrap()["model"], json!("test/director"));
+        assert_eq!(result.metadata.as_ref().unwrap()["path"], json!(file));
+        assert_eq!(result.metadata.as_ref().unwrap()["model"], json!("test/director"));
         let explicit = run(&ctx, json!({ "prompt": "waves", "model": "other/reel" })).await.unwrap();
         assert!(explicit.text_content().starts_with("Video job video_0123456789abABCDEFGHIJKLMN started in the background. It will"));
     }

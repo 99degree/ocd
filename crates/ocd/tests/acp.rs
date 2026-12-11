@@ -103,6 +103,9 @@ fn acp_initialize_new_session_prompt_and_eof() {
         .to_string(),
     )
     .unwrap();
+    std::fs::create_dir_all(env.path("work/.opencode/skill/notes")).unwrap();
+    std::fs::write(env.path("work/.opencode/skill/notes/SKILL.md"), "---\nname: notes\ndescription: Keep notes\n---\nFollow the notes checklist.\n").unwrap();
+    std::fs::create_dir_all(env.path("work/sub")).unwrap();
     let mut child = env.command(&["acp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -140,6 +143,9 @@ fn acp_initialize_new_session_prompt_and_eof() {
     let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
     assert!(sid.starts_with("ses_"));
     assert_eq!(created["result"]["configOptions"][0]["currentValue"], "mock/m1");
+    // 2.4.3: the provider's display name labels its models.
+    let models = created["result"]["configOptions"][0]["options"].as_array().unwrap();
+    assert!(models.contains(&json!({"value": "mock/m1", "name": "Mock / Mock One"})), "{models:?}");
 
     send(json!({"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "hello"}]}}));
     let mut updates = vec![];
@@ -148,6 +154,10 @@ fn acp_initialize_new_session_prompt_and_eof() {
     assert_eq!(response["result"]["usage"]["totalTokens"], 14);
     let kinds: Vec<&str> = updates.iter().filter_map(|u| u.pointer("/params/update/sessionUpdate").and_then(Value::as_str)).collect();
     assert!(kinds.contains(&"available_commands_update"), "{kinds:?}");
+    // 2.4.3: skills are offered as commands.
+    let commands = updates.iter().find(|u| u.pointer("/params/update/sessionUpdate") == Some(&json!("available_commands_update"))).unwrap();
+    let commands = commands.pointer("/params/update/availableCommands").and_then(Value::as_array).unwrap();
+    assert!(commands.contains(&json!({"name": "notes", "description": "Keep notes"})), "{commands:?}");
     let text: String = updates
         .iter()
         .filter(|u| u.pointer("/params/update/sessionUpdate") == Some(&json!("agent_message_chunk")))
@@ -184,6 +194,15 @@ fn acp_initialize_new_session_prompt_and_eof() {
     let list = read_until_id(12, &mut seen);
     let ids: Vec<&str> = list["result"]["sessions"].as_array().unwrap().iter().filter_map(|s| s["sessionId"].as_str()).collect();
     assert_eq!(ids, [sid.as_str()]);
+
+    // 2.4.3: a cwd outside the session's project is refused, naming the session's directory.
+    let sub = env.path("work/sub").display().to_string();
+    send(json!({"jsonrpc": "2.0", "id": 13, "method": "session/load", "params": {"sessionId": sid, "cwd": sub, "mcpServers": []}}));
+    let refused = read_until_id(13, &mut seen);
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    assert_eq!((&refused["error"]["data"]["sessionId"], &refused["error"]["data"]["cwd"]), (&json!(sid), &json!(sub)), "{refused}");
+    let directory = refused["error"]["data"]["directory"].as_str().unwrap();
+    assert_eq!(std::fs::canonicalize(directory).unwrap(), std::fs::canonicalize(&cwd).unwrap());
 
     drop(send);
     drop(stdin); // EOF ends the connection
@@ -570,4 +589,31 @@ fn acp_streams_turns_woken_by_background_shells() {
     }
     assert!(acp.after(next).iter().all(|v| !v.to_string().contains("(script exhausted)")));
     acp.close();
+}
+
+// 2.4.6 (#68394): ACP has no goal update, so every change to an attached session's goal goes to the client as
+// `session_info_update` with `_meta["opencode/goal"]`, `null` once the goal is cleared (session.test.ts "pushes a
+// session's goal changes to the client").
+#[test]
+fn acp_pushes_goal_changes() {
+    let env = common::Env::new();
+    let (port, _script) = scripted_provider(vec![text_turn("Stop acting as the assistant", r#"{"verdict": "done", "reason": "the pool is healthy"}"#)]);
+    let mut client = Client::start(&env, port, json!({}));
+    let sid = client.open_session(&env);
+    let goal = |v: &Value| v.pointer("/params/update/sessionUpdate") == Some(&json!("session_info_update")) && v.pointer("/params/update/_meta/opencode~1goal").is_some();
+    let r = client.request("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "/goal keep the pool healthy"}]}));
+    assert!(r.get("result").is_some(), "{r}");
+    let set = client.wait(60, |v| goal(v) && v.pointer("/params/update/_meta/opencode~1goal/status") == Some(&json!("active"))).expect("goal set");
+    assert_eq!(set["params"]["sessionId"], json!(sid));
+    let update = &set["params"]["update"];
+    assert_eq!(update.as_object().unwrap().keys().collect::<Vec<_>>(), ["sessionUpdate", "_meta"], "{update}");
+    assert_eq!(update["_meta"]["opencode/goal"]["objective"], "keep the pool healthy");
+    assert_eq!(update["_meta"]["opencode/goal"]["maxRounds"], 50);
+    // The reviewer's verdict settles it.
+    client.wait(60, |v| goal(v) && v.pointer("/params/update/_meta/opencode~1goal/status") == Some(&json!("complete"))).expect("goal settled");
+    let r = client.request("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "/goal clear"}]}));
+    assert!(r.get("result").is_some(), "{r}");
+    let cleared = client.wait(60, |v| goal(v) && v.pointer("/params/update/_meta/opencode~1goal") == Some(&Value::Null)).expect("goal cleared");
+    assert_eq!(cleared["params"]["update"], json!({"sessionUpdate": "session_info_update", "_meta": {"opencode/goal": null}}));
+    client.close();
 }

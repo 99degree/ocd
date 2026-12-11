@@ -4,6 +4,8 @@
 //! host error texts, the libm-backed functions, `hypot`/`pow`/`round`, and `sumPrecise` (sampled from fuzzing
 //! against the host).
 
+mod common;
+
 #[path = "common/dump.rs"]
 mod dump;
 
@@ -15,14 +17,8 @@ use serde_json::Value as Json;
 
 /// JSON equality with numbers compared as doubles (an integral result may be an integer or a float).
 fn same(a: &Json, b: &Json) -> bool {
-    match (a, b) {
-        (Json::Number(x), Json::Number(y)) => x.as_f64() == y.as_f64(),
-        (Json::Array(x), Json::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
-        (Json::Object(x), Json::Object(y)) => {
-            x.len() == y.len() && x.iter().zip(y.iter()).all(|((k, v), (l, w))| k == l && same(v, w))
-        }
-        _ => a == b,
-    }
+    // Recorded before 2.4.5: diagnostics compare as `common::json_eq` maps them.
+    common::json_eq(a, b)
 }
 
 /// The transcendental `Math` functions come from the platform's libm, in JavaScriptCore as in ocd, so their last
@@ -96,7 +92,7 @@ const NUMBER_CASES: &[(&str, &str)] = &[
         let x = [fn]
         x++
         return [[1, [2]] + "", ({ a: 1 }) * 2, [fn] + "", Number.isNaN(-[fn]), Number.isNaN(x), typeof fn, !fn]
-      "#, r#"{"ok":true,"value":["1,2",null,"[object Function]",true,true,"function",false],"toolCalls":[]}"#),
+      "#, r#"{"ok":true,"value":["1,2",null,"() => 1",true,true,"function",false],"toolCalls":[]}"#),
     (r#"(1).toFixed({ toString() { return {} }, valueOf() { return {} } })"#, r#"{"ok":false,"error":{"kind":"ExecutionFailure","message":"TypeError: Cannot convert object to primitive value. (line 1, col 1)","location":{"line":1,"column":1}},"toolCalls":[]}"#),
     (r#"return [Number.isNaN(Number.NaN), Number.POSITIVE_INFINITY === Infinity, Number.NEGATIVE_INFINITY === -Infinity]"#, r#"{"ok":true,"value":[true,true,true],"toolCalls":[]}"#),
     (r#"return new Number(42)"#, r#"{"ok":false,"error":{"kind":"ExecutionFailure","message":"TypeError: new Number(...) is not supported; call Number(...) without new instead. (line 1, col 8)","location":{"line":1,"column":8}},"toolCalls":[]}"#),
@@ -268,8 +264,8 @@ const MATH_CASES: &[(&str, &str)] = &[
       "#, r#"{"ok":true,"value":[true,true,true,true],"toolCalls":[]}"#),
     (r#"const n = Math.random(); return typeof n === "number" && n >= 0 && n < 1"#, r#"{"ok":true,"value":true,"toolCalls":[]}"#),
     (r#"return [Object.is(Math.max, Math.max), Object.is(Math.max, Math.min)]"#, r#"{"ok":true,"value":[true,false],"toolCalls":[]}"#),
-    (r#"try { Object.fromEntries(new Set([Math.max])); return false } catch { return true }"#, r#"{"ok":true,"value":true,"toolCalls":[]}"#),
-    (r#"try { Object.fromEntries(new Map([["fn", Math.max]])); return false } catch { return true }"#, r#"{"ok":true,"value":true,"toolCalls":[]}"#),
+    (r#"try { Object.fromEntries(new Set([Math.max])); return false } catch { return true }"#, r#"{"ok":true,"value":false,"toolCalls":[]}"#),
+    (r#"try { Object.fromEntries(new Map([["fn", Math.max]])); return false } catch { return true }"#, r#"{"ok":true,"value":false,"toolCalls":[]}"#),
     (r#"
       return [
         Math.acos(0.5), Math.acosh(2), Math.asin(0.5), Math.asinh(2), Math.atan(1), Math.atan2(1, 2), Math.atanh(0.5),
@@ -310,7 +306,7 @@ const it = { [Symbol.iterator]() { let i = 0; return { next() { i++; return i < 
 try { Math.sumPrecise(it) } catch (e) { return [e.message, closed] }"#, r#"{"ok":true,"value":["Math.sumPrecise expects an iterable of numbers.",true],"toolCalls":[]}"#),
     (r#"function* gen() { yield 1; yield 2.5 }
 return Math.sumPrecise(gen())"#, r#"{"ok":true,"value":3.5,"toolCalls":[]}"#),
-    (r#"return [Math.foo, typeof Math.nothing, Math.toString(), "PI" in Math]"#, r#"{"ok":true,"value":[null,"undefined","[object Object]",true],"toolCalls":[]}"#),
+    (r#"return [Math.foo, typeof Math.nothing, Math.toString(), "PI" in Math]"#, r#"{"ok":true,"value":[null,"undefined","[object Math]",true],"toolCalls":[]}"#),
 ];
 
 /// Fuzz samples: number formatting, the libm-backed functions, hypot/pow/atan2, and sumPrecise over small and large (> 1000 element) arrays.

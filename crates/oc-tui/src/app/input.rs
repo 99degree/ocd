@@ -54,6 +54,7 @@ const BASE: &[&str] = &[
     "prompt.editor",
     "prompt.images.view",
     "session.timeline",
+    "session.find",
     "session.rename",
     "session.compact",
     "session.undo",
@@ -141,16 +142,15 @@ impl App {
     }
 
     pub(super) fn prompt_active(&self) -> bool {
-        !self.panel_has_focus()
+        // Find in session's bar takes the prompt's place (the prompt keeps its draft underneath).
+        self.find.is_none()
+            && !self.panel_has_focus()
             && !self.composer_open()
             && self.dialogs.is_empty() && self.permission_ui.is_none() && self.form_ui.is_none() && self.active_permission().is_none() && self.active_form().is_none()
             && self.location_missing().is_none()
     }
 
     pub fn active_permission(&self) -> Option<PermissionRequest> {
-        if self.autoaccept {
-            return None;
-        }
         let sid = self.session_id()?;
         // `permissions`: the session's own requests, then (for a root only) its descendants'. A subagent session
         // lists only its own (2.3.1, #64343; 2.3.0 listed none there).
@@ -158,7 +158,13 @@ impl App {
         if !self.session().is_some_and(|s| s.parent_id.is_some()) {
             ids.extend(self.store.family_of(sid).into_iter().filter(|id| id != sid));
         }
-        ids.iter().find_map(|id| self.store.permissions.get(id).and_then(|l| l.first()).cloned())
+        // Auto-accept still prompts for the requests a policy marks `required` (2.4.5).
+        let requests: Vec<&PermissionRequest> = ids.iter().flat_map(|id| self.store.permissions.get(id).into_iter().flatten()).filter(|r| !self.autoaccept || r.required()).collect();
+        // The shown request stays until it is answered, so a newer one can't take its place (2.4.3).
+        let mut shown = self.shown_permission.borrow_mut();
+        let pick = requests.iter().find(|r| shown.as_deref() == Some(r.id.as_str())).or(requests.first()).map(|r| (*r).clone());
+        *shown = pick.as_ref().map(|r| r.id.clone());
+        pick
     }
 
     pub fn active_form(&self) -> Option<(FormInfo, Option<LocationRef>)> {
@@ -264,6 +270,11 @@ impl App {
         if self.pending_keys.is_empty() && self.dialogs.is_empty() && self.session_id().is_some() && self.composer_key(&s) {
             return;
         }
+        // Find in session's bar (the `find` keymap mode): its own keys, then only the global bindings.
+        let finding = self.find.is_some() && self.dialogs.is_empty() && !self.panel_has_focus();
+        if finding && self.pending_keys.is_empty() && self.find_key(&s) {
+            return;
+        }
         if self.pending_keys.is_empty() && self.dialogs.is_empty() {
             // Autocomplete layer.
             if self.autocomplete.is_some() && self.autocomplete_key(&s) {
@@ -321,7 +332,7 @@ impl App {
         }
         // Keybinding dispatch.
         let mut ids: Vec<&str> = GLOBAL.to_vec();
-        if self.dialogs.is_empty() {
+        if self.dialogs.is_empty() && !finding {
             ids.extend_from_slice(BASE);
             for i in 1..=10 {
                 ids.push(Box::leak(format!("session.tab.select.{i}").into_boxed_str()));
@@ -359,6 +370,11 @@ impl App {
         // Sequence miss: clear and fall through (typed into the focused input).
         self.pending_keys.clear();
         self.pending_deadline = None;
+        // A leader sequence with no reachable command consumes its last key (2.4.3, `keymap.intercept("key:after")`
+        // on a `sequence-miss` whose sequence starts with the leader).
+        if seq.len() > 1 && kb.is_leader(&seq[0]) {
+            return;
+        }
         // The textarea's own bindings (`defaultTextareaKeyBindings`): Home and End move to the buffer's ends. In a
         // session they belong to `session.first`/`session.last`.
         if self.dialogs.is_empty()
@@ -494,6 +510,11 @@ impl App {
                 if self.session_id().is_none() || !self.prompt_active() {
                     return false;
                 }
+                // Down keeps moving through a multi-line prompt first (2.4.3: an `input.move.down` layer while the
+                // cursor is above the prompt's last visual line and no autocomplete shows).
+                if self.autocomplete.is_none() && self.editor.cursor_pos(w).0 + 1 < self.editor.layout(w).len() {
+                    return false;
+                }
                 self.run_command(id, None)
             }
             "session.first" | "session.last" => {
@@ -532,6 +553,22 @@ impl App {
         }
     }
 
+    /// What `resetComposer` clears besides the text (submit, stash, clear): the redo record of a restored prompt
+    /// (2.4.5, #68098) and an armed interrupt (#68085).
+    pub fn composer_reset(&mut self) {
+        let sid = self.session_id().map(str::to_string);
+        self.forget_restored_prompt(sid.as_deref());
+        self.disarm_interrupt();
+    }
+
+    pub fn disarm_interrupt(&mut self) {
+        if self.interrupt != 0 || self.interrupt_at.is_some() {
+            self.interrupt = 0;
+            self.interrupt_at = None;
+            self.dirty = true;
+        }
+    }
+
     pub fn interrupt_key(&mut self) -> bool {
         if !self.running() || self.autocomplete.is_some() || !self.prompt_active() {
             return false;
@@ -545,8 +582,7 @@ impl App {
         if self.interrupt >= 2 {
             self.interrupt = 0;
             if let Some(sid) = self.session_id().map(|s| s.to_string()) {
-                let c = self.client.clone();
-                self.call(async move { c.interrupt(&sid, true).await }, |_, _| {});
+                self.interrupt_session(sid);
             }
         }
         true
@@ -715,6 +751,10 @@ impl App {
             f.text.push_str(text);
             return;
         }
+        if self.find.is_some() && self.dialogs.is_empty() {
+            self.find_paste(&crate::util::locale::strip_ansi(text));
+            return;
+        }
         if !self.prompt_active() {
             return;
         }
@@ -734,8 +774,7 @@ impl App {
             return false;
         }
         let candidates: Vec<String> = {
-            let single = trimmed.trim_matches(|c| c == '\'' || c == '"').to_string();
-            let single = single.strip_prefix("file://").map(|s| s.to_string()).unwrap_or(single).replace("\\ ", " ");
+            let single = normalize_pasted_filepath(trimmed, cfg!(windows));
             if std::path::Path::new(&single).is_file() {
                 vec![single]
             } else {
@@ -936,22 +975,27 @@ impl App {
         let mut items: Vec<AcItem> = Vec::new();
         for c in self.commands() {
             let Some(name) = c.slash else { continue };
-            for n in std::iter::once(name).chain(c.aliases.iter().copied()) {
-                items.push(AcItem {
-                    display: format!("/{n}"),
-                    description: Some(c.description.clone().unwrap_or_else(|| c.title.clone())),
-                    value: c.id.clone(),
-                    kind: if c.args { "command-args".into() } else { "command".into() },
-                    data: json!({ "name": n }),
-                    ..Default::default()
-                });
-            }
+            // One row per command; the aliases match through their own key and the row shows the alias the
+            // search names (upstream #68880).
+            items.push(AcItem {
+                display: format!("/{name}"),
+                description: Some(c.description.clone().unwrap_or_else(|| c.title.clone())),
+                value: c.id.clone(),
+                kind: if c.args { "command-args".into() } else { "command".into() },
+                data: json!({ "name": name, "aliases": c.aliases }),
+                ..Default::default()
+            });
         }
         for c in self.loc().and_then(|l| l.commands.clone()).unwrap_or_default() {
             items.push(AcItem { display: format!("/{}", c.name), description: c.description.clone(), value: c.name.clone(), kind: "server".into(), data: json!({ "name": c.name }), ..Default::default() });
         }
         items.sort_by(|a, b| a.display.cmp(&b.display));
-        let max = items.iter().map(|i| crate::util::locale::width(&i.display)).max().unwrap_or(0);
+        // Pad for aliases too, since a row shows the alias the search matched.
+        let max = items
+            .iter()
+            .flat_map(|i| std::iter::once(crate::util::locale::width(&i.display)).chain(ac_aliases(i).into_iter().map(|a| crate::util::locale::width(&a) + 1)))
+            .max()
+            .unwrap_or(0);
         for i in items.iter_mut() {
             i.display = format!("{:<w$}", i.display, w = max + 2);
         }
@@ -963,11 +1007,19 @@ impl App {
             .filter_map(|i| {
                 let d = dialog::fuzzy(query, i.display.trim().trim_start_matches('/'));
                 let s = i.description.as_deref().and_then(|x| dialog::fuzzy(query, x));
-                let best = d.unwrap_or(0.0).max(s.unwrap_or(0.0) * 0.5);
-                if d.is_none() && s.is_none() {
+                let aliases = ac_aliases(&i);
+                let a = if aliases.is_empty() { None } else { dialog::fuzzy(query, &aliases.join(" ")) };
+                if d.is_none() && s.is_none() && a.is_none() {
                     return None;
                 }
-                let bonus = if i.display.trim().starts_with(&format!("/{query}")) { 2.0 } else { 1.0 };
+                let best = d.unwrap_or(0.0).max(s.unwrap_or(0.0) * 0.5).max(a.unwrap_or(0.0));
+                let alias = matched_alias(&i, query);
+                let bonus = if i.display.trim().starts_with(&format!("/{query}")) || alias.is_some() { 2.0 } else { 1.0 };
+                let mut i = i;
+                if let Some(alias) = alias {
+                    let w = crate::util::locale::width(&i.display);
+                    i.display = format!("{:<w$}", format!("/{alias}"), w = w);
+                }
                 Some((best * bonus, i))
             })
             .collect();
@@ -1170,6 +1222,7 @@ impl App {
                 }
                 self.history.reset();
                 self.editor.clear();
+                self.composer_reset();
                 self.run_command(&c.id, Some(args.unwrap_or_default()));
                 return;
             }
@@ -1201,15 +1254,18 @@ impl App {
         let mut entry = self.editor.info();
         entry.mode = Some(if shell { "shell".into() } else { "normal".into() });
         let (files, agents, skills) = self.editor.api_parts();
-        let files = crate::util::paths::prompt_files_for_server(files, self.opts.local_server);
+        let files = crate::util::paths::prompt_files_for_server(files, self.opts.local_server, &crate::state::prompt_media_directory(&crate::util::paths::state_dir()));
         self.history.append(entry);
         self.editor = crate::ui::prompt::Editor::new();
+        self.composer_reset();
         self.autocomplete = None;
         // `session.submit_scroll: "keep"` (2.2.7) leaves the transcript where it is.
         if let Some(s) = sid.clone()
             && !self.config.submit_keeps_scroll()
         {
-            self.view(&s).scroll_from_bottom = 0;
+            let v = self.view(&s);
+            v.scroll_from_bottom = 0;
+            v.nav_slack = 0;
         }
         let variant = self.current_variant();
         let model_ref = model.map(|mut m| {
@@ -1385,6 +1441,9 @@ impl App {
                 if purpose == "open" {
                     self.open_filter_changed(&f);
                 }
+                if purpose == "palette" {
+                    self.palette_filter_changed(&f);
+                }
                 if purpose == "palette"
                     && let Some(sel) = self.dialogs.last_mut().and_then(|d| d.sel())
                 {
@@ -1465,6 +1524,7 @@ impl App {
                     self.reset_confirm();
                 }
                 if purpose == "session" {
+                    self.session_search.reset_selection = false;
                     self.refresh_session_list();
                 }
                 if purpose == "plugins" {
@@ -1581,6 +1641,10 @@ impl App {
             super::usage::PURPOSE => self.open_usage_model(v),
             "plugins" => self.plugins_select(v),
             "palette" => {
+                if let Some(id) = v.strip_prefix("session:") {
+                    let id = id.to_string();
+                    return self.palette_open_session(&id);
+                }
                 self.dialogs.clear();
                 if let Some(path) = v.strip_prefix("setting:") {
                     let p = path.to_string();
@@ -1636,6 +1700,13 @@ impl App {
             }
             "settings" => self.change_setting(v, 1),
             "session" | "navigate" => {
+                // A session the search found (an exact ID, 2.4.5) is remembered, so its location is known.
+                if purpose == "session"
+                    && self.store.session(v).is_none()
+                    && let Some(found) = self.session_search.latest.as_ref().and_then(|r| r.sessions.iter().find(|s| s.id == v)).cloned()
+                {
+                    self.store.remember(found);
+                }
                 self.dialogs.clear();
                 self.navigate(Route::Session(v.to_string()));
             }
@@ -1646,8 +1717,9 @@ impl App {
                     opts.push(dialog::Opt::new(t, val).desc(desc));
                 }
                 let mut sel = dialog::Select::new("Message Actions", opts);
-                // The new designs leave out the search in this short list.
-                sel.render_filter = !self.new_designs();
+                // Searched in the title row under the new designs (2.4.3).
+                sel.search_in_title = true;
+                sel.title_placeholder = Some("Search actions".into());
                 let mut nd = dialog::Dialog::select("message", sel, dialog::Size::Medium);
                 nd.data = json!(v);
                 self.open_dialog(nd);
@@ -2382,7 +2454,7 @@ impl App {
                 }
                 let hit = self.hits.iter().find(|(r, _)| inside(r)).map(|(_, c)| c.clone());
                 match hit {
-                    Some(Click::SessionLink(_)) if !plain => {}
+                    Some(Click::SessionLink(_) | Click::Url(_)) if !plain => {}
                     Some(c) => self.on_click(c),
                     None => {}
                 }
@@ -2478,6 +2550,10 @@ impl App {
     }
 
     pub fn on_click(&mut self, c: Click) {
+        if let Click::Url(href) = &c {
+            super::commands::open_url(href);
+            return;
+        }
         if let Click::SessionLink(id) = &c {
             let id = id.clone();
             self.open_session_link(&id);
@@ -2573,7 +2649,9 @@ impl App {
                     .map(|(t, v, d)| dialog::Opt::new(*t, *v).desc(*d))
                     .collect();
                 let mut sel = dialog::Select::new("Message Actions", opts);
-                sel.render_filter = !self.new_designs();
+                // Searched in the title row under the new designs (2.4.3).
+                sel.search_in_title = true;
+                sel.title_placeholder = Some("Search actions".into());
                 let mut d = dialog::Dialog::select("message", sel, dialog::Size::Medium);
                 d.data = json!(id);
                 self.open_dialog(d);
@@ -2588,15 +2666,16 @@ impl App {
             }
             Click::Navigate(id) => self.navigate(Route::Session(id)),
             Click::Execute(message, tool) => self.open_execute(&message, &tool),
-            Click::RevertClear => {
-                let c = self.client.clone();
-                self.call(async move { c.revert_clear(&sid).await }, |_, _| {});
+            Click::RevertClear => self.redo(sid),
+            Click::JumpBottom => {
+                let v = self.view(&sid);
+                v.scroll_from_bottom = 0;
+                v.nav_slack = 0;
             }
-            Click::JumpBottom => self.view(&sid).scroll_from_bottom = 0,
             Click::QueuedDialog => {
                 self.run_command("session.queued_prompts", None);
             }
-            Click::ShellOutput(_) | Click::SessionLink(_) => {}
+            Click::ShellOutput(_) | Click::SessionLink(_) | Click::Url(_) | Click::FindMark(_) => {}
             Click::Custom(x) => {
                 self.run_command(&x, None);
             }
@@ -2689,4 +2768,50 @@ impl Wheel {
         let velocity = 100.0 / avg;
         (1.0 + A * ((velocity / TAU).exp() - 1.0)).min(MAX)
     }
+}
+
+/// `normalizePastedFilepath`: a pasted path without its quotes and `file://` prefix. Off Windows a Windows drive
+/// path (`C:\…`, `D:/…`) maps to its WSL mount, `/mnt/<drive>/…` (2.4.5, #68005), and an escaped space is a space.
+pub fn normalize_pasted_filepath(value: &str, windows: bool) -> String {
+    let raw = value.trim_matches(|c| c == '\'' || c == '"');
+    if let Some(path) = raw.strip_prefix("file://") {
+        return path.to_string();
+    }
+    if windows {
+        return raw.to_string();
+    }
+    let b = raw.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
+        return format!("/mnt/{}/{}", (b[0] as char).to_ascii_lowercase(), raw[3..].replace('\\', "/"));
+    }
+    raw.replace("\\ ", " ")
+}
+
+#[cfg(test)]
+mod paste_path_tests {
+    use super::normalize_pasted_filepath;
+
+    // local-attachment.test.ts (2.4.5): "maps pasted Windows drive paths to their WSL mount outside Windows"
+    #[test]
+    fn maps_pasted_windows_drive_paths_to_their_wsl_mount_outside_windows() {
+        assert_eq!(normalize_pasted_filepath("C:\\Users\\me\\ScreenClip\\{GUID}.png", false), "/mnt/c/Users/me/ScreenClip/{GUID}.png");
+        assert_eq!(normalize_pasted_filepath("\"D:/shots/one image.png\"", false), "/mnt/d/shots/one image.png");
+        assert_eq!(normalize_pasted_filepath("C:\\Users\\me\\a.png", true), "C:\\Users\\me\\a.png");
+        assert_eq!(normalize_pasted_filepath("'/tmp/one\\ image.png'", false), "/tmp/one image.png");
+    }
+}
+
+/// A slash row's aliases (`data.aliases`).
+fn ac_aliases(item: &AcItem) -> Vec<String> {
+    item.data.get("aliases").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+/// Slash commands list one row per command. When the search names an alias rather than the command, the row
+/// shows that alias, so typing /quit lists /quit, not /exit (upstream `matchedAlias`).
+fn matched_alias(item: &AcItem, search: &str) -> Option<String> {
+    let aliases = ac_aliases(item);
+    if aliases.is_empty() || item.display.starts_with(&format!("/{search}")) {
+        return None;
+    }
+    aliases.iter().find(|a| a.as_str() == search).or_else(|| aliases.iter().find(|a| a.starts_with(search))).cloned()
 }

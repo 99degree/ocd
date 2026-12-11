@@ -1,6 +1,6 @@
 //! `session.*` operations (`packages/server/src/handlers/session.ts` over `core/src/session.ts`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -25,6 +25,8 @@ pub fn session_error(e: SessionError) -> ApiError {
             format!("Prompt message ID conflicts with an existing durable record: {id}"),
             Some(id),
         ),
+        // `Session.ClosedError` → `409 ConflictError` naming the session (2.4.5).
+        SessionError::Closed(id) => ApiError::conflict(format!("Session is closed and read-only: {id}"), Some(id)),
         SessionError::Other(e) => defect_chain(e),
     }
 }
@@ -43,10 +45,12 @@ pub fn decode_message(row: &store::MessageRow) -> Result<api::SessionMessageInfo
 }
 
 /// [`decode_message`] for message reads, which show a running local tool call's latest progress metadata
-/// (`LiveToolMetadata.overlay`, 2.4.1).
+/// (`LiveToolMetadata.overlay`, 2.4.1) and the text streamed so far into the open text part (`LiveText.overlay`,
+/// 2.4.5).
 fn decode_live_message(row: &store::MessageRow) -> Result<api::SessionMessageInfo, ApiError> {
     let mut json = row.json().ok_or_else(|| ApiError::unknown(format!("failed to decode session message {}", row.id)))?;
     oc_core::live_tool_metadata::overlay(&mut json);
+    oc_core::live_text::overlay(&mut json);
     serde_json::from_value(json).map_err(|e| ApiError::unknown(format!("failed to decode session message {}: {e}", row.id)))
 }
 
@@ -93,6 +97,7 @@ fn encode_with_refs<T: serde::de::DeserializeOwned + serde::Serialize>(
 pub fn decode_media_message(row: &store::MessageRow, meta: &store::MediaMeta) -> Result<Value, ApiError> {
     let mut json = row.json().ok_or_else(|| ApiError::unknown(format!("failed to decode session message {}", row.id)))?;
     oc_core::live_tool_metadata::overlay(&mut json);
+    oc_core::live_text::overlay(&mut json);
     if row.kind != "user" {
         let typed: api::SessionMessageInfo = serde_json::from_value(json)
             .map_err(|e| ApiError::unknown(format!("failed to decode session message {}: {e}", row.id)))?;
@@ -201,14 +206,17 @@ impl Engine {
         Box::pin(async move {
             self.session(id)?;
             if let Some(c) = self.app.coordinator.get() {
-                c.interrupt(id, Some(oc_core::coordinator::Reason::User), false).await;
+                self.app.stop_execution(id, oc_core::coordinator::Reason::User).await;
                 c.await_idle(id).await;
             }
             self.app.jobs.cancel_session(id);
             self.app.model_transport.close(id);
             let children = store::children(&self.app.db, id).map_err(defect)?;
             self.app.environments.lock().remove(id);
+            let location = self.session(id)?.location;
             self.app.bus.commit_one(SessionEvent::Deleted { session_id: id.into() }).map_err(|e| defect_chain(e))?;
+            // Forms and permission requests left behind are settled at the session's location (#68080).
+            self.app.settle_interactions(id, Some(location));
             store::remove_aggregate(&self.app.db, id).map_err(defect)?;
             for child in children {
                 self.remove_session(&child).await?;
@@ -382,11 +390,18 @@ impl Engine {
                         out.push(SkillAttachment { id: attachment.id.clone(), name: name.clone(), text: None, mention });
                         continue;
                     }
-                    let Some(skill) = registry.iter().find(|s| s.id == attachment.id) else {
+                    // Resolves an MCP skill named by its `<server>:<SKILL.md URI>` too, failing with why it couldn't load.
+                    let resolved = oc_core::mcp_skills::resolve(&self.app.plugins, &loc.location, &registry, &attachment.id)
+                        .await
+                        .map_err(|error| ApiError::skill_load(&error.skill, error.to_string()))?;
+                    let Some(skill) = resolved else {
                         return Err(ApiError::invalid_request(format!("Skill not found: {}", attachment.id)).with_field("skills"));
                     };
                     prepared.insert(skill.id.clone(), skill.name.clone());
-                    let (id, name, path, content, extra) = (skill.id.clone(), skill.name.clone(), skill.path.clone(), skill.content.clone(), skill.files.clone());
+                    let content = oc_core::mcp_skills::skill_instructions(&loc.key, &skill)
+                        .await
+                        .map_err(|error| ApiError::skill_load(&error.skill, error.to_string()))?;
+                    let (id, name, path, extra) = (skill.id.clone(), skill.name.clone(), skill.path.clone(), skill.files.clone());
                     let text = tokio::task::spawn_blocking(move || oc_core::discovery::skill_block(&id, &name, &path, &content, &extra))
                         .await
                         .map_err(defect)?;
@@ -401,6 +416,7 @@ impl Engine {
 
     pub async fn prompt(&self, id: &str, body: api::SessionPromptBody) -> Result<api::SessionInboxUser, ApiError> {
         let (_, loc) = self.session_scope(id).await?;
+        self.require_open(id)?;
         // `SessionPrompt.prepare`: `Plugin.awaitActivation`, then the `session.prompt` hook before
         // attachments are materialised.
         self.app.plugins.await_activation(&loc.key).await;
@@ -492,6 +508,7 @@ impl Engine {
     pub async fn compact(&self, id: &str, body: api::SessionCompactBody) -> Result<api::SessionInboxCompaction, ApiError> {
         // 2.2.7 (#60801): admitted without booting the session's location.
         let session = self.session(id)?;
+        oc_core::session::Sessions::require_open(&session).map_err(session_error)?;
         self.app.sessions.commit_revert(&session).map_err(defect)?;
         let input_id = body.id.unwrap_or_else(oc_schema::id::message);
         let conflict = || {
@@ -533,7 +550,7 @@ impl Engine {
         // Since 2.2 these session routes look up the session only: they work after its directory is deleted.
         self.session(id)?;
         let Some(c) = self.app.coordinator.get() else { return Ok(false) };
-        let interrupted = c.interrupt(id, Some(oc_core::coordinator::Reason::User), false).await;
+        let interrupted = self.app.stop_execution(id, oc_core::coordinator::Reason::User).await;
         if !resume {
             return Ok(interrupted);
         }
@@ -592,16 +609,8 @@ impl Engine {
     /// announces itself once the drain yields, and its directory is returned to finish that boot.
     pub async fn move_session_from(&self, id: &str, body: api::SessionMoveBody, running: bool) -> Result<Option<String>, ApiError> {
         let session = self.session(id)?;
-        let value = body.directory.trim();
-        let home = self.home().to_path_buf();
-        let expanded = if value == "~" {
-            home
-        } else if let Some(rest) = value.strip_prefix("~/") {
-            home.join(rest)
-        } else {
-            PathBuf::from(value)
-        };
-        let directory = oc_git::paths::resolve(Path::new(&session.location.directory), &expanded);
+        // Resolved like a tool's path: `~`, `~/` and, on Windows, `~\` expand to the home directory (2.4.3, #66269).
+        let directory = oc_tools::file_access::resolve_path(Path::new(&session.location.directory), body.directory.trim(), self.home());
         let dir_s = directory.display().to_string();
         let Ok(meta) = std::fs::metadata(&directory) else {
             return Err(ApiError::invalid_request(format!("Directory does not exist: {dir_s}")));
@@ -618,11 +627,20 @@ impl Engine {
         let subpath = oc_git::paths::relative(&project.directory, &directory).replace('\\', "/");
         let location = LocationRef { directory: dir_s.clone(), workspace_id: None };
         let unavailable = !self.is_active(id) && !std::fs::metadata(&session.location.directory).is_ok_and(|m| m.is_dir());
+        // An idle session applies the move directly; only an active execution needs the inbox handoff (#68090).
+        let active = self.is_active(id);
         let lock = self.app.sessions.locks.get(id);
-        {
+        let admitted = {
             let _g = lock.lock().await;
             let latest = self.session(id)?;
-            if unavailable && latest.location.directory == session.location.directory && !self.is_active(id) {
+            // Recheck activity: an execution can start while the source is probed.
+            if (unavailable || !active)
+                && latest.location.directory == session.location.directory
+                && latest.location.workspace_id == session.location.workspace_id
+                && !self.is_active(id)
+            {
+                // The first turn in the destination reconnects with its provider configuration.
+                self.app.model_transport.close(id);
                 let mut events: Vec<oc_core::bus::Durable1> = inbox::list(&self.app.bus, id)
                     .map_err(defect)?
                     .into_iter()
@@ -630,10 +648,18 @@ impl Engine {
                     .map(|r| SessionEvent::InboxCancelled { session_id: id.into(), inbox_id: r.id }.into())
                     .collect();
                 events.push(
-                    SessionEvent::Moved { session_id: id.into(), location, project_id: project.id.clone(), subpath: Some(subpath) }.into(),
+                    SessionEvent::Moved {
+                        session_id: id.into(),
+                        location: location.clone(),
+                        project_id: project.id.clone(),
+                        subpath: Some(subpath),
+                    }
+                    .into(),
                 );
                 // `SessionMove` is a global service and the route has no location middleware: no envelope location.
                 unlocated(|| self.app.bus.commit(events)).map_err(|e| defect_chain(e))?;
+                self.app.settle_moved(id, &latest.location, &location);
+                false
             } else {
                 let payload = json!({"location": {"directory": dir_s}, "projectID": project.id, "subpath": subpath});
                 self.app
@@ -644,9 +670,33 @@ impl Engine {
                         item: InboxItem { kind: "move".into(), payload, delivery: delivery(body.delivery).unwrap_or(Delivery::Steer) },
                     })
                     .map_err(|e| defect_chain(e))?;
+                true
+            }
+        };
+        if admitted {
+            self.wake(id, Scope::Input);
+        }
+        // Its subagents in the same workspace move with it (2.4.3, #66215); one that can't is left where it is.
+        let children: Vec<(String, Option<String>)> = self
+            .app
+            .db
+            .with(|c| {
+                let mut s = c.prepare(
+                    "SELECT id, workspace_id FROM session_v2 WHERE directory = ? AND parent_id = ? ORDER BY time_updated DESC, id DESC",
+                )?;
+                let rows = s.query_map(rusqlite::params![session.location.directory, id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+                rows
+            })
+            .map_err(defect)?;
+        for (child, workspace) in children {
+            if workspace != session.location.workspace_id {
+                continue;
+            }
+            let body = api::SessionMoveBody { directory: dir_s.clone(), delivery: body.delivery.clone() };
+            if let Err(error) = Box::pin(self.move_session_from(&child, body, running)).await {
+                tracing::warn!(session = child, ?error, "session move did not reach child");
             }
         }
-        self.wake(id, Scope::Input);
         Ok((running && self.locations.activating(&dir_s)).then_some(dir_s))
     }
 
@@ -884,13 +934,15 @@ impl Engine {
 
     pub async fn activate_skill(&self, id: &str, skill_id: &str, resume: Option<bool>) -> Result<(), ApiError> {
         let (_, loc) = self.session_scope(id).await?;
+        self.require_open(id)?;
         let skills = self.skills(&loc).await;
         let Some(skill) = skills.into_iter().find(|s| s.id == skill_id) else {
             return Err(ApiError::skill_not_found(skill_id));
         };
+        let text = oc_core::mcp_skills::skill_instructions(&loc.key, &skill).await.map_err(|error| ApiError::skill_load(&error.skill, error.to_string()))?;
         self.app
             .bus
-            .commit_one(SessionEvent::SkillActivated { session_id: id.into(), id: skill.id, name: skill.name, text: skill.content })
+            .commit_one(SessionEvent::SkillActivated { session_id: id.into(), id: skill.id, name: skill.name, text })
             .map_err(|e| defect_chain(e))?;
         if resume != Some(false)
             && let Some(c) = self.app.coordinator.get().cloned() {
@@ -907,7 +959,7 @@ impl Engine {
         // `SessionCommand.execute`: `Plugin.awaitActivation`, then `Command.execute`.
         self.app.plugins.await_activation(&loc.key).await;
         let commands = self.commands(&loc).await;
-        let Some((_, def)) = commands.get(&body.name) else {
+        let Some((_, def)) = commands.get(&body.name).filter(|(_, def)| confined_command(&session, def)) else {
             return Err(ApiError::command_not_found(&body.name, format!("Command not found: {}", body.name)));
         };
         if let crate::catalog::CommandDef::Plugin(handle) = def {
@@ -936,7 +988,7 @@ impl Engine {
         let id = invocation.get("sessionID").and_then(Value::as_str).unwrap_or_default().to_string();
         let (session, loc) = self.session_scope(&id).await?;
         let commands = self.native_commands(&loc).await;
-        let Some((_, def)) = commands.get(name) else {
+        let Some((_, def)) = commands.get(name).filter(|(_, def)| confined_command(&session, def)) else {
             return Err(ApiError::command_not_found(name, format!("Command not found: {name}")));
         };
         let prompt = invocation.get("prompt").cloned().unwrap_or_default();
@@ -978,26 +1030,23 @@ impl Engine {
                 crate::catalog::append(&crate::catalog::PROMPT_REVIEW.replace("${path}", &project_dir), &body.text)
             }
             crate::catalog::CommandDef::Mcp(prompt) => {
-                let args = oc_config::template::parse_arguments(&body.text);
-                let map: indexmap::IndexMap<String, String> = prompt
-                    .arguments
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| (a.name.clone(), args.get(i).cloned().unwrap_or_default()))
-                    .collect();
+                let command = crate::catalog::mcp_command_name(&prompt.server, &prompt.name);
+                if let Some(usage) = oc_mcp::naming::missing_prompt_arguments(&command, &prompt.arguments, &body.text) {
+                    return Err(failed(usage));
+                }
+                // Optional arguments the user left out are omitted, not sent as empty strings.
+                let map = oc_mcp::naming::prompt_arguments(&prompt.arguments, &body.text);
                 let manager = self.mcp(&loc).await.ok_or_else(|| failed("MCP is not available".into()))?;
-                let result = manager.prompt(&prompt.server, &prompt.name, Some(map)).await.map_err(|e| failed(e.to_string()))?;
+                let result = manager.prompt(&prompt.server, &prompt.name, Some(map)).await.map_err(|e| match e {
+                    oc_mcp::ManagerError::Other(message) => {
+                        failed(oc_mcp::naming::prompt_failed(&prompt.server, &prompt.name, &message))
+                    }
+                    e => failed(e.to_string()),
+                })?;
                 let Some(result) = result else {
                     return Err(failed(format!("MCP prompt not found: {}:{}", prompt.server, prompt.name)));
                 };
-                result
-                    .messages
-                    .iter()
-                    .map(|m| crate::catalog::prompt_message_text(m.get("content").unwrap_or(&Value::Null)))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .trim()
-                    .to_string()
+                oc_mcp::naming::prompt_result_text(&result)
             }
             crate::catalog::CommandDef::Config(command) => {
                 let agent = command.agent.clone();
@@ -1181,7 +1230,7 @@ impl Engine {
             description,
             outstanding: None,
         };
-        oc_core::job::start_subagent(&self.app, recovery, None);
+        oc_core::job::start_subagent(&self.app, recovery, None, false);
         Ok(())
     }
 
@@ -1195,4 +1244,10 @@ impl Engine {
 /// `{type:"running"}` map of active drains.
 pub fn active_map(ids: Vec<String>) -> Map<String, Value> {
     ids.into_iter().map(|id| (id, json!({"type": "running"}))).collect()
+}
+
+/// Whether `def` is a command in `session`'s environment: `/automation` is not registered in a workspace environment,
+/// since automations target the server location (2.4.5, #67211).
+fn confined_command(session: &oc_schema::types::SessionInfo, def: &crate::catalog::CommandDef) -> bool {
+    !(session.location.workspace_id.is_some() && matches!(def, crate::catalog::CommandDef::Automation))
 }

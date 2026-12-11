@@ -561,6 +561,9 @@ struct ParamsCursor {
 }
 
 impl Cursor for ParamsCursor {
+    fn tag(&self) -> &'static str {
+        "URLSearchParams Iterator"
+    }
     fn next(&self) -> LocalBoxFuture<'static, JsResult<Step>> {
         let step = (|| {
             let params = self.params.borrow().clone()?;
@@ -629,7 +632,8 @@ pub fn url_search_params_global(rt: &Rt) -> Value {
                         wrap(p.pairs())
                     }
                     Value::String(s) => wrap(parse_init(&s.to_rust())),
-                    Value::Null | Value::Number(_) | Value::Bool(_) => {
+                    // A BigInt reads as its digits too (2.4.5).
+                    Value::Null | Value::Number(_) | Value::Bool(_) | Value::BigInt(_) => {
                         wrap(parse_init(&coerce_to_string(&init).to_rust()))
                     }
                     _ => NResult::future(construct_search_params(rt.clone(), init, into, site)),
@@ -917,4 +921,20 @@ pub fn uri_global(rt: &Rt, name: &str) -> Value {
             Err(message) => NResult::err(uri_error(format!("{label} received malformed URI data: {message}"))),
         }
     }))
+}
+
+/// A URL's `href` and its `searchParams` object (session snapshots).
+pub(crate) fn url_parts(o: &Obj) -> Option<(String, Option<Obj>)> {
+    match o.kind() {
+        ObjKind::URL(u) => Some((u.href(), u.params_obj.borrow().clone())),
+        _ => None,
+    }
+}
+
+/// A URL made again from its `href` (session snapshots), with its `searchParams` object.
+pub(crate) fn restore_url(rt: &Rt, proto: Obj, href: &str) -> Option<(Obj, Option<Obj>)> {
+    let parsed = parse_url(href, None)?;
+    let url = make_url(rt, proto, parsed);
+    let params = url_parts(&url).and_then(|(_, p)| p);
+    Some((url, params))
 }

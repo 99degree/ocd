@@ -6,8 +6,8 @@
 //! from the provider's CDN reaches the CDN's server.
 //!
 //! The fixtures under `tests/fixtures/video/` are upstream's, with large base64 payloads (the downloaded videos and
-//! Google's inline video `data`) cut to their first 48 bytes, enough for type sniffing. Upstream has no Seedance
-//! recording (`seedance-video.recorded.test.ts` has no fixture), so that case is not ported.
+//! Google's inline video `data`) cut to their first 48 bytes, enough for type sniffing. Upstream had no Seedance
+//! recording (`seedance-video.recorded.test.ts` had no fixture, and 2.4.6 deleted it), so that case is not ported.
 
 #[path = "common/http_mock.rs"]
 mod http_mock;
@@ -281,29 +281,6 @@ async fn minimax_generates_an_h3_video() {
     assert_eq!(response.usage, Some(VideoUsage::Seconds(4.0)));
     let metadata = &response.provider_metadata.unwrap()["minimax"];
     assert_eq!((&metadata["model"], &metadata["resolution"]), (&json!("MiniMax-H3-Lite"), &json!("480P")));
-    server.finish();
-}
-
-// provider/minimax-video.recorded.test.ts: "generates a Hailuo video from a first frame"
-#[tokio::test]
-async fn minimax_generates_a_hailuo_video_from_a_first_frame() {
-    let rec = load("minimax-video/generates-a-hailuo-video-from-a-first-frame.json");
-    let server = replay(&rec).await;
-    let m = minimax(&server, "MiniMax-Hailuo-02");
-    let mut r = VideoRequest::new(m.clone(), "The woman slowly turns her head and smiles.");
-    // MiniMax's own documentation portrait.
-    r.start = Some(oc_ai::MediaAsset::url("https://cdn.hailuoai.com/prod/2025-08-12-17/video_cover/1754990600020238321-411603868533342214-cover.jpg", None));
-    r.resolution = Some("512p".into());
-    r.duration = video::parse_duration("6 seconds");
-    let id = video::start(&client(), r).await.unwrap();
-    assert_eq!(settle(&m, &id).await.last().unwrap().status, Status::Completed);
-
-    // The task names a file; the result looks up its one-hour download URL.
-    let response = video::result(&client(), &m, &id).await.unwrap();
-    assert_eq!(response.videos.len(), 1);
-    assert_eq!(response.videos[0].asset.source_type(), "url");
-    assert!(response.videos[0].expires_at.unwrap() > 0.0);
-    assert_eq!(response.provider_metadata.unwrap()["minimax"]["taskId"], json!(id));
     server.finish();
 }
 

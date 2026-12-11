@@ -16,7 +16,7 @@ use crate::backend::{
 use crate::cors::is_allowed_request_origin;
 use crate::error::ApiError;
 use crate::generated::{
-    ExperimentalBlobGetRequest, ExperimentalMediaGetRequest, ExperimentalPersistentPtyGetRequest, ExperimentalSessionLogRequest, Op, OpMeta,
+    ExperimentalBlobContentRequest, ExperimentalMachineFileReadRequest, ExperimentalMachineFileTicketRequest, ExperimentalMediaGetRequest, ExperimentalPersistentPtyGetRequest, ExperimentalSessionLogRequest, Op, OpMeta,
     PairingCode, PairingSession, PtyGetRequest, PtyTicketConnectToken, SessionInfo, SessionMessageListOrder,
 };
 use crate::location::decode_uri_component;
@@ -31,10 +31,14 @@ pub(crate) async fn special(
 ) -> Result<Response, ApiError> {
     match meta.op {
         Op::ServerPair => {
+            remote_access_allowed(app).await?;
             let code = app.pairing.issue();
             Ok(respond::bare(&PairingCode { code, expires_in: PAIRING_TTL_SECONDS }))
         }
-        Op::ServerConnect => server_connect(app, &call),
+        Op::ServerConnect => {
+            remote_access_allowed(app).await?;
+            server_connect(app, &call)
+        }
         Op::SessionList => session_list(app, &call).await,
         Op::SessionMessageList => session_message_list(app, &call).await,
         Op::ExperimentalSessionLog => {
@@ -48,18 +52,74 @@ pub(crate) async fn special(
         }
         Op::EventSubscribe => {
             let types = event_types(&call)?;
-            let sub = app.backend.event_subscribe(&call.ctx, EventSubscribeRequest { location: None }).await?;
-            Ok(crate::sse::event_response(sub, types))
+            let stream = uuid::Uuid::new_v4().to_string();
+            let req = EventSubscribeRequest { location: None, stream: stream.clone() };
+            let sub = app.backend.event_subscribe(&call.ctx, req).await?;
+            Ok(crate::sse::event_response(sub, types, &stream))
         }
         Op::ExperimentalMediaGet => {
             let hash = call.path_str("hash", Some("^[0-9a-f]{64}$"))?;
             let blob = app.backend.experimental_media_get(&call.ctx, ExperimentalMediaGetRequest { hash: hash.clone() }).await?;
             Ok(media_response(&hash, blob, &call.headers))
         }
-        Op::ExperimentalBlobGet => {
-            let id = call.path_str("id", Some(BLOB_ID_PATTERN))?;
-            let blob = app.backend.experimental_blob_get(&call.ctx, ExperimentalBlobGetRequest { id: id.clone() }).await?;
+        Op::ExperimentalBlobContent => {
+            let id = call.path_str("blobID", Some(BLOB_ID_PATTERN))?;
+            let blob = app.backend.experimental_blob_content(&call.ctx, ExperimentalBlobContentRequest { blob_id: id.clone() }).await?;
             Ok(crate::fsread::serve_blob(&call.headers, &id, blob).await)
+        }
+        Op::ExperimentalBlobCreate => {
+            use futures::StreamExt;
+            let name = call.query_str("name", None)?;
+            let session_id = call.query_str("sessionID", Some("^ses"))?;
+            let content_type = call.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+            let body = call.stream.lock().take().unwrap_or_default();
+            let body = body.into_data_stream().map(|chunk| chunk.map_err(|e| e.to_string())).boxed();
+            let req = crate::backend::BlobCreateRequest { name, session_id, content_type, body };
+            let info = app.backend.experimental_blob_create(&call.ctx, req).await?;
+            Ok(respond::data(&info))
+        }
+        Op::ExperimentalMachineFileRead => {
+            let req = ExperimentalMachineFileReadRequest {
+                path: crate::router::required(call.query_str("path", None)?, "path")?,
+                ticket: call.query_str("ticket", None)?,
+            };
+            // `MachineHandler.fileRead`: with a server password, a ticket stands in for credentials, but only one
+            // made for this exact path; without one the usual credentials are needed.
+            if app.auth.required() {
+                let ticket = req.ticket.as_deref().filter(|t| !t.is_empty());
+                if let Some(ticket) = ticket
+                    && !app.auth.verify_file_ticket(ticket, &req.path)
+                {
+                    return Err(ApiError::unauthorized("File ticket is invalid, expired or for another path"));
+                }
+                if ticket.is_none() && !app.auth.authorized_request(&call.query, &call.headers) {
+                    return Err(ApiError::unauthorized("Authentication required"));
+                }
+            }
+            let path = req.path.clone();
+            let file = app.backend.experimental_machine_file_read(&call.ctx, req).await?;
+            // `ContentHeaders.download({path: name})`: the file's name where it lives, by that machine's rules.
+            let name = match &file.source {
+                crate::backend::FsSource::Ranged(reader) => reader.name.clone(),
+                _ => path,
+            };
+            Ok(crate::fsread::serve(&call.method, &call.headers, file, &name).await)
+        }
+        Op::ExperimentalMachineFileTicket => {
+            let req = ExperimentalMachineFileTicketRequest {
+                path: crate::router::required(call.query_str("path", None)?, "path")?,
+            };
+            let path = req.path.clone();
+            let mut out = app.backend.experimental_machine_file_ticket(&call.ctx, req).await?;
+            // `MachineHandler.fileTicket`: without a password the read takes no credentials, so the URL needs no
+            // ticket. The ticket is URL-safe, so appending it reads as `URLSearchParams({path, ticket})`.
+            if app.auth.required()
+                && let Some((ticket, expires)) = app.auth.issue_file_ticket(&path)
+            {
+                out.url = format!("{}&ticket={ticket}", out.url);
+                out.expires = Some(expires as i64);
+            }
+            Ok(respond::data(&out))
         }
         Op::ExperimentalArtifactsView => {
             let artifact_id = call.path_str("artifactID", Some("^art_"))?;
@@ -103,6 +163,19 @@ pub(crate) async fn special(
             let file = app.backend.fs_read(&call.ctx, FsReadRequest { path: path.clone() }).await?;
             Ok(crate::fsread::serve(&call.method, &call.headers, file, &path).await)
         }
+        Op::ExperimentalSkillFile => {
+            let skill_id = call.path_str("skillID", None)?;
+            // `new URL(request.url).pathname.split("/").slice(6)`: the path after `/file/`, dot segments resolved.
+            let pathname = whatwg_pathname(uri.path());
+            let raw = pathname.split('/').skip(6).collect::<Vec<_>>().join("/");
+            let file = decode_uri_component(&raw).ok_or_else(|| ApiError::file_not_found(raw.clone()))?;
+            let req = crate::backend::SkillFileRequest { skill_id, file, raw };
+            let out = app.backend.experimental_skill_file(&call.ctx, req).await?;
+            let mut res = (StatusCode::OK, out.data).into_response();
+            res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+            Ok(res)
+        }
+        Op::ExperimentalBrowserTunnel => Ok(crate::browser_tunnel::connect(app, &call, ws).await),
         Op::PtyConnectToken => {
             let pty_id = call.path_str("ptyID", Some("^pty"))?;
             check_ticket_request(app, &call, "Invalid PTY connect token request")?;
@@ -125,6 +198,7 @@ pub(crate) async fn special(
         }
         Op::ExperimentalMcpClientToken => crate::mcp_client::token(app, &call),
         Op::ExperimentalMcpClient => crate::mcp_client::connect(app, call, ws).await,
+        Op::ExperimentalMachineLink => crate::machine_link::connect(app, call, ws).await,
         Op::PtyConnect => crate::pty::connect(app, call, ws).await,
         Op::ExperimentalPersistentPtyConnect => crate::pty::persistent_connect(app, call, ws).await,
         other => Err(ApiError::defect(format!("no special handler for {other:?}"))),
@@ -167,7 +241,7 @@ fn matches_if_none_match(value: Option<&str>, etag: &str) -> bool {
     })
 }
 
-/// `Blob.ID` (2.4.1): `blob_<descending id>`, strict because the server names files after it.
+/// `Blob.ID`: `blob_<descending id>`, strict because the server names files after it.
 const BLOB_ID_PATTERN: &str = "^blob_[0-9a-f]{12}[0-9A-Za-z]{14}$";
 
 /// `makeMediaGet`: immutable caching, a strong ETag, always a download (2.2.7) with `nosniff` and the sandboxing
@@ -193,6 +267,7 @@ fn media_response(hash: &str, blob: crate::backend::MediaBlob, headers: &axum::h
     }
     h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(crate::fsread::CONTENT_SECURITY_POLICY));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     res
 }
@@ -204,6 +279,14 @@ pub(crate) fn check_ticket_request(app: &App, call: &Call, message: &str) -> Res
         return Err(ApiError::forbidden(message));
     }
     Ok(())
+}
+
+/// `server.pair` and `server.connect` refuse while managed policy turns off remote access (2.4.6, #68919).
+async fn remote_access_allowed(app: &App) -> Result<(), ApiError> {
+    match app.backend.remote_access_denied().await {
+        Some(message) => Err(ApiError::forbidden(message)),
+        None => Ok(()),
+    }
 }
 
 fn server_connect(app: &App, call: &Call) -> Result<Response, ApiError> {

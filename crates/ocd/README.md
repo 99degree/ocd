@@ -1,13 +1,13 @@
 # ocd (CLI binary)
 
-`ocd` is the Rust port of upstream `packages/cli` (opencode v2, `@opencode/cli` 2.4.1), built as if
+`ocd` is the Rust port of upstream `packages/cli` (opencode v2, `@opencode/cli` 2.4.5), built as if
 upstream's `OPENCODE_CLI_NAME` build constant were `ocd`. Spec: `docs/spec/01-cli-config-service.md`
 §0–§5, §7–§16. Build/test: `cargo build -p ocd`, `cargo test -p ocd`.
 
 ## Identity vs. compatibility
 
 The program identity is `ocd`: root command name in help/usage/errors (`ocd <subcommand>`,
-`Unrecognized flag: --x in command ocd run`), `--version` (`ocd v2.4.1`), completion scripts
+`Unrecognized flag: --x in command ocd run`), `--version` (`ocd v2.4.5`), completion scripts
 (`###-begin-ocd-completions-###`), the root description (`ocd command line interface`), and every
 message naming the executable (`Usage: ocd service ...`, `` run `ocd service unset disabled` ``,
 `ocd acp: ...`, `ocd mini requires a TTY stdout`, `ocd upgrade` retries, `ocd stats` card heading,
@@ -65,7 +65,9 @@ parse errors match the upstream binary with `opencode` read as `ocd` (side-by-si
   scope matrix of `cli/test/server-connection.test.ts`; since 4.1.0 also repeated flags and global flags' own parse
   errors (help, then `ERROR`, exit 1). A defect's stack trace is cut to its first line (it names the capturing
   machine's paths). The `machine` group (2.4.1) was added from the 2.4.1 binary's output: its help and parse errors,
-  and its entry in the root help and the completion scripts.
+  and its entry in the root help and the completion scripts. 2.4.5's `-p` alias of `--prompt` (help, completions,
+  the unknown-flag suggestion, parse cases) and `serve --port`'s 0 to 65535 range were patched in from the 2.4.5
+  binary's output.
 * `parse.json`: the decoded handler input (`JSON.stringify(input)` incl. Effect `Option` encoding) and the
   server settings the handler sees (`{"server", "standalone"}`, `null` outside their scope) for ~110 valid
   command lines, including the `--worktree` matrix of upstream's `cli/test/flag.test.ts`. The binary prints the same
@@ -118,15 +120,18 @@ archive is ~24 MB (1 690 files, 87 MB unpacked: the Office preview engines and f
 so it is **not committed**:
 
 ```sh
-scripts/build-web-ui.sh <upstream-checkout>     # BUN=<bun 1.4.4>, OPENCODE_CHANNEL (default latest)
+scripts/build-web-ui.sh <upstream-checkout>     # BUN=<bun 1.4.4>, OPENCODE_CHANNEL (default latest),
+                                                # OPENCODE_VERSION (default: the checkout's packages/cli version)
 cargo build -p ocd                              # embeds crates/ocd/web-ui/app-archive.bin
 ```
 
 The script calls upstream's own `buildAppArchive` (`packages/cli/script/app-assets.ts`): `vite
-build` of `packages/app` with `OPENCODE_CHANNEL` and `VITE_OPENCODE_SERVER_MODE=origin` (written
-to the checkout's git-ignored `packages/app/dist`, as upstream's build does), every file but
-source maps brotli-compressed at quality 11, sorted, in `app-archive.ts`'s format. The result is
-byte-identical to the archive upstream's `script/build.ts` embeds for the same channel; the script
+build` of `packages/app` with `OPENCODE_CHANNEL`, `VITE_OPENCODE_SERVER_MODE=origin` and
+`VITE_OPENCODE_VERSION`, the version a release build passes (written to the checkout's
+git-ignored `packages/app/dist`, as upstream's build does), every file but source maps
+brotli-compressed at quality 11, sorted, in `app-archive.ts`'s format. The result is
+byte-identical to the archive upstream's `script/build.ts` embeds for the same channel and
+version (the 2.4.5 release serves the same index page, which names the hashed assets); the script
 refuses output that mentions the checkout, the repo or `$HOME`. `build.rs` embeds
 `OCD_WEB_UI_ARCHIVE` (build-time env) or `crates/ocd/web-ui/app-archive.bin` with
 `include_bytes!` after checking that its index decodes (a bad file is skipped with a cargo

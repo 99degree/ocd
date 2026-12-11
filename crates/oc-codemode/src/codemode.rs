@@ -325,23 +325,98 @@ impl CodeMode {
         }
     }
 
-    fn run_program(&self, code: &str, cancelled: Arc<AtomicBool>) -> ExecResult {
-        let deadline = self.limits.timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-        let rt = Rc::new(Interp {
+    fn make_rt(
+        &self,
+        source: &str,
+        deadline: Option<Instant>,
+        cancelled: Arc<AtomicBool>,
+        runner: crate::interp::runner::Runner,
+        session: Option<Rc<crate::session::Shared>>,
+    ) -> Rc<Interp> {
+        Rc::new(Interp {
             builtins: Builtins::new(),
-            runner: Default::default(),
+            runner,
             tools: ToolRuntime::new(self.prepared.clone(), self.host.clone(), self.limits.max_tool_calls),
             logs: RefCell::new(Vec::new()),
             templates: RefCell::new(HashMap::new()),
             global: RefCell::new(None),
-            interrupt: Interrupt { deadline, cancelled: cancelled.clone(), counter: Cell::new(0), fired: Cell::new(false) },
+            interrupt: Interrupt {
+                deadline: Cell::new(deadline),
+                cancelled: RefCell::new(cancelled),
+                counter: Cell::new(0),
+                fired: Cell::new(false),
+            },
             extensions: self.run_extensions.as_ref().clone(),
             var_names: RefCell::new(HashMap::new()),
             arguments_use: RefCell::new(HashMap::new()),
             modules: RefCell::new(HashMap::new()),
             namespaces: RefCell::new(HashMap::new()),
             hosted: RefCell::new(HashMap::new()),
-        });
+            tags: RefCell::new(Vec::new()),
+            console: RefCell::new(Default::default()),
+            source: source.encode_utf16().collect(),
+            array_text: RefCell::new(None),
+            session,
+            bound: RefCell::new(HashMap::new()),
+        })
+    }
+
+    /// The global scope of a run: `this`, the built-ins, the bindings, the extensions' globals and the harness's.
+    fn build_global(&self, rt: &Rc<Interp>, bindings: &[(String, Json)]) -> Result<crate::interp::Env, Diagnostic> {
+        // Program code has no receiver: top-level `this` is undefined, as in a module.
+        let global = new_env(None);
+        let constant = |value| Binding { mutable: false, value, initialized: true, cell: None };
+        global.set_binding(Rc::from("this"), constant(crate::value::Value::Undefined));
+        for (name, value) in globals(rt) {
+            global.set_binding(Rc::from(name), constant(value));
+        }
+        for (name, value) in bindings.iter() {
+            let value = crate::data::from_json_value(rt, value);
+            global.set_binding(Rc::from(name.as_str()), constant(value));
+        }
+        let extension_globals = crate::interp::extensions::extension_globals(rt).map_err(|e| normalize_error(&e))?;
+        for (name, value) in extension_globals {
+            global.set_binding(Rc::from(name.as_str()), constant(value));
+        }
+        if let Some(factory) = &self.globals {
+            for (name, value) in factory(rt) {
+                global.set_binding(Rc::from(name.as_str()), constant(value));
+            }
+        }
+        *rt.global.borrow_mut() = Some(global.clone());
+        Ok(global)
+    }
+
+    /// A session's runtime (no deadline of its own: each cell switches in its own).
+    pub(crate) fn session_runtime(
+        &self,
+        external: Arc<crate::interp::runner::External>,
+        shared: Rc<crate::session::Shared>,
+    ) -> Rc<Interp> {
+        let runner = crate::interp::runner::Runner::with_external(external);
+        self.make_rt("", None, Arc::new(AtomicBool::new(false)), runner, Some(shared))
+    }
+
+    /// A session's global scope, with the session's bindings (the runtime's own are not used).
+    pub(crate) fn session_global(&self, rt: &Rc<Interp>, bindings: &[(String, Json)]) -> Result<crate::interp::Env, Diagnostic> {
+        self.build_global(rt, bindings)
+    }
+
+    pub(crate) fn timeout_ms(&self) -> Option<u64> {
+        self.limits.timeout_ms
+    }
+
+    /// A result within the output limit.
+    pub(crate) fn bound(&self, result: ExecResult) -> ExecResult {
+        match self.limits.max_output_bytes {
+            Some(max) => bound_output(result, max),
+            None => result,
+        }
+    }
+
+    fn run_program(&self, code: &str, cancelled: Arc<AtomicBool>) -> ExecResult {
+        let deadline = self.limits.timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let rt = self.make_rt(code, deadline, cancelled, Default::default(), None);
         set_rt(Some(rt.clone()));
         let logs = |rt: &Rc<Interp>| {
             let l = rt.logs.borrow();
@@ -355,31 +430,10 @@ impl CodeMode {
                 return ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() };
             }
         };
-        // Program code has no receiver: top-level `this` is undefined, as in a module.
-        let global = new_env(None);
-        global.set_binding(Rc::from("this"), Binding { mutable: false, value: crate::value::Value::Undefined, initialized: true });
-        for (name, value) in globals(&rt) {
-            global.set_binding(Rc::from(name), Binding { mutable: false, value, initialized: true });
-        }
-        for (name, value) in self.bindings.iter() {
-            let value = crate::data::from_json_value(&rt, value);
-            global.set_binding(Rc::from(name.as_str()), Binding { mutable: false, value, initialized: true });
-        }
-        let extension_globals = match crate::interp::extensions::extension_globals(&rt) {
-            Ok(values) => values,
-            Err(e) => {
-                return ExecResult::Failure { error: normalize_error(&e), logs: None, truncated: false, tool_calls: Vec::new() };
-            }
+        let global = match self.build_global(&rt, &self.bindings) {
+            Ok(global) => global,
+            Err(error) => return ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() },
         };
-        for (name, value) in extension_globals {
-            global.set_binding(Rc::from(name.as_str()), Binding { mutable: false, value, initialized: true });
-        }
-        if let Some(factory) = &self.globals {
-            for (name, value) in factory(&rt) {
-                global.set_binding(Rc::from(name.as_str()), Binding { mutable: false, value, initialized: true });
-            }
-        }
-        *rt.global.borrow_mut() = Some(global.clone());
 
         let rt2 = rt.clone();
         let returned: Rc<RefCell<Option<Json>>> = Rc::new(RefCell::new(None));
@@ -429,9 +483,38 @@ impl CodeMode {
     }
 }
 
+/// `CodeMode.compile(code)`: checks a program without running it, giving the diagnostic a run of it would fail with
+/// first: an empty program or a syntax error. Unsupported syntax still fails where it runs.
+pub fn compile(code: &str) -> Result<(), Diagnostic> {
+    if code.trim_matches(|c: char| (c as u32) < 0x10000 && crate::number::is_js_whitespace(c as u16)).is_empty() {
+        return Err(Diagnostic::new(DiagnosticKind::ParseError, "Code cannot be empty."));
+    }
+    parse_program(code).map(|_| ())
+}
+
 /// `parseProgram`: acorn with `allowImportExportEverywhere` (imports bind globals by module name; scripts keep
 /// sloppy-mode semantics), and a top-level export is a located `ParseError`.
+/// The program to run: `parse_source`, and a BigInt literal past the size limit refused, as 2.4.5 (psychoscript
+/// 0.11.0) does when it compiles the program.
 pub(crate) fn parse_program(code: &str) -> Result<crate::ast::Program, Diagnostic> {
+    let program = parse_source(code)?;
+    if let Some(loc) = program.oversized_bigint {
+        let location = crate::interp::errors::Location { line: loc.line, column: loc.column + 1 };
+        return Err(Diagnostic {
+            kind: DiagnosticKind::ParseError,
+            message: format!(
+                "RangeError: Maximum BigInt size exceeded{}",
+                crate::interp::errors::format_location(Some(location))
+            ),
+            location: Some(location),
+            suggestions: None,
+        });
+    }
+    Ok(program)
+}
+
+/// The program as `scan` reads it: parsed, with exports refused.
+pub(crate) fn parse_source(code: &str) -> Result<crate::ast::Program, Diagnostic> {
     let program = crate::parser::parse(code).map_err(|e| parse_diagnostic(&e))?;
     if let Some(exported) = program.body.iter().find(|s| matches!(s, crate::ast::Stmt::Export(_))) {
         let loc = exported.loc();
@@ -439,8 +522,8 @@ pub(crate) fn parse_program(code: &str) -> Result<crate::ast::Program, Diagnosti
         return Err(Diagnostic {
             kind: DiagnosticKind::ParseError,
             message: format!(
-                "SyntaxError: Exports aren't available. Return the result instead. (line {}, col {})",
-                location.line, location.column
+                "SyntaxError: Exports aren't available. Return the result instead.{}",
+                crate::interp::errors::format_location(Some(location))
             ),
             location: Some(location),
             suggestions: None,
@@ -485,13 +568,13 @@ pub(crate) fn parse_diagnostic(error: &crate::parser::ParseError) -> Diagnostic 
     };
     Diagnostic {
         kind: DiagnosticKind::ParseError,
-        message: format!("SyntaxError: {text} (line {}, col {})", location.line, location.column),
+        message: format!("SyntaxError: {text}{}", crate::interp::errors::format_location(Some(location))),
         location: Some(location),
         suggestions: None,
     }
 }
 
-fn normalize_numbers(value: Json) -> Json {
+pub(crate) fn normalize_numbers(value: Json) -> Json {
     match value {
         Json::Number(n) => json_number(n.as_f64().unwrap_or(0.0)),
         Json::Array(a) => Json::Array(a.into_iter().map(normalize_numbers).collect()),

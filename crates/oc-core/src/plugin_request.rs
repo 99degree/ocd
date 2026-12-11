@@ -53,10 +53,34 @@ pub struct Shaped {
     /// Advertised tool name → registered tool name, after hooks renamed or removed tools; `None`
     /// when no hook ran (every advertised name is its own).
     pub tools: Option<HashMap<String, String>>,
-    /// `result` set by a compaction/title hook: the model call is skipped.
+    /// `result` set by a title hook: the model call is skipped.
     pub result: Option<String>,
+    /// `result` set by a compaction hook (`SessionCompactionResult`): the model call is skipped.
+    pub compaction: Option<CompactionResult>,
     /// The `session.http.*` middleware (`StreamOptions.http`), when a plugin registered either hook.
     pub http: Option<Arc<dyn HttpHook>>,
+}
+
+/// `SessionCompactionResult`: a summary a compaction hook supplied instead of the model. `native.messages`, when set,
+/// is a provider replacement window that replays instead of `summary`; `tokens` is billed as the compaction's.
+#[derive(Debug, Clone, Default)]
+pub struct CompactionResult {
+    pub summary: String,
+    pub native: Option<Map<String, Value>>,
+    pub metadata: Option<Map<String, Value>>,
+    pub tokens: Option<oc_schema::TokenUsage>,
+}
+
+impl CompactionResult {
+    fn decode(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        Some(Self {
+            summary: object.get("summary")?.as_str()?.to_string(),
+            native: object.get("native").and_then(Value::as_object).cloned(),
+            metadata: object.get("metadata").and_then(Value::as_object).cloned(),
+            tokens: object.get("tokens").cloned().and_then(|t| serde_json::from_value(t).ok()),
+        })
+    }
 }
 
 impl std::fmt::Debug for Shaped {
@@ -146,7 +170,9 @@ pub async fn shape(
         if let Some(system) = out.get("system").cloned().and_then(|v| serde_json::from_value::<Vec<SystemPart>>(v).ok()) {
             req.system = system;
         }
-        if let Some(messages) = out.get("messages").cloned().and_then(|v| serde_json::from_value(v).ok()) {
+        // Hooks see provider metadata as `providerMetadata` (`SessionHookMessage.toHook`, 2.4.6); a hook that set
+        // `native` replaces it (`fromHook`).
+        if let Some(messages) = out.get("messages").cloned().map(crate::hook_message::from_hook).and_then(|v| serde_json::from_value(v).ok()) {
             req.messages = messages;
         }
         let options = out.get("options").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -178,10 +204,12 @@ pub async fn shape(
             req.tools = tools;
             shaped.tools = Some(renames);
         }
-        if matches!(kind, Kind::Compaction | Kind::Title) {
-            shaped.result = out.get("result").and_then(Value::as_str).map(String::from);
+        match kind {
+            Kind::Title => shaped.result = out.get("result").and_then(Value::as_str).map(String::from),
+            Kind::Compaction => shaped.compaction = out.get("result").and_then(CompactionResult::decode),
+            _ => {}
         }
-    } else if matches!(kind, Kind::Compaction | Kind::Title) {
+    } else if kind == Kind::Title {
         shaped.result = preset;
     }
     // Strip the stored metadata hooks could read, so it never reaches the provider (#63590).
@@ -352,7 +380,11 @@ fn request_json(request: &WireRequest) -> Value {
 
 #[async_trait::async_trait]
 impl HttpHook for PluginHttp {
-    async fn request(&self, mut request: WireRequest) -> Result<WireRequest, String> {
+    async fn request(&self, request: WireRequest) -> Result<WireRequest, String> {
+        self.request_or_answer(request).await.map(|(request, _)| request)
+    }
+
+    async fn request_or_answer(&self, mut request: WireRequest) -> Result<(WireRequest, Option<WireResponse>), String> {
         if let Some(user_agent) = &self.copilot {
             crate::copilot::http_request(&mut request, user_agent);
         }
@@ -362,18 +394,26 @@ impl HttpHook for PluginHttp {
             crate::azure::apply(&mut request.headers, &authorization, user_agent);
         }
         if !self.request {
-            return Ok(request);
+            return Ok((request, None));
         }
         let mut event = self.scope.clone();
         event.insert("request".into(), request_json(&request));
         let out = self.plugins.trigger(&self.key, "session.http.request", Value::Object(event)).await.map_err(|e| e.to_string())?;
-        let Some(next) = out.get("request").and_then(Value::as_object) else { return Ok(request) };
-        Ok(WireRequest {
+        // `response` (2.4.5, #67635): a hook may answer the request itself, and then nothing is sent.
+        let answer = out.get("response").and_then(Value::as_object).map(|response| WireResponse {
+            status: response.get("status").and_then(Value::as_u64).map(|s| s as u16).unwrap_or(200),
+            status_text: response.get("statusText").and_then(Value::as_str).map(String::from).unwrap_or_default(),
+            headers: headers_of(response.get("headers")),
+            body: response.get("body").and_then(Value::as_str).map(String::from),
+        });
+        let Some(next) = out.get("request").and_then(Value::as_object) else { return Ok((request, answer)) };
+        let request = WireRequest {
             url: next.get("url").and_then(Value::as_str).map(String::from).unwrap_or(request.url),
             method: next.get("method").and_then(Value::as_str).map(String::from).unwrap_or(request.method),
             headers: headers_of(next.get("headers")),
             body: next.get("body").and_then(Value::as_str).map(String::from),
-        })
+        };
+        Ok((request, answer))
     }
 
     async fn response(&self, request: &WireRequest, response: WireResponse) -> Result<WireResponse, String> {

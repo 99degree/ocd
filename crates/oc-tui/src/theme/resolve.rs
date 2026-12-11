@@ -113,6 +113,10 @@ pub fn expand_tokens(def: &mut Value) {
         if text.get("faint").is_none_or(|m| m.is_null()) && text.get("muted").is_some_and(|m| !m.is_null()) {
             text["faint"] = Value::String("$text.muted".into());
         }
+        // `text.selection` (2.4.3): selected text reads like the focused row of a list unless the theme picks its own.
+        if text.get("selection").is_none_or(|m| m.is_null()) && has_base {
+            text["selection"] = Value::String("$text.action.primary.$focused".into());
+        }
         if let Some(a) = text.get_mut("action") {
             expand_actions(a, "text.action");
         }
@@ -131,6 +135,10 @@ pub fn expand_tokens(def: &mut Value) {
         }
     }
     if let Some(bg) = def.get_mut("background").filter(|t| t.is_object()) {
+        // `background.selection` (2.4.3): the highlight behind a text selection, the focused primary action's.
+        if bg.get("selection").is_none_or(|m| m.is_null()) && bg.get("base").is_some_and(|b| !b.is_null()) {
+            bg["selection"] = Value::String("$background.action.primary.$focused".into());
+        }
         if let Some(a) = bg.get_mut("action") {
             expand_actions(a, "background.action");
         }
@@ -188,6 +196,8 @@ pub struct TextTokens {
     pub muted: Rgba,
     /// `text.faint` (2.1): fainter than muted; defaults to it.
     pub faint: Rgba,
+    /// `text.selection` (2.4.3): text inside a mouse or keyboard text selection.
+    pub selection: Rgba,
     pub action: Actions,
     pub formfield: Stateful,
     pub feedback: FeedbackSet,
@@ -211,6 +221,8 @@ pub struct BgFeedback {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BackgroundTokens {
     pub base: Rgba,
+    /// `background.selection` (2.4.3): the highlight behind a text selection.
+    pub selection: Rgba,
     pub raised: Raised,
     pub action: Actions,
     pub formfield: Stateful,
@@ -246,6 +258,18 @@ pub struct SyntaxTokens {
     pub punctuation: Rgba,
 }
 
+/// `find` (find in session, 2.4.3): optional in every theme. Other matches sit on the highest raised surface; the
+/// current match looks like a focused action.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FindTokens {
+    /// `find.text.current` (default `text.action.primary.$focused`).
+    pub text_current: Rgba,
+    /// `find.background.match` (default `background.raised.max`).
+    pub background_match: Rgba,
+    /// `find.background.current` (default `background.action.primary.$focused`).
+    pub background_current: Rgba,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MarkdownTokens {
     pub text: Rgba,
@@ -276,6 +300,7 @@ pub struct Theme {
     pub diff: DiffTokens,
     pub syntax: SyntaxTokens,
     pub markdown: MarkdownTokens,
+    pub find: FindTokens,
     pub dialog: Option<Box<Theme>>,
     /// `surface("dialog.footer")` (set on the dialog view when the theme overrides `@dialog["@footer"]`).
     pub footer: Option<Box<Theme>>,
@@ -495,7 +520,7 @@ fn resolve_hues(def: &Value) -> anyhow::Result<Vec<(String, [Rgba; 9])>> {
 
 fn tokens_of(def: &Value) -> Value {
     let mut out = Map::new();
-    for k in ["text", "background", "border", "scrollbar", "diff", "syntax", "markdown"] {
+    for k in ["text", "background", "border", "scrollbar", "diff", "find", "syntax", "markdown"] {
         if let Some(v) = def.get(k) {
             out.insert(k.into(), v.clone());
         }
@@ -576,6 +601,7 @@ fn build_view(tokens: &Value, hues: &[(String, [Rgba; 9])], categorical: &[[Rgba
             base: g("text.base")?,
             muted: g("text.muted")?,
             faint: flat.get("text.faint").copied().unwrap_or(g("text.muted")?),
+            selection: flat.get("text.selection").copied().unwrap_or(stateful("text.action.primary")?.focused),
             action: Actions {
                 primary: stateful("text.action.primary")?,
                 secondary: stateful("text.action.secondary")?,
@@ -586,6 +612,7 @@ fn build_view(tokens: &Value, hues: &[(String, [Rgba; 9])], categorical: &[[Rgba
         },
         background: BackgroundTokens {
             base: g("background.base")?,
+            selection: flat.get("background.selection").copied().unwrap_or(stateful("background.action.primary")?.focused),
             raised: Raised {
                 base: g("background.raised.base")?,
                 high: g("background.raised.high")?,
@@ -646,6 +673,11 @@ fn build_view(tokens: &Value, hues: &[(String, [Rgba; 9])], categorical: &[[Rgba
             image: g("markdown.image")?,
             image_text: g("markdown.imageText")?,
             code_block: g("markdown.codeBlock")?,
+        },
+        find: FindTokens {
+            text_current: flat.get("find.text.current").copied().unwrap_or(stateful("text.action.primary")?.focused),
+            background_match: flat.get("find.background.match").copied().unwrap_or(g("background.raised.max")?),
+            background_current: flat.get("find.background.current").copied().unwrap_or(stateful("background.action.primary")?.focused),
         },
         dialog: None,
         footer: None,

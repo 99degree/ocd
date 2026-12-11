@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexMap;
 use oc_config::discovery::{Options, ProjectRoot, Sources, WatchTarget, discover, plan};
 use oc_config::fold;
-use oc_config::load::{Loader, update_shell};
+use oc_config::load::{Loader, Patch, update, update_shell};
 use oc_config::schema::{Entry, Info};
 use oc_config::sources;
 use serde_json::json;
@@ -49,6 +49,7 @@ fn loader(_tmp: &Tmp, directory: &Path, global: &Path, options: Options) -> Load
         options,
         wellknown: None,
         integrations: Vec::new(),
+        project_id: None,
     }
 }
 
@@ -416,9 +417,11 @@ fn loads_system_configuration_at_highest_priority() {
     let (_, entries) = block_on(l.entries()).unwrap();
     let shells: Vec<&str> = entries.iter().filter_map(Entry::info).filter_map(|i| i.shell.as_deref()).collect();
     assert_eq!(shells, vec!["global", "project"]);
-    // A location at the system directory skips the project walk.
+    // A location at the system directory skips the project walk: only its own nested entries are read (2.4.5, #68342).
     let sources = discover(&global, &global.join("home"), &system, &Options { system: System::Path(system.clone()), ..Default::default() });
-    assert!(sources.direct.is_empty() && sources.project.is_empty());
+    assert!(!sources.project.is_empty());
+    assert!(sources.project.iter().all(|r| r.path.parent() == Some(system.as_path()) && !r.present), "{:?}", sources.project);
+    assert!(sources.direct.iter().all(|path| path.parent() == Some(system.as_path())), "{:?}", sources.direct);
     // `global: false` skips the system directory too.
     let sources = discover(&global, &global.join("home"), &project, &Options { system: System::Path(system.clone()), global: Some(false), ..Default::default() });
     assert!(sources.system.is_none());
@@ -466,7 +469,31 @@ fn global_directory_as_location_skips_the_walk() {
     let tmp = Tmp::new();
     let global = tmp.mkdir("global");
     let sources = discover(&global, &global.join("home"), &global, &Options::default());
-    assert!(sources.direct.is_empty() && sources.project.is_empty());
+    // Only its own nested `.opencode` (2.4.5, #68342); its files are the global ones.
+    assert!(sources.direct.is_empty());
+    assert_eq!(sources.project, vec![ProjectRoot { path: global.join(".opencode"), present: false }]);
+}
+
+// config.test.ts "loads the project .opencode inside the global config directory when it is the location" (2.4.5,
+// #68342): the global dir is also the server's base configuration, so its ancestors stay out.
+#[test]
+fn loads_the_project_opencode_inside_the_global_config_directory() {
+    let tmp = Tmp::new();
+    let global = tmp.mkdir("global");
+    let project = tmp.mkdir("global/.opencode");
+    tmp.mkdir(".opencode");
+    tmp.write("global/opencode.json", r#"{"$schema":"global"}"#);
+    tmp.write("global/.opencode/opencode.json", r#"{"$schema":"project"}"#);
+    tmp.write("opencode.json", r#"{"$schema":"ancestor"}"#);
+    tmp.write(".opencode/opencode.json", r#"{"$schema":"ancestor"}"#);
+    let l = loader(&tmp, &global, &global, Options::default());
+    let (_, entries) = block_on(l.entries()).unwrap();
+    let entries: Vec<_> = entries.into_iter().filter(|e| in_fixture(&tmp, e)).collect();
+    let directories: Vec<PathBuf> =
+        entries.iter().filter(|e| matches!(e, Entry::Directory { .. })).map(|e| e.path().unwrap().clone()).collect();
+    assert_eq!(directories, vec![global.clone(), project]);
+    let documents: Vec<String> = entries.iter().filter(|e| matches!(e, Entry::Document { .. })).map(schema_or_path).collect();
+    assert_eq!(documents, vec!["global", "project"]);
 }
 
 // --- watch.test.ts -------------------------------------------------------------------------------
@@ -704,12 +731,12 @@ fn agent_permissions_expand_home_for_path_actions() {
     ]);
 }
 
-// agent.test.ts "reads agent files that use V2 fields as V2"
+// agent.test.ts "reads agent files that use V2 fields as V2"; 2.4.3 (#67051): `name` names the agent.
 #[test]
 fn reads_agent_files_that_use_v2_fields_as_v2() {
     let tmp = Tmp::new();
     tmp.write(
-        "agents/named.md",
+        "agents/reviewer.md",
         "---\nname: named\ndescription: Named reviewer\npermissions:\n  - action: edit\n    resource: \"*\"\n    effect: deny\n---\nReview only.",
     );
     tmp.write(
@@ -720,8 +747,10 @@ fn reads_agent_files_that_use_v2_fields_as_v2() {
     let entries = vec![Entry::Directory { path: tmp.path().to_path_buf() }];
     let folded = fold::agents(&sources::agent_documents(&entries), Path::new("/home/u"), IndexMap::new());
     let deny = json!([{ "action": "edit", "resource": "*", "effect": "deny" }]);
+    assert!(!folded.agents.contains_key("reviewer"));
     let named = &folded.agents["named"];
     assert_eq!(named.description.as_deref(), Some("Named reviewer"));
+    assert_eq!(named.system.as_deref(), Some("Review only."));
     assert_eq!(serde_json::to_value(&named.permissions).unwrap(), deny);
     assert!(named.body.is_empty());
     let mixed = &folded.agents["mixed"];
@@ -997,6 +1026,65 @@ fn update_shell_preserves_comments() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\n  \"username\": \"u\"\n}\n");
 }
 
+fn title_model(model: Option<&str>) -> Patch {
+    Patch { shell: None, title_model: Some(model.map(str::to_string)) }
+}
+
+/// `config.test.ts` (2.4.5, #67747): "updates and clears the global title agent model without replacing unrelated
+/// JSONC"; an absent `shell` leaves it alone.
+#[test]
+fn update_sets_and_clears_the_title_model() {
+    let tmp = Tmp::new();
+    let global = tmp.mkdir("global");
+    let config = global.join("opencode.jsonc");
+    std::fs::write(&config, "{\n  // keep this comment\n  \"model\": \"provider/model\",\n  \"shell\": \"zsh\"\n}\n").unwrap();
+    assert_eq!(update(&global, &title_model(Some("anthropic/claude-haiku-5-5"))).unwrap(), config);
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("// keep this comment"), "{text}");
+    assert!(text.contains("\"model\": \"provider/model\""), "{text}");
+    assert!(text.contains("\"shell\": \"zsh\""), "{text}");
+    let parsed: serde_json::Value = serde_json::from_str(&text.replace("  // keep this comment\n", "")).unwrap();
+    assert_eq!(parsed["agents"]["title"]["model"], "anthropic/claude-haiku-5-5");
+    update(&global, &title_model(None)).unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("// keep this comment"), "{text}");
+    assert!(text.contains("\"model\": \"provider/model\""), "{text}");
+    assert!(!text.contains("\"agents\""), "{text}");
+}
+
+/// "preserves sibling title fields and other agents when clearing agents.title.model".
+#[test]
+fn clearing_the_title_model_keeps_its_siblings() {
+    let tmp = Tmp::new();
+    let global = tmp.mkdir("global");
+    let config = global.join("opencode.jsonc");
+    std::fs::write(
+        &config,
+        "{\n  \"agents\": {\n    \"build\": { \"model\": \"openai/gpt-5\" },\n    \"title\": {\n      \"model\": \"anthropic/claude-haiku-5-5\",\n      \"system\": \"Keep it short\"\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    update(&global, &title_model(None)).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(parsed, json!({ "agents": { "build": { "model": "openai/gpt-5" }, "title": { "system": "Keep it short" } } }));
+}
+
+/// "overrides legacy small_model with an empty native title entry when cleared to automatic": `small_model` stays,
+/// and an empty `agents.title` overrides it.
+#[test]
+fn clearing_the_title_model_over_a_legacy_small_model_leaves_an_empty_title() {
+    let tmp = Tmp::new();
+    let global = tmp.mkdir("global");
+    let config = global.join("opencode.jsonc");
+    std::fs::write(&config, "{\n  \"small_model\": \"legacy/small\"\n}\n").unwrap();
+    update(&global, &title_model(None)).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(parsed, json!({ "small_model": "legacy/small", "agents": { "title": {} } }));
+    // With no title model anywhere, clearing changes nothing.
+    std::fs::write(&config, "{\n  \"model\": \"a/b\"\n}\n").unwrap();
+    update(&global, &title_model(None)).unwrap();
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "{\n  \"model\": \"a/b\"\n}\n");
+}
+
 #[test]
 fn entries_serialize_like_the_http_api() {
     let entries = vec![
@@ -1009,4 +1097,95 @@ fn entries_serialize_like_the_http_api() {
     );
     let back: Vec<Entry> = serde_json::from_str(&serde_json::to_string(&entries).unwrap()).unwrap();
     assert_eq!(back, entries);
+}
+
+// Ports of `packages/core/test/config/overlay.test.ts` (2.4.5) that concern loading: the project overlay dir
+// `<config>/project/<project-id>/` is read like an extra `.opencode` dir that ranks above the repo's own.
+
+fn overlay_loader(tmp: &Tmp, directory: &Path, global: &Path, project: &str, options: Options) -> Loader {
+    let mut l = loader(tmp, directory, global, options);
+    l.project_id = Some(project.to_string());
+    l
+}
+
+#[test]
+fn project_overlay_loads_above_the_repo_and_only_for_its_project() {
+    let tmp = Tmp::new();
+    let global = tmp.mkdir("global");
+    let repo = tmp.mkdir("repo");
+    tmp.write("global/opencode.json", r#"{"$schema":"global","experimental":{"project_overlay":true}}"#);
+    tmp.write("repo/.opencode/opencode.json", r#"{"$schema":"repo-dot"}"#);
+    tmp.write("global/project/prj_one/opencode.json", r#"{"$schema":"overlay"}"#);
+    let options = Options { content: Some(r#"{"$schema":"content"}"#.into()), ..Default::default() };
+
+    let (sources, entries, inputs) =
+        block_on(overlay_loader(&tmp, &repo, &global, "prj_one", options.clone()).entries_with_inputs()).unwrap();
+    let rendered: Vec<String> = entries.iter().filter(|e| in_fixture(&tmp, e)).map(schema_or_path).collect();
+    let overlay = global.join("project").join("prj_one");
+    let s = |p: &Path| p.to_string_lossy().to_string();
+    assert_eq!(rendered, vec![
+        "global".to_string(),
+        s(&global),
+        "repo-dot".into(),
+        s(&repo.join(".opencode")),
+        "overlay".into(),
+        s(&overlay),
+        "content".into(),
+    ]);
+    assert_eq!(sources.project.last(), Some(&ProjectRoot { path: overlay.clone(), present: true }));
+    assert!(inputs.contains(&overlay.join("opencode.json")));
+
+    // Another project reads none of it.
+    let (sources, entries) =
+        block_on(overlay_loader(&tmp, &repo, &global, "prj_two", options).entries()).unwrap();
+    assert!(!entries.iter().map(schema_or_path).any(|s| s == "overlay"));
+    assert!(sources.project.iter().all(|r| r.path != overlay));
+}
+
+#[test]
+fn project_overlay_stays_out_when_the_flag_is_off() {
+    let tmp = Tmp::new();
+    let global = tmp.mkdir("global");
+    let repo = tmp.mkdir("repo");
+    tmp.write("global/opencode.json", r#"{"experimental":{"project_overlay":true}}"#);
+    tmp.write("repo/.opencode/opencode.json", r#"{"experimental":{"project_overlay":false}}"#);
+    // The overlay cannot turn itself on: the flag resolves without it.
+    tmp.write("global/project/prj_one/opencode.json", r#"{"$schema":"overlay","experimental":{"project_overlay":true}}"#);
+    let (sources, entries) =
+        block_on(overlay_loader(&tmp, &repo, &global, "prj_one", Options::default()).entries()).unwrap();
+    assert!(!entries.iter().map(schema_or_path).any(|s| s == "overlay"));
+    assert!(sources.project.iter().all(|r| !r.path.starts_with(global.join("project"))));
+}
+
+#[test]
+fn project_overlay_is_watched_before_it_exists_and_skips_the_global_project() {
+    let tmp = Tmp::new();
+    let global = tmp.mkdir("global");
+    let repo = tmp.mkdir("repo");
+    tmp.write("global/opencode.json", r#"{"experimental":{"project_overlay":true}}"#);
+    let overlay = global.join("project").join("prj_one");
+
+    let (sources, _, inputs) =
+        block_on(overlay_loader(&tmp, &repo, &global, "prj_one", Options::default()).entries_with_inputs()).unwrap();
+    assert_eq!(sources.project.last(), Some(&ProjectRoot { path: overlay.clone(), present: false }));
+    // Creating it later reloads the config: its files are inputs, and the global config dir's recursive watch
+    // covers it.
+    assert!(inputs.contains(&overlay.join("opencode.jsonc")));
+    assert!(plan(&sources).iter().any(|t| matches!(t, WatchTarget::Directory { path, .. } if path == &global)));
+
+    // Loaded once it is there.
+    tmp.write("global/project/prj_one/opencode.json", r#"{"$schema":"later"}"#);
+    let (_, entries) =
+        block_on(overlay_loader(&tmp, &repo, &global, "prj_one", Options::default()).entries()).unwrap();
+    assert!(entries.iter().map(schema_or_path).any(|s| s == "later"));
+
+    for (project, options) in [
+        ("global", Options::default()),
+        ("prj_one", Options { global: Some(false), ..Default::default() }),
+        ("prj_one", Options { project: Some(false), ..Default::default() }),
+    ] {
+        let (sources, entries) = block_on(overlay_loader(&tmp, &repo, &global, project, options).entries()).unwrap();
+        assert!(sources.project.iter().all(|r| !r.path.starts_with(global.join("project"))), "{project}");
+        assert!(!entries.iter().map(schema_or_path).any(|s| s == "later"), "{project}");
+    }
 }

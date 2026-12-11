@@ -21,9 +21,13 @@ pub struct Settlement {
     pub finish: FinishReason,
     pub raw_finish: Option<String>,
     pub native: Option<Metadata>,
+    /// Context-sized ([`crate::usage::context_sized`]).
     pub tokens: TokenUsage,
     /// What the endpoint reported it charged (`Usage.cost`).
     pub cost: Option<f64>,
+    /// The billed tokens and the reported prompt size, which price the step when the endpoint reports no cost.
+    pub billed: TokenUsage,
+    pub context_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +49,8 @@ struct ToolSt {
     input: Option<InputExcerpt>,
     /// The parser rejected the arguments; the call fails at the next flush.
     malformed: bool,
+    /// Input deltas arrived, so a repeated start is no longer just a relay's duplicate (#68075).
+    received: bool,
 }
 
 const INPUT_EXCERPT_LIMIT: usize = 2048;
@@ -193,13 +199,12 @@ fn merge(a: Option<Metadata>, b: Option<Metadata>) -> Option<Metadata> {
     }
 }
 
-/// `contentFilterError(summary, reason)`
-pub fn content_filter_error(summary: &str, category: Option<&str>, explanation: Option<&str>) -> SessionError {
-    let head = match category {
-        Some(c) => format!("{summary} ({c})"),
+/// `contentFilterError(summary, detail)`: `<summary>: <detail>` (2.4.5, #67401).
+pub fn content_filter_error(summary: &str, detail: Option<&str>) -> SessionError {
+    let message = match detail.filter(|d| !d.is_empty()) {
+        Some(detail) => format!("{summary}: {detail}"),
         None => summary.to_string(),
     };
-    let message = [Some(head), explanation.map(str::to_string)].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(": ");
     SessionError::new("provider.content-filter", message)
 }
 
@@ -328,10 +333,15 @@ impl Publisher {
             (std::mem::take(&mut c.pending), c.ordinal)
         };
         let kind = if k == Kind::Text { "session.text.delta" } else { "session.reasoning.delta" };
+        let assistant = self.current_id()?;
+        if k == Kind::Text {
+            // Reads overlay what clients were sent so far (#68097).
+            crate::live_text::append(&assistant, &value);
+        }
         self.bus.publish_session_ephemeral(
             &self.session_id,
             kind,
-            json!({"sessionID": self.session_id, "assistantMessageID": self.current_id()?, "ordinal": ordinal, "delta": value}),
+            json!({"sessionID": self.session_id, "assistantMessageID": assistant, "ordinal": ordinal, "delta": value}),
         );
         Ok(())
     }
@@ -394,13 +404,17 @@ impl Publisher {
         let text = value.unwrap_or(frag.values);
         let native = if native.is_none() { frag.native } else { merge(frag.native, native) };
         match k {
-            Kind::Text => self.commit(SessionEvent::TextEnded {
-                session_id: self.session_id.clone(),
-                assistant_message_id: self.current_id()?,
-                ordinal: frag.ordinal,
-                text,
-                native,
-            }),
+            Kind::Text => {
+                self.commit(SessionEvent::TextEnded {
+                    session_id: self.session_id.clone(),
+                    assistant_message_id: self.current_id()?,
+                    ordinal: frag.ordinal,
+                    text,
+                    native,
+                })?;
+                crate::live_text::clear(&self.assistant_message_id);
+                Ok(())
+            }
             Kind::Reasoning => self.commit(SessionEvent::ReasoningEnded {
                 session_id: self.session_id.clone(),
                 assistant_message_id: self.current_id()?,
@@ -461,7 +475,9 @@ impl Publisher {
     /// Ends open fragments, then fails calls whose arguments did not parse. The finish reason distinguishes
     /// invalid JSON from arguments cut off by the output limit.
     pub fn flush(&self) -> anyhow::Result<()> {
-        self.flush_fragments()?;
+        let flushed = self.flush_fragments();
+        crate::live_text::clear(&self.assistant_message_id);
+        flushed?;
         let ids: Vec<String> =
             self.inner.lock().tools.iter().filter(|(_, t)| t.malformed && !t.settled).map(|(k, _)| k.clone()).collect();
         for id in ids {
@@ -492,13 +508,31 @@ impl Publisher {
     // ----- tools -----
 
     async fn start_tool_input(&self, id: &str, name: &str, provider_executed: bool) -> anyhow::Result<()> {
-        if self.inner.lock().tools.contains_key(id) {
+        let open = self.inner.lock().tools.get(id).map(|t| (t.name.clone(), t.received));
+        if let Some((open, received)) = open {
+            if open != name {
+                return Err(die(format!("Tool input name changed for {id}: {open} -> {name}")));
+            }
+            // A relay may repeat a block start before its input arrives: the deltas that follow continue the open
+            // call. A start after input began is still an invariant error.
+            if !received && self.frag_has(Kind::ToolInput, id) {
+                return Ok(());
+            }
             return Err(die(format!("Duplicate tool input start: {id}")));
         }
         self.start_assistant().await?;
         self.inner.lock().tools.insert(
             id.into(),
-            ToolSt { name: name.into(), called: false, settled: false, provider_executed, progress: None, input: None, malformed: false },
+            ToolSt {
+                name: name.into(),
+                called: false,
+                settled: false,
+                provider_executed,
+                progress: None,
+                input: None,
+                malformed: false,
+                received: false,
+            },
         );
         self.frag_start(Kind::ToolInput, id, None)?;
         self.publish_pending_deltas()?;
@@ -722,7 +756,8 @@ impl Publisher {
                 let ordinal = self.frag_start(Kind::Text, id, self.native(provider_metadata))?;
                 self.publish_pending_deltas()?;
                 let aid = self.start_assistant().await?;
-                self.commit(SessionEvent::TextStarted { session_id: self.session_id.clone(), assistant_message_id: aid, ordinal })?;
+                self.commit(SessionEvent::TextStarted { session_id: self.session_id.clone(), assistant_message_id: aid.clone(), ordinal })?;
+                crate::live_text::set(&aid, "");
             }
             LLMEvent::TextDelta { id, text, provider_metadata } => {
                 self.frag_append(Kind::Text, id, text, self.native(provider_metadata))?
@@ -757,6 +792,9 @@ impl Publisher {
                 self.check_name(id, name, "Tool input delta")?;
                 if !self.frag_has(Kind::ToolInput, id) {
                     return Err(die(format!("Tool input delta after end: {id}")));
+                }
+                if let Some(t) = self.inner.lock().tools.get_mut(id) {
+                    t.received = true;
                 }
                 self.frag_append(Kind::ToolInput, id, text, None)?;
             }
@@ -905,16 +943,20 @@ impl Publisher {
                         finish: reason.normalized,
                         raw_finish: reason.raw.clone(),
                         native: self.native(provider_metadata),
-                        tokens: tokens(usage.as_ref()),
+                        tokens: crate::usage::context_sized(
+                            tokens(usage.as_ref()),
+                            usage.as_ref().and_then(|u| u.context_tokens),
+                        ),
                         cost: usage.as_ref().and_then(|u| u.cost),
+                        billed: tokens(usage.as_ref()),
+                        context_tokens: usage.as_ref().and_then(|u| u.context_tokens),
                     });
                 }
                 if reason.normalized == FinishReason::ContentFilter {
                     self.inner.lock().provider_failed = true;
                     self.fail_assistant(content_filter_error(
                         "Provider blocked the response",
-                        reason.category.as_deref(),
-                        reason.explanation.as_deref(),
+                        reason.detail().as_deref(),
                     ))
                     .await?;
                 }
@@ -926,5 +968,31 @@ impl Publisher {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // session-runner.test.ts (2.4.5, #67401): the provider's detail follows the summary after a colon.
+    #[test]
+    fn content_filter_errors_carry_the_providers_detail() {
+        let error = content_filter_error("Provider blocked the response", Some("Output flagged by safety filter."));
+        assert_eq!(error.message, "Provider blocked the response: Output flagged by safety filter.");
+        assert_eq!(content_filter_error("Provider blocked the response", None).message, "Provider blocked the response");
+        assert_eq!(content_filter_error("Provider blocked the response", Some("")).message, "Provider blocked the response");
+        let reason = |category: Option<&str>, explanation: Option<&str>| oc_ai::FinishReasonDetails {
+            category: category.map(String::from),
+            explanation: explanation.map(String::from),
+            ..oc_ai::FinishReasonDetails::new(FinishReason::ContentFilter)
+        };
+        assert_eq!(
+            reason(Some("cyber"), Some("This request was declined.")).detail().as_deref(),
+            Some("This request was declined. (cyber)")
+        );
+        assert_eq!(reason(Some("hate"), None).detail().as_deref(), Some("hate"));
+        assert_eq!(reason(None, Some("Declined.")).detail().as_deref(), Some("Declined."));
+        assert_eq!(reason(Some(""), None).detail(), None);
     }
 }

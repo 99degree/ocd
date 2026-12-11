@@ -28,6 +28,8 @@ pub type Utf16 = Rc<[u16]>;
 pub struct Program {
     pub body: Vec<Stmt>,
     pub loc: Loc,
+    /// The first BigInt literal past the size limit (2.4.5 refuses the program before it runs).
+    pub oversized_bigint: Option<Loc>,
 }
 
 #[derive(Debug, Clone)]
@@ -313,7 +315,8 @@ pub enum LitValue {
     String(Utf16),
     /// `/pattern/flags`; acorn already validated the pattern.
     Regex { pattern: Rc<str>, flags: Rc<str> },
-    /// Digits as acorn's `bigint` property (decimal string without the `n`).
+    /// The digits as written, without separators or the `n`, after a lowercase `0x`/`0o`/`0b` when there is one;
+    /// acorn's `bigint` property is their decimal form ([`crate::bigint::literal`]).
     BigInt(Rc<str>),
 }
 

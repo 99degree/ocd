@@ -87,6 +87,8 @@ enum MemberRef {
     Super { base: Obj, key: PropKey, this: Value },
     Tool(ToolRef),
     Value(Value),
+    /// `null.x = v`: the failure to raise once `v` is evaluated (2.4.5).
+    Nullish(Thrown),
 }
 
 /// A class constructor (a program function made by a class).
@@ -94,11 +96,10 @@ fn is_class(o: &Obj) -> bool {
     o.closure().is_some_and(|c| c.class.borrow().is_some())
 }
 
-/// How a method, accessor or field key names its function: `[Symbol.iterator]` for the iterator symbols.
+/// How a method, accessor or field key names its function: `[Symbol.iterator]` for a symbol.
 fn key_label(key: &PropKey) -> String {
     match key {
-        PropKey::Sym(Sym::Iterator) => "[Symbol.iterator]".to_string(),
-        PropKey::Sym(Sym::AsyncIterator) => "[Symbol.asyncIterator]".to_string(),
+        PropKey::Sym(sym) => format!("[{}]", sym.label()),
         other => other.display(),
     }
 }
@@ -138,7 +139,12 @@ fn literal(node: &Lit) -> JsResult<Value> {
         LitValue::Bool(b) => Value::Bool(*b),
         LitValue::Number(n) => Value::Number(*n),
         LitValue::String(s) => Value::String(JsStr::from_rc(s.clone())),
-        LitValue::BigInt(_) => return Err(type_error_at("BigInt literals are not supported.", node.loc)),
+        LitValue::BigInt(digits) => {
+            let Some(n) = crate::bigint::literal_within_limit(digits) else {
+                return Err(range_error_at("Maximum BigInt size exceeded", node.loc));
+            };
+            Value::bigint(n)
+        }
         LitValue::Regex { .. } => return Err(unsupported_syntax("RegExpLiteral", node.loc)),
     })
 }
@@ -183,14 +189,14 @@ pub fn collect_pattern_names(pattern: &Pat, out: &mut Vec<Rc<str>>) {
     }
 }
 
-fn pattern_names(pattern: &Pat) -> Vec<Rc<str>> {
+pub(crate) fn pattern_names(pattern: &Pat) -> Vec<Rc<str>> {
     let mut out = Vec::new();
     collect_pattern_names(pattern, &mut out);
     out
 }
 
 // `var` names declared anywhere in a function body except inside nested functions.
-fn collect_var_names(node: &Stmt, out: &mut Vec<Rc<str>>) {
+pub(crate) fn collect_var_names(node: &Stmt, out: &mut Vec<Rc<str>>) {
     match node {
         Stmt::VarDecl(d) => {
             if d.kind == VarKind::Var {
@@ -464,12 +470,16 @@ impl Frame {
         if env.has_own(name) {
             return Err(type_error_at(format!("Identifier '{name}' has already been declared."), node));
         }
-        env.set_binding(name.clone(), Binding { mutable, value: Value::Undefined, initialized: false });
+        env.set_binding(name.clone(), Binding { mutable, value: Value::Undefined, initialized: false, cell: None });
         Ok(())
     }
 
     fn initialize(&self, env: &Env, name: &Rc<str>, value: Value, node: Loc) -> JsResult<()> {
         let mut vars = env.vars.borrow_mut();
+        if let Some(cell) = vars.get(name).and_then(|b| b.cell.clone()) {
+            drop(vars);
+            return crate::session::initialize(&self.rt, name, &cell, value, node);
+        }
         match vars.get_mut(name) {
             Some(b) if !b.initialized => {
                 b.value = value;
@@ -484,16 +494,25 @@ impl Frame {
         if env.has_own(name) {
             return Err(type_error_at(format!("Identifier '{name}' has already been declared."), node));
         }
-        env.set_binding(name.clone(), Binding { mutable, value, initialized: true });
+        env.set_binding(name.clone(), Binding { mutable, value, initialized: true, cell: None });
         Ok(())
     }
 
     fn lookup(&self, env: &Env, name: &str, node: Loc) -> JsResult<Value> {
         let Some(scope) = env.lookup(name) else {
+            if self.rt.session.is_some()
+                && let Some(value) = crate::session::late_read(&self.rt, name, node)?
+            {
+                return Ok(value);
+            }
             return Err(reference_error_at(format!("Unknown identifier '{name}'."), node));
         };
         let vars = scope.vars.borrow();
         let b = vars.get(name).unwrap();
+        if let Some(cell) = b.cell.clone() {
+            drop(vars);
+            return crate::session::read(&self.rt, name, &cell, node);
+        }
         if !b.initialized {
             if name == "this" {
                 return Err(reference_error_at(THIS_BEFORE_SUPER, node));
@@ -509,6 +528,11 @@ impl Frame {
         };
         let mut vars = scope.vars.borrow_mut();
         let b = vars.get_mut(name).unwrap();
+        if let Some(cell) = b.cell.clone() {
+            let mutable = b.mutable;
+            drop(vars);
+            return crate::session::write(&self.rt, name, &cell, mutable, value, node);
+        }
         if !b.initialized {
             return Err(reference_error_at(format!("Cannot access '{name}' before initialization."), node));
         }
@@ -524,7 +548,11 @@ impl Frame {
             if let Stmt::FunctionDecl(f) = s {
                 let name = f.id.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| Rc::from(""));
                 let value = self.create_function(env, f, None);
-                env.set_binding(name, Binding { mutable: true, value, initialized: true });
+                let cell = env.vars.borrow().get(&name).and_then(|b| b.cell.clone());
+                match cell {
+                    Some(cell) => crate::session::set_function(&cell, value),
+                    None => env.set_binding(name, Binding { mutable: true, value, initialized: true, cell: None }),
+                }
             }
         }
     }
@@ -551,7 +579,7 @@ impl Frame {
             let value = parameters
                 .and_then(|p| p.vars.borrow().get(name).map(|b| b.value.clone()))
                 .unwrap_or(Value::Undefined);
-            env.set_binding(name.clone(), Binding { mutable: true, value, initialized: true });
+            env.set_binding(name.clone(), Binding { mutable: true, value, initialized: true, cell: None });
         }
     }
 
@@ -588,17 +616,38 @@ impl Frame {
     pub async fn run(&self, global: &Env, program: &Program) -> JsResult<Value> {
         self.program.set(true);
         let _frame = super::stack::enter(None);
+        self.run_body(global, program).await.map_err(super::stack::seen_thrown)
+    }
+
+    /// Runs a session cell in its prepared top-level scope (`codemode_repl`): its declarations are already linked to
+    /// their session cells, so only function declarations are hoisted (into theirs).
+    pub async fn run_cell(&self, env: &Env, program: &Program) -> JsResult<Value> {
+        self.program.set(true);
+        let _frame = super::stack::enter(None);
+        self.run_statements(env, program, true).await.map_err(super::stack::seen_thrown)
+    }
+
+    async fn run_body(&self, global: &Env, program: &Program) -> JsResult<Value> {
         // Keep top-level declarations separate so they can shadow builtins.
         let env = new_env(Some(global));
+        self.run_statements(&env, program, false).await
+    }
+
+    async fn run_statements(&self, env: &Env, program: &Program, cell: bool) -> JsResult<Value> {
+        let env = env.clone();
         // Imports load before any code runs, as in a module.
         for statement in &program.body {
             if let Stmt::Import(node) = statement {
                 self.bind_import(&env, node)?;
             }
         }
-        self.predeclare_lexical(&env, &program.body)?;
+        if !cell {
+            self.predeclare_lexical(&env, &program.body)?;
+        }
         self.hoist_functions(&env, &program.body);
-        self.hoist_vars(&env, &program.body, None);
+        if !cell {
+            self.hoist_vars(&env, &program.body, None);
+        }
         let mut value = Value::Undefined;
         let count = program.body.len();
         for (index, statement) in program.body.iter().enumerate() {
@@ -684,12 +733,20 @@ impl Frame {
 
     /// The continuation runs from the job queue, so the stack below it is gone when it resumes.
     pub async fn await_value(&self, value: Value, node: Option<Loc>) -> JsResult<Value> {
+        self.await_expression(value, node, None).await
+    }
+
+    /// `await` of the operand at `argument`: a rejection is rethrown here, at `node` (see `stack::seen_awaited`).
+    pub async fn await_expression(&self, value: Value, node: Option<Loc>, argument: Option<Loc>) -> JsResult<Value> {
         if let Some(node) = node {
             super::stack::mark(node);
         }
-        let result = await_value(&self.rt, value, node).await;
+        let result = super::runner::await_expression(&self.rt, value, node, argument).await;
         self.depth.set(0);
-        result
+        match (result, node) {
+            (Err(e), Some(node)) => Err(super::stack::seen_awaited(e, node)),
+            (result, _) => result,
+        }
     }
 
     // ---- statements ----
@@ -721,7 +778,10 @@ impl Frame {
                 Some(a) => Box::pin(async move {
                     let value = self.eval(env, a).await?;
                     if self.derived.get() && !matches!(value, Value::Object(_) | Value::Undefined) {
-                        return Err(type_error_at("Derived constructors may only return object or undefined", *loc));
+                        return Err(raised_by_caller(type_error_at(
+                            "Derived constructors may only return object or undefined",
+                            *loc,
+                        )));
                     }
                     // An async generator awaits what it returns, as it awaits what it yields.
                     if self.gen_async.get() && self.generator.borrow().is_some() {
@@ -747,11 +807,11 @@ impl Frame {
             }
             Stmt::Break { label, .. } => ready(Ok(Completion::Break(label.as_ref().map(|l| l.name.clone())))),
             Stmt::Continue { label, .. } => ready(Ok(Completion::Continue(label.as_ref().map(|l| l.name.clone())))),
-            Stmt::Throw { argument, .. } => Box::pin(async move {
+            Stmt::Throw { argument, loc } => Box::pin(async move {
                 let value = self.eval(env, argument).await?;
-                Err(Thrown::Value(value))
+                Err(Thrown::value_at(value, Some(*loc)))
             }),
-            Stmt::Try { block, handler, finalizer, .. } => Box::pin(self.try_stmt(env, block, handler, finalizer)),
+            Stmt::Try { block, handler, finalizer, loc } => Box::pin(self.try_stmt(env, block, handler, finalizer, *loc)),
             Stmt::Empty(_) | Stmt::FunctionDecl(_) => ready(Ok(Completion::Normal)),
             // Upstream 2.3.0's VM compiles an import nested in the program's own blocks (outside any function) to
             // nothing: it binds and loads nothing. Inside a function it is still an error.
@@ -1003,6 +1063,8 @@ impl Frame {
             }
         };
         loop {
+            // A generator that throws shows the loop as its caller's line.
+            super::stack::mark(node);
             let step = match (&iterator, &cursor) {
                 (Some(it), _) => iteration::next_iterator_result(&self.rt, it, Some(node), self.site(Some(node))).await?,
                 (None, Some(c)) => c.next().await?,
@@ -1039,12 +1101,7 @@ impl Frame {
                     if let (Err(ce), Thrown::GeneratorReturn(_)) = (&closed, &e) {
                         return Err(ce.clone());
                     }
-                    // The loop's iterator-closing handler catches and rethrows: a host failure leaves it as the
-                    // program Error it materialized into, as upstream's VM does (its kind becomes ExecutionFailure).
-                    if matches!(e, Thrown::ToolRuntime(_) | Thrown::ToolFailure(_)) {
-                        return Err(Thrown::Value(materialize_at(&self.rt, &e, super::stack::current_site())));
-                    }
-                    return Err(e);
+                    return Err(self.rethrown(e, node));
                 }
                 Ok(c) => {
                     if let Some(exit) = loop_exit(c, &labels) {
@@ -1141,12 +1198,33 @@ impl Frame {
         Ok(Completion::Normal)
     }
 
+    /// A failure a `finally` (or a `for...of` loop's iterator-closing handler) catches and rethrows from `node`, the
+    /// statement, as psychoscript's VM does: a thrown value starts over there, without the stack it had (`Uncaught 1`
+    /// at the `try`), and a host failure becomes the program Error it materialized into (its kind ExecutionFailure).
+    fn rethrown(&self, e: Thrown, node: Loc) -> Thrown {
+        match e {
+            Thrown::Value(_) => {
+                // An Error a host function threw gets its stack where it was raised first.
+                let e = super::stack::seen_thrown(e);
+                let Thrown::Value(t) = e else { return e };
+                Thrown::value_at(t.value.clone(), Some(node))
+            }
+            Thrown::ToolRuntime(_) => {
+                let site = super::stack::current_site();
+                let e = super::stack::seen_thrown(e);
+                Thrown::value_at(materialize_at(&self.rt, &e, site), site)
+            }
+            other => other,
+        }
+    }
+
     async fn try_stmt(
         &self,
         env: &Env,
         block: &Block,
         handler: &Option<CatchClause>,
         finalizer: &Option<Block>,
+        node: Loc,
     ) -> JsResult<Completion> {
         let attempted = match self.block(env, block).await {
             Ok(c) => Ok(c),
@@ -1154,7 +1232,9 @@ impl Frame {
             Err(e) => match handler {
                 None => Err(e),
                 Some(h) => {
-                    let caught = materialize_at(&self.rt, &e, super::stack::current_site());
+                    let site = super::stack::current_site();
+                    let e = super::stack::seen_thrown(e);
+                    let caught = materialize_at(&self.rt, &e, site);
                     let catch_env = new_env(Some(env));
                     let result: JsResult<Completion> = async {
                         if let Some(p) = &h.param {
@@ -1172,6 +1252,7 @@ impl Frame {
         match attempted {
             Err(Thrown::Interrupt) => Err(Thrown::Interrupt),
             Err(e) => {
+                let e = self.rethrown(e, node);
                 let fin = self.block(env, f).await?;
                 if abrupt(&fin) { Ok(fin) } else { Err(e) }
             }
@@ -1374,6 +1455,8 @@ impl Frame {
                     }
                 }
             }
+            // A generator that throws shows the element it was stepped for as its caller's line.
+            super::stack::mark(element.as_ref().map_or(*loc, |e| e.loc()));
             let step = cursor.next().await?;
             done = step.done;
             let Some(element) = element else { continue };
@@ -1416,7 +1499,7 @@ impl Frame {
             crate::ast::PropKey::Lit(l) => Ok(PropKey::Str(match &l.value {
                 LitValue::String(s) => JsStr::from_rc(s.clone()),
                 LitValue::Number(n) => JsStr::from(crate::number::to_string(*n)),
-                LitValue::BigInt(b) => JsStr::from(&**b),
+                LitValue::BigInt(b) => JsStr::from(crate::bigint::literal(b).to_string()),
                 LitValue::Bool(b) => JsStr::from(if *b { "true" } else { "false" }),
                 LitValue::Null => JsStr::from("null"),
                 LitValue::Regex { pattern, flags } => JsStr::from(format!("/{pattern}/{flags}")),
@@ -1436,6 +1519,7 @@ impl Frame {
             MemberRef::Value(v) => Ok(v),
             MemberRef::Super { base, key, this } => self.read_property(&base, &key, node, &this),
             MemberRef::Prop { target, key, receiver } => self.read_property(&target, &key, node, &receiver),
+            MemberRef::Nullish(error) => Err(error),
         }
     }
 
@@ -1456,7 +1540,14 @@ impl Frame {
             .position(|p| matches!(p, Pat::Assign { .. } | Pat::Rest { .. }))
             .unwrap_or(node.params.len());
         let closure = Rc::new(Closure::new(node.clone(), Some(env.clone())));
-        let f = make_function(&b.function, &name, length, FuncImpl::Closure(closure.clone()));
+        // 2.4.5: generator, async generator and async functions inherit from their own intrinsic prototypes.
+        let proto = match (node.is_async, node.is_generator) {
+            (true, true) => &b.async_generator_function,
+            (false, true) => &b.generator_function,
+            (true, false) => &b.async_function,
+            (false, false) => &b.function,
+        };
+        let f = make_function(proto, &name, length, FuncImpl::Closure(closure.clone()));
         // Each generator function gets its own prototype, so `g() instanceof g` holds as in JS.
         if node.is_generator {
             let proto = Obj::ordinary(if node.is_async { &b.async_generator } else { &b.generator });
@@ -1467,10 +1558,20 @@ impl Frame {
             && let Some(id) = &node.id
         {
             let own = new_env(Some(env));
-            own.set_binding(id.name.clone(), Binding { mutable: false, value: Value::Object(f.clone()), initialized: true });
+            own.set_binding(id.name.clone(), Binding { mutable: false, value: Value::Object(f.clone()), initialized: true, cell: None });
             *closure.env.borrow_mut() = Some(own);
         }
         Value::Object(f)
+    }
+
+    /// A static method's source, which starts after `static` (and the space after it).
+    fn after_static(&self, env: &Env, loc: Loc) -> Loc {
+        let source = super::source_text(&self.rt, Some(env));
+        let (mut start, end) = (loc.start as usize + "static".len(), (loc.end as usize).min(source.len()));
+        while start < end && char::from_u32(source[start] as u32).is_some_and(|c| c.is_whitespace()) {
+            start += 1;
+        }
+        Loc { start: start as u32, ..loc }
     }
 
     // NamedEvaluation: an anonymous function definition takes the name of what it is assigned to.
@@ -1554,6 +1655,7 @@ impl Frame {
                         let Value::Object(f) = self.create_function(&class_env, value, Some(&shown)) else { unreachable!() };
                         if let Some(c) = f.closure() {
                             *c.home.borrow_mut() = Some(home.clone());
+                            c.text.set(Some(if *is_static { self.after_static(env, *loc) } else { *loc }));
                         }
                         match kind {
                             MethodKind::Method => define(home, key, Value::Object(f), HIDDEN),
@@ -1642,14 +1744,27 @@ impl Frame {
         label: &'static str,
     ) -> JsResult<()> {
         let ClassMember::Field { value, loc, .. } = member else { return Ok(()) };
+        let _entry = super::stack::enter_named(label);
+        self.define_field(class_env, target, home, value, *loc, key).await.map_err(super::stack::seen_thrown)
+    }
+
+    async fn define_field(
+        &self,
+        class_env: &Env,
+        target: &Obj,
+        home: &Obj,
+        value: &Option<Expr>,
+        loc: Loc,
+        key: PropKey,
+    ) -> JsResult<()> {
+        let loc = &loc;
         let value = match value {
             None => Value::Undefined,
             Some(expr) => {
                 let field_env = new_env(Some(class_env));
-                field_env.set_binding(Rc::from("this"), Binding { mutable: false, value: Value::Object(target.clone()), initialized: true });
-                field_env.set_binding(Rc::from("%home"), Binding { mutable: false, value: Value::Object(home.clone()), initialized: true });
+                field_env.set_binding(Rc::from("this"), Binding { mutable: false, value: Value::Object(target.clone()), initialized: true, cell: None });
+                field_env.set_binding(Rc::from("%home"), Binding { mutable: false, value: Value::Object(home.clone()), initialized: true, cell: None });
                 let frame = Frame::new(self.rt.clone(), self.depth.get().max(self.ambient.depth) + 1, self.ambient);
-                let _entry = super::stack::enter_named(label);
                 frame.eval_named(&field_env, expr, &key_label(&key)).await?
             }
         };
@@ -1844,9 +1959,10 @@ impl Frame {
                     let spread = self.eval(env, argument).await?;
                     let cursor = iteration::iterate(&self.rt, &spread, Some(*loc), self.site(Some(*loc))).await?;
                     let Some(cursor) = cursor else {
-                        return Err(type_error_at("Spread arguments require a synchronous iterable.", *loc));
+                        return Err(type_error_at("Spread requires a synchronous iterable.", *loc));
                     };
                     loop {
+                        super::stack::mark(*loc);
                         let step = cursor.next().await?;
                         if step.done {
                             break;
@@ -1888,17 +2004,17 @@ impl Frame {
         let derived = new_target.is_some() && closure.class.borrow().as_ref().is_some_and(|c| c.derived);
         let constructed = this.clone();
         if !arrow {
-            param_env.set_binding(Rc::from("this"), Binding { mutable: false, value: this, initialized: !derived });
+            param_env.set_binding(Rc::from("this"), Binding { mutable: false, value: this, initialized: !derived, cell: None });
             // A method's home object, for `super.x` (arrows inside see it too).
             if let Some(home) = closure.home.borrow().clone() {
-                param_env.set_binding(Rc::from("%home"), Binding { mutable: false, value: Value::Object(home), initialized: true });
+                param_env.set_binding(Rc::from("%home"), Binding { mutable: false, value: Value::Object(home), initialized: true, cell: None });
             }
             if let Some(target) = &new_target
                 && derived
             {
                 invocation.derived.set(true);
                 let bind = |name: &str, value: Value| {
-                    param_env.set_binding(Rc::from(name), Binding { mutable: false, value, initialized: true })
+                    param_env.set_binding(Rc::from(name), Binding { mutable: false, value, initialized: true, cell: None })
                 };
                 bind("%fn", Value::Object(fn_obj.clone()));
                 bind("%newTarget", Value::Object(target.clone()));
@@ -1911,12 +2027,12 @@ impl Frame {
             }
             define(&arguments, "length", Value::Number(args.len() as f64), HIDDEN);
             param_env
-                .set_binding(Rc::from("arguments"), Binding { mutable: true, value: Value::Object(arguments), initialized: true });
+                .set_binding(Rc::from("arguments"), Binding { mutable: true, value: Value::Object(arguments), initialized: true, cell: None });
         }
         // Seed all parameters first so defaults cannot fall through to same-named outer bindings.
         for p in &func.params {
             for name in pattern_names(p) {
-                param_env.set_binding(name, Binding { mutable: true, value: Value::Undefined, initialized: false });
+                param_env.set_binding(name, Binding { mutable: true, value: Value::Undefined, initialized: false, cell: None });
             }
         }
         // Bind parameters (inside the promise for async functions, at the call otherwise).
@@ -1963,36 +2079,40 @@ impl Frame {
         // Generators bind parameters at the call and defer only the body to the first `next()`.
         if func.is_generator {
             let _frame = super::stack::enter(Some(fn_obj.clone()));
-            bind.await?;
+            bind.await.map_err(super::stack::seen_thrown)?;
             let entry = fn_obj.clone();
             let body = async move {
                 let _frame = super::stack::enter(Some(entry));
-                body.await
+                body.await.map_err(super::stack::seen_thrown)
             };
             return Ok(self.create_generator(invocation, Box::pin(body), &fn_obj, func.is_async));
         }
         if !func.is_async {
             let _frame = super::stack::enter(Some(fn_obj.clone()));
-            bind.await?;
-            let result = body.await?;
-            if new_target.is_none() || matches!(result, Value::Object(_)) {
-                return Ok(result);
-            }
-            if !derived {
-                return Ok(constructed);
-            }
-            // `this` as `super()` left it; unbound, the constructor returned before calling it.
-            let bound = param_env.vars.borrow().get("this").cloned();
-            return match bound {
-                Some(b) if b.initialized => Ok(b.value),
-                _ => {
-                    let at = match &func.body {
-                        FunctionBody::Block(b) => b.loc,
-                        FunctionBody::Expr(e) => e.loc(),
-                    };
-                    Err(reference_error_at(THIS_BEFORE_SUPER, at))
+            let completion = async {
+                bind.await?;
+                let result = body.await?;
+                if new_target.is_none() || matches!(result, Value::Object(_)) {
+                    return Ok(result);
                 }
-            };
+                if !derived {
+                    return Ok(constructed);
+                }
+                // `this` as `super()` left it; unbound, the constructor returned before calling it.
+                let bound = param_env.vars.borrow().get("this").cloned();
+                match bound {
+                    Some(b) if b.initialized => Ok(b.value),
+                    _ => {
+                        let at = match &func.body {
+                            FunctionBody::Block(b) => b.loc,
+                            FunctionBody::Expr(e) => e.loc(),
+                        };
+                        Err(raised_by_caller(reference_error_at(THIS_BEFORE_SUPER, at)))
+                    }
+                }
+            }
+            .await;
+            return completion.map_err(super::stack::seen_thrown);
         }
         // The body runs now, nested in the caller's job, until it first suspends; its completion settles the promise.
         let made = super::promises::capability(&self.rt, None)?;
@@ -2001,8 +2121,12 @@ impl Frame {
         let task = async move {
             let completion = async move {
                 let _frame = super::stack::enter(Some(fn_obj));
-                bind.await?;
-                body.await
+                let completion = async move {
+                    bind.await?;
+                    body.await
+                }
+                .await;
+                completion.map_err(super::stack::seen_thrown)
             }
             .await;
             made.settle_with(&rt, completion);
@@ -2056,7 +2180,7 @@ impl Frame {
         let request = suspend_body(&self.rt, &generator, value).await;
         match request.kind {
             ReqKind::Next => Ok(request.value),
-            ReqKind::Throw => Err(Thrown::Value(request.value)),
+            ReqKind::Throw => Err(Thrown::value_at(request.value, super::stack::current_site())),
             ReqKind::Return => {
                 if self.gen_async.get() {
                     Err(Thrown::GeneratorReturn(self.await_value(request.value, None).await?))
@@ -2079,6 +2203,7 @@ impl Frame {
             return self.delegate_yield(value, node).await;
         }
         let yielded = if self.gen_async.get() { self.await_value(value, Some(node)).await? } else { value };
+        super::stack::mark(node);
         self.suspend_generator(yielded).await
     }
 
@@ -2089,6 +2214,7 @@ impl Frame {
             && !asynchronous
         {
             loop {
+                super::stack::mark(node);
                 let step = cursor.next().await?;
                 if step.done {
                     return Ok(Value::Undefined);
@@ -2167,9 +2293,9 @@ impl Frame {
                     kind = ReqKind::Return;
                     input = v;
                 }
-                Err(Thrown::Value(v)) => {
+                Err(Thrown::Value(t)) => {
                     kind = ReqKind::Throw;
-                    input = v;
+                    input = t.value.clone();
                 }
                 Err(e) => return Err(e),
             }
@@ -2235,7 +2361,7 @@ impl Frame {
             // Await always suspends, including for plain values.
             Expr::Await { argument, loc } => Box::pin(async move {
                 let value = self.eval(env, argument).await?;
-                self.await_value(value, Some(*loc)).await
+                self.await_expression(value, Some(*loc), Some(argument.loc())).await
             }),
             Expr::Yield { argument, delegate, loc } => Box::pin(self.yield_expr(env, argument, *delegate, *loc)),
             Expr::New { callee, arguments, loc } => Box::pin(self.new_expr(env, callee, arguments, *loc)),
@@ -2249,10 +2375,11 @@ impl Frame {
 
     async fn new_expr(&self, env: &Env, callee: &Expr, arguments: &[ExprOrSpread], loc: Loc) -> JsResult<Value> {
         let value = self.eval(env, callee).await?;
+        // 2.4.5: the arguments are evaluated before the check that the callee is a constructor.
+        let args = self.call_arguments(env, arguments).await?;
         if let Value::Object(o) = &value
             && is_class(o)
         {
-            let args = self.call_arguments(env, arguments).await?;
             super::stack::mark(loc);
             return self.construct_class(o, args, o, loc).await;
         }
@@ -2273,7 +2400,6 @@ impl Frame {
             };
             return Err(type_error_at(message, loc));
         };
-        let args = self.call_arguments(env, arguments).await?;
         let Value::Object(target) = value else { unreachable!() };
         let site = self.site(Some(loc));
         super::stack::mark(loc);
@@ -2296,6 +2422,15 @@ impl Frame {
     }
 
     async fn to_primitive_at(&self, value: &Value, hint: Hint, node: Loc) -> JsResult<Value> {
+        self.to_primitive_marked(value, hint, node, node).await
+    }
+
+    /// A conversion whose failures are located at `node`, and whose program `toString` or `valueOf` shows `mark` as
+    /// its caller's line in a `stack`.
+    async fn to_primitive_marked(&self, value: &Value, hint: Hint, mark: Loc, node: Loc) -> JsResult<Value> {
+        if matches!(value, Value::Object(_)) {
+            super::stack::mark(mark);
+        }
         to_primitive(&self.rt, value, hint, self.site(Some(node))).await.map_err(|e| locate(e, Some(node)))
     }
 
@@ -2334,6 +2469,7 @@ impl Frame {
         if op == UnaryOp::Typeof
             && let Expr::Ident(i) = argument
             && env.lookup(&i.name).is_none()
+            && !crate::session::late_declared(&self.rt, &i.name)
         {
             return Ok(Value::str("undefined"));
         }
@@ -2348,7 +2484,12 @@ impl Frame {
         if super::references::is_opaque(&operand) {
             return Err(invalid_data_at("Unary operators require data values.", node));
         }
-        let n = coerce_to_number(&operand);
+        // Unary plus is ToNumber, which a BigInt refuses; `-` and `~` keep one.
+        if let (Value::BigInt(n), UnaryOp::Minus | UnaryOp::BitNot) = (&operand, op) {
+            let result = if op == UnaryOp::Minus { Ok(-&**n) } else { crate::bigint::not(n) };
+            return result.map(Value::bigint).map_err(|e| locate(e, Some(node)));
+        }
+        let n = to_number_at(&operand, node)?;
         Ok(Value::Number(match op {
             UnaryOp::Plus => n,
             UnaryOp::Minus => -n,
@@ -2435,13 +2576,19 @@ impl Frame {
     }
 
     async fn update(&self, env: &Env, op: UpdateOp, prefix: bool, argument: &Expr, _node: Loc) -> JsResult<Value> {
-        let increment = if op == UpdateOp::Increment { 1.0 } else { -1.0 };
+        let increment = if op == UpdateOp::Increment { 1 } else { -1 };
         let symbol = if op == UpdateOp::Increment { "++" } else { "--" };
-        let operand = move |current: &Value, loc: Loc| -> JsResult<f64> {
+        // ToNumeric, then the step: a BigInt stays one (and may pass the size limit).
+        let operand = move |current: &Value, loc: Loc| -> JsResult<(Value, Value)> {
             if super::references::is_opaque(current) {
                 return Err(invalid_data_at(format!("'{symbol}' requires a data value."), loc));
             }
-            Ok(coerce_to_number(current))
+            if let Value::BigInt(n) = current {
+                let next = crate::bigint::step(n, increment).map_err(|e| locate(e, Some(loc)))?;
+                return Ok((current.clone(), Value::bigint(next)));
+            }
+            let before = to_number_at(current, loc)?;
+            Ok((Value::Number(before), Value::Number(before + increment as f64)))
         };
         match argument {
             Expr::Ident(i) => {
@@ -2451,19 +2598,18 @@ impl Frame {
                 } else {
                     current
                 };
-                let before = operand(&current, i.loc)?;
-                let next = before + increment;
-                self.assign_var(env, &i.name, Value::Number(next), i.loc)?;
-                Ok(Value::Number(if prefix { next } else { before }))
+                let (before, next) = operand(&current, i.loc)?;
+                self.assign_var(env, &i.name, next.clone(), i.loc)?;
+                Ok(if prefix { next } else { before })
             }
             Expr::Member(m) => {
                 let loc = m.loc;
                 self.modify_member(env, m, true, move |current| {
                     Box::pin(async move {
                         let primitive = self.to_primitive_at(&current, Hint::Number, loc).await?;
-                        let value = operand(&primitive, loc)?;
-                        let next = value + increment;
-                        Ok((true, Value::Number(next), Value::Number(if prefix { next } else { value })))
+                        let (before, next) = operand(&primitive, loc)?;
+                        let result = if prefix { next.clone() } else { before };
+                        Ok((true, next, result))
                     })
                 })
                 .await
@@ -2496,13 +2642,14 @@ impl Frame {
     }
 
     async fn read_method(&self, env: &Env, node: &Member) -> JsResult<(Value, Value)> {
-        Ok(match self.member_reference(env, node).await? {
+        Ok(match self.member_reference(env, node, false, false).await? {
             MemberRef::Tool(t) => (Value::Tool(t), Value::Undefined),
             MemberRef::Value(v) => (v, Value::Undefined),
             MemberRef::Super { base, key, this } => (self.read_property(&base, &key, node.loc, &this)?, this),
             MemberRef::Prop { target, key, receiver } => {
                 (self.read_reference(&target, &key, node, &receiver)?, receiver)
             }
+            MemberRef::Nullish(error) => return Err(error),
         })
     }
 
@@ -2532,8 +2679,8 @@ impl Frame {
                         }
                     };
                     let name = match &key {
-                        EvKey::Sym(Sym::Iterator) => "[Symbol.iterator]".to_string(),
-                        EvKey::Sym(Sym::AsyncIterator) => "[Symbol.asyncIterator]".to_string(),
+                        // As psychoscript names them: the iterator symbols in brackets, others as `String(symbol)`.
+                        EvKey::Sym(sym @ (Sym::Iterator | Sym::AsyncIterator)) => format!("[{}]", sym.label()),
                         other => other.prop().display(),
                     };
                     if p.kind != PropKind::Init {
@@ -2543,6 +2690,7 @@ impl Frame {
                         let Value::Object(f) = self.eval_named(env, &p.value, &label).await? else { unreachable!() };
                         if let Some(c) = f.closure() {
                             *c.home.borrow_mut() = Some(object.clone());
+                            c.text.set(Some(p.loc));
                         }
                         object::define_accessor_half(&object, key.prop(), getter, f, true);
                         continue;
@@ -2554,6 +2702,7 @@ impl Frame {
                         && let Some(c) = f.closure()
                     {
                         *c.home.borrow_mut() = Some(object.clone());
+                        c.text.set(Some(p.loc));
                     }
                     define(&object, key.prop(), value, object::DATA);
                 }
@@ -2571,9 +2720,10 @@ impl Frame {
                     let spread = self.eval(env, argument).await?;
                     let cursor = iteration::iterate(&self.rt, &spread, Some(*loc), self.site(Some(*loc))).await?;
                     let Some(cursor) = cursor else {
-                        return Err(type_error_at("Array spread requires a synchronous iterable.", *loc));
+                        return Err(type_error_at("Spread requires a synchronous iterable.", *loc));
                     };
                     loop {
+                        super::stack::mark(*loc);
                         let step = cursor.next().await?;
                         if step.done {
                             break;
@@ -2635,7 +2785,12 @@ impl Frame {
         self.call(callable, this, args, Some(node), Some(tag)).await
     }
 
-    async fn member_reference(&self, env: &Env, node: &Member) -> JsResult<MemberRef> {
+    /// `whole` shows the member expression itself, rather than its key, as the caller's line of a `toString` the
+    /// key's conversion runs: psychoscript does that for a plain read and for `delete`.
+    ///
+    /// `defer` (a plain assignment) answers `null.x` with the failure to raise after the assigned value is evaluated,
+    /// as psychoscript does for a dot member; `null[k]` still fails at once.
+    async fn member_reference(&self, env: &Env, node: &Member, whole: bool, defer: bool) -> JsResult<MemberRef> {
         if let Expr::Super(loc) = &*node.object {
             let (base, this) = self.super_base(env, *loc)?;
             let key = match &node.property {
@@ -2662,16 +2817,21 @@ impl Frame {
         };
         // GetValue applies ToObject to the base before ToPropertyKey.
         if object_value.is_nullish() {
-            return Err(type_error_at(
+            let error = type_error_at(
                 format!(
                     "Cannot read properties of {} (reading '{}').",
                     coerce_to_string(&object_value),
                     coerce_to_string(&key_value)
                 ),
                 node.object.loc(),
-            ));
+            );
+            if defer && matches!(node.property, MemberProp::Ident(_)) {
+                return Ok(MemberRef::Nullish(error));
+            }
+            return Err(error);
         }
-        let key = self.to_property_key(key_value, property_loc).await?;
+        let mark = if whole { node.loc } else { property_loc };
+        let key = self.to_property_key_marked(key_value, mark, property_loc).await?;
         self.resolve_property(&object_value, &key, node.object.loc(), property_loc)
     }
 
@@ -2734,11 +2894,12 @@ impl Frame {
     }
 
     async fn read_member(&self, env: &Env, node: &Member) -> JsResult<Value> {
-        match self.member_reference(env, node).await? {
+        match self.member_reference(env, node, true, false).await? {
             MemberRef::Tool(t) => Ok(Value::Tool(t)),
             MemberRef::Value(v) => Ok(v),
             MemberRef::Super { base, key, this } => self.read_property(&base, &key, node.loc, &this),
             MemberRef::Prop { target, key, receiver } => self.read_reference(&target, &key, node, &receiver),
+            MemberRef::Nullish(error) => Err(error),
         }
     }
 
@@ -2763,7 +2924,7 @@ impl Frame {
             }
             return Err(reference_error_at("Unsupported reference to 'super'.", m.loc));
         }
-        let reference = match self.member_reference(env, m).await {
+        let reference = match self.member_reference(env, m, true, false).await {
             Err(Thrown::ShortCircuit) => return Ok(Value::Bool(true)),
             other => other?,
         };
@@ -2787,10 +2948,14 @@ impl Frame {
         read: bool,
         compute: impl FnOnce(Value) -> LocalBoxFuture<'a, JsResult<(bool, Value, Value)>>,
     ) -> JsResult<Value> {
-        let reference = match self.member_reference(env, node).await {
+        let reference = match self.member_reference(env, node, false, !read).await {
             Err(Thrown::ShortCircuit) => return Err(type_error_at("Only data fields may be assigned.", node.loc)),
             other => other?,
         };
+        if let MemberRef::Nullish(error) = reference {
+            compute(Value::Undefined).await?;
+            return Err(error);
+        }
         if let MemberRef::Super { base, key, this } = reference {
             let current = if read { self.read_property(&base, &key, node.loc, &this)? } else { Value::Undefined };
             let (write, next, result) = compute(current).await?;
@@ -2820,7 +2985,7 @@ impl Frame {
             return Ok(result);
         }
         if !matches!(&receiver, Value::Object(r) if Obj::ptr_eq(r, &target)) {
-            return Err(type_error_at(
+            let error = type_error_at(
                 format!(
                     "Cannot create property '{}' on {} '{}'.",
                     key.display(),
@@ -2828,7 +2993,12 @@ impl Frame {
                     coerce_to_string(&receiver)
                 ),
                 node.loc,
-            ));
+            );
+            // A plain assignment evaluates its value first (2.4.5).
+            if !read {
+                compute(Value::Undefined).await?;
+            }
+            return Err(error);
         }
         let current = if read { self.read_reference(&target, &key, node, &receiver)? } else { Value::Undefined };
         let (write, next, result) = compute(current).await?;
@@ -2873,12 +3043,22 @@ impl Frame {
 
     // ToPropertyKey: a data object converts through its own `toString`/`valueOf` first.
     async fn to_property_key(&self, value: Value, node: Loc) -> JsResult<EvKey> {
+        self.to_property_key_marked(value, node, node).await
+    }
+
+    async fn to_property_key_marked(&self, value: Value, mark: Loc, node: Loc) -> JsResult<EvKey> {
         if !matches!(value, Value::Object(_)) {
             return Ok(primitive_key(&value));
         }
-        let p = self.to_primitive_at(&value, Hint::String, node).await?;
+        let p = self.to_primitive_marked(&value, Hint::String, mark, node).await?;
         Ok(primitive_key(&p))
     }
+}
+
+/// A failure upstream's VM raises in the caller once the frame has returned: its stack starts at the caller.
+fn raised_by_caller(e: Thrown) -> Thrown {
+    super::stack::trace_failure(&e, super::stack::caller_trace);
+    e
 }
 
 fn located(e: Thrown, node: Option<Loc>) -> Thrown {
@@ -2905,15 +3085,61 @@ fn loosely_equal(lhs: &Value, rhs: &Value, node: Loc) -> JsResult<bool> {
 }
 
 fn primitive_loose_equal(a: &Value, b: &Value) -> bool {
+    let number = |v: &Value| coerce_to_number(v).unwrap_or(f64::NAN);
     match (a, b) {
         (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => true,
         (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => false,
-        (Value::Number(x), Value::String(_)) => *x == coerce_to_number(b),
-        (Value::String(_), Value::Number(y)) => coerce_to_number(a) == *y,
-        (Value::Bool(_), _) => primitive_loose_equal(&Value::Number(coerce_to_number(a)), b),
-        (_, Value::Bool(_)) => primitive_loose_equal(a, &Value::Number(coerce_to_number(b))),
+        (Value::Number(x), Value::String(_)) => *x == number(b),
+        (Value::String(_), Value::Number(y)) => number(a) == *y,
+        // A BigInt equals the number or string that spells the same integer, exactly.
+        (Value::BigInt(x), Value::Number(y)) | (Value::Number(y), Value::BigInt(x)) => {
+            crate::bigint::compare_number(x, *y) == Some(std::cmp::Ordering::Equal)
+        }
+        (Value::BigInt(x), Value::String(t)) | (Value::String(t), Value::BigInt(x)) => {
+            matches!(crate::bigint::spelled(t.units()), crate::bigint::Spelled::Int(y) if **x == y)
+        }
+        (Value::Bool(_), _) => primitive_loose_equal(&Value::Number(number(a)), b),
+        (_, Value::Bool(_)) => primitive_loose_equal(a, &Value::Number(number(b))),
         _ => a.strict_equals(b),
     }
+}
+
+/// ToNumber on a primitive operand, which a symbol and a BigInt refuse as the host does.
+fn to_number_at(value: &Value, node: Loc) -> JsResult<f64> {
+    match value {
+        Value::Symbol(_) => Err(type_error_at("Cannot convert a symbol to a number.", node)),
+        other => coerce_to_number(other).map_err(|e| locate(e, Some(node))),
+    }
+}
+
+/// The BigInt operator for a numeric binary operator, if it has one.
+fn bigint_op(op: BinaryOp) -> Option<crate::bigint::Op> {
+    use crate::bigint::Op;
+    Some(match op {
+        BinaryOp::Add => Op::Add,
+        BinaryOp::Sub => Op::Sub,
+        BinaryOp::Mul => Op::Mul,
+        BinaryOp::Div => Op::Div,
+        BinaryOp::Mod => Op::Mod,
+        BinaryOp::Exp => Op::Exp,
+        BinaryOp::BitAnd => Op::BitAnd,
+        BinaryOp::BitOr => Op::BitOr,
+        BinaryOp::BitXor => Op::BitXor,
+        BinaryOp::Shl => Op::Shl,
+        BinaryOp::Shr => Op::Shr,
+        _ => return None,
+    })
+}
+
+// BigInt arithmetic: both operands must be BigInts (2.4.3, psychoscript 0.3.0).
+fn apply_bigint_operator(op: BinaryOp, lhs: &Value, rhs: &Value, node: Loc) -> JsResult<Value> {
+    let (Value::BigInt(a), Value::BigInt(b)) = (lhs, rhs) else {
+        return Err(type_error_at("Cannot mix BigInt and other types, use explicit conversions.", node));
+    };
+    let Some(op) = bigint_op(op) else {
+        return Err(type_error_at("BigInts have no unsigned right shift, use >> instead.", node));
+    };
+    crate::bigint::apply(op, a, b).map(Value::bigint).map_err(|e| locate(e, Some(node)))
 }
 
 /// Binary operators on primitives (or opaque values, which only the identity operators accept).
@@ -2935,10 +3161,22 @@ pub fn apply_binary_operator(op: BinaryOp, lhs: &Value, rhs: &Value, node: Loc) 
     if super::references::is_opaque(lhs) || super::references::is_opaque(rhs) {
         return Err(invalid_data_at("Binary operators require data values.", node));
     }
-    let num = |v: &Value| coerce_to_number(v);
+    let text = matches!(lhs, Value::String(_)) || matches!(rhs, Value::String(_));
+    if (matches!(lhs, Value::BigInt(_)) || matches!(rhs, Value::BigInt(_)))
+        && matches!(op, Add | Sub | Mul | Div | Mod | Exp | BitAnd | BitOr | BitXor | Shl | Shr | UShr)
+        && !(op == Add && text)
+    {
+        return apply_bigint_operator(op, lhs, rhs, node);
+    }
+    // The host's ToString and ToNumber refuse a symbol.
+    if matches!(lhs, Value::Symbol(_)) || matches!(rhs, Value::Symbol(_)) {
+        let what = if op == Add && text { "string" } else { "number" };
+        return Err(type_error_at(format!("Cannot convert a symbol to a {what}"), node));
+    }
+    let num = |v: &Value| coerce_to_number(v).unwrap_or(f64::NAN);
     Ok(match op {
         Add => {
-            if matches!(lhs, Value::String(_)) || matches!(rhs, Value::String(_)) {
+            if text {
                 let l = coerce_to_string(lhs);
                 let r = coerce_to_string(rhs);
                 check_string_length(l.len() + r.len())?;
@@ -2968,7 +3206,28 @@ pub fn apply_binary_operator(op: BinaryOp, lhs: &Value, rhs: &Value, node: Loc) 
     })
 }
 
+/// A relational operand as JS compares it with a BigInt: a BigInt, a number, or a string read as a BigInt.
+enum Numeric {
+    Big(num_bigint::BigInt),
+    Number(f64),
+}
+
+fn bigint_operand(value: &Value) -> Numeric {
+    match value {
+        Value::BigInt(n) => Numeric::Big((**n).clone()),
+        Value::String(s) => match crate::bigint::spelled(s.units()) {
+            crate::bigint::Spelled::Int(n) => Numeric::Big(n),
+            crate::bigint::Spelled::Infinite(negative) => {
+                Numeric::Number(if negative { f64::NEG_INFINITY } else { f64::INFINITY })
+            }
+            crate::bigint::Spelled::NaN => Numeric::Number(f64::NAN),
+        },
+        other => Numeric::Number(coerce_to_number(other).unwrap_or(f64::NAN)),
+    }
+}
+
 fn compare(op: BinaryOp, lhs: &Value, rhs: &Value) -> bool {
+    use std::cmp::Ordering;
     if let (Value::String(a), Value::String(b)) = (lhs, rhs) {
         return match op {
             BinaryOp::Lt => a < b,
@@ -2977,7 +3236,22 @@ fn compare(op: BinaryOp, lhs: &Value, rhs: &Value) -> bool {
             _ => a >= b,
         };
     }
-    let (a, b) = (coerce_to_number(lhs), coerce_to_number(rhs));
+    if matches!(lhs, Value::BigInt(_)) || matches!(rhs, Value::BigInt(_)) {
+        let ordering = match (bigint_operand(lhs), bigint_operand(rhs)) {
+            (Numeric::Big(a), Numeric::Big(b)) => Some(a.cmp(&b)),
+            (Numeric::Big(a), Numeric::Number(b)) => crate::bigint::compare_number(&a, b),
+            (Numeric::Number(a), Numeric::Big(b)) => crate::bigint::compare_number(&b, a).map(Ordering::reverse),
+            (Numeric::Number(a), Numeric::Number(b)) => a.partial_cmp(&b),
+        };
+        return match (op, ordering) {
+            (_, None) => false,
+            (BinaryOp::Lt, Some(o)) => o == Ordering::Less,
+            (BinaryOp::LtEq, Some(o)) => o != Ordering::Greater,
+            (BinaryOp::Gt, Some(o)) => o == Ordering::Greater,
+            (_, Some(o)) => o != Ordering::Less,
+        };
+    }
+    let (a, b) = (coerce_to_number(lhs).unwrap_or(f64::NAN), coerce_to_number(rhs).unwrap_or(f64::NAN));
     match op {
         BinaryOp::Lt => a < b,
         BinaryOp::LtEq => a <= b,
@@ -3008,19 +3282,25 @@ pub fn materialize(rt: &Rt, thrown: &Thrown) -> Value {
 pub fn materialize_at(rt: &Rt, thrown: &Thrown, site: Option<Loc>) -> Value {
     let line = |at: Option<Loc>| at.map(|n| super::stack::frame_line(n, None)).unwrap_or_default();
     match thrown {
-        Thrown::Value(v) => v.clone(),
+        Thrown::Value(t) => t.value.clone(),
         Thrown::Pending(p) => {
             if let Some(v) = p.value.borrow().clone() {
                 return Value::Object(v);
             }
             let node = *p.node.borrow();
-            let value =
-                super::globals::create_traced_error(rt.builtins.error(p.error_type), Some(&p.message), line(node));
+            let trace = p.trace.borrow().clone().unwrap_or_else(|| line(node));
+            let value = super::globals::create_traced_error(rt.builtins.error(p.error_type), Some(&p.message), trace);
             if let ObjKind::Error(host, _) = value.kind() {
                 *host.borrow_mut() = Some(p.clone());
             }
             *p.value.borrow_mut() = Some(value.clone());
             Value::Object(value)
+        }
+        // A host failure the run never located has no stack of its own, so its `stack` names `site`, where the
+        // handler observed it.
+        Thrown::ToolRuntime(e) => {
+            let trace = e.trace.borrow().clone().unwrap_or_else(|| line(site));
+            Value::Object(super::globals::create_traced_error(rt.builtins.error(ErrorType::Error), Some(&e.message), trace))
         }
         other => {
             let message = super::globals::normalize_error(other).message;

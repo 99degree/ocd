@@ -33,6 +33,12 @@ struct MockHost {
     shell_timeouts: Mutex<Vec<u64>>,
     /// The agent's and session's configured rules.
     rules: Mutex<Vec<PermissionRule>>,
+    /// The data durable calls saved (`session.tool.durable`), by call ID.
+    durable: Mutex<Vec<(String, Value)>>,
+    /// Whether the calls run inside an automation's code.
+    automation: bool,
+    /// The jobs started, by ID.
+    started_jobs: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -58,6 +64,31 @@ impl ToolHost for MockHost {
     async fn job_cancel(&self, id: &str) -> Result<(), String> {
         self.cancelled_jobs.lock().push(id.to_string());
         Ok(())
+    }
+
+    async fn tool_durable(&self, _session_id: &str, _message_id: &str, call_id: &str, data: Value) {
+        self.durable.lock().push((call_id.to_string(), data));
+    }
+
+    fn automation(&self) -> bool {
+        self.automation
+    }
+
+    async fn job_start(&self, start: crate::host::JobStart) -> Result<crate::host::JobInfo, String> {
+        self.started_jobs.lock().push(start.id.clone());
+        let info = crate::host::JobInfo {
+            id: start.id,
+            kind: start.kind,
+            title: start.title,
+            status: crate::host::JobStatus::Running,
+            started_at: 0,
+            completed_at: None,
+            output: None,
+            error: None,
+            notification_id: None,
+        };
+        tokio::spawn(start.run);
+        Ok(info)
     }
 
     async fn job_background(&self, id: &str) -> Result<Option<crate::host::JobInfo>, String> {
@@ -114,6 +145,8 @@ fn context(dir: &Path, host: Arc<MockHost>) -> ToolContext {
     global.home = dir.join(".home");
     ToolContext {
         codemode: false,
+        parent_call_id: None,
+        calls: None,
         session_id: "ses_test".into(),
         message_id: "msg_test".into(),
         call_id: "call_1".into(),
@@ -255,6 +288,27 @@ async fn edit_endings_only_applies_exact_bytes() {
     assert_eq!(std::fs::read_to_string(dir.path().join("add.bat")).unwrap(), "p\r\nq\n");
 }
 
+// 2.4.6 (#68633) fast paths for uniform line endings, which write the same bytes as the general path: an LF file takes
+// the replacement in LF whatever endings it was given in; a CRLF file's region with no bare LF, or one on a single
+// line, takes the file's CRLF.
+#[tokio::test]
+async fn edit_uniform_line_endings() {
+    let (dir, _host, ctx, tool) = edit_ctx();
+    std::fs::write(dir.path().join("lf.txt"), "a\nb\n").unwrap();
+    std::fs::write(dir.path().join("crlf.txt"), "a\r\nb\r\nc\r\n").unwrap();
+    std::fs::write(dir.path().join("line.txt"), "a\r\nb\r\n").unwrap();
+    for input in [
+        json!({"path": "lf.txt", "oldString": "a", "newString": "x\r\ny"}),
+        json!({"path": "crlf.txt", "oldString": "a\nb", "newString": "1\n2\n3"}),
+        json!({"path": "line.txt", "oldString": "a", "newString": "x\ny"}),
+    ] {
+        run(&tool, input, ctx.clone()).await.unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(dir.path().join("lf.txt")).unwrap(), "x\ny\nb\n");
+    assert_eq!(std::fs::read_to_string(dir.path().join("crlf.txt")).unwrap(), "1\r\n2\r\n3\r\nc\r\n");
+    assert_eq!(std::fs::read_to_string(dir.path().join("line.txt")).unwrap(), "x\r\ny\r\nb\r\n");
+}
+
 // "fails instead of reporting success when the edit leaves the file unchanged"
 #[tokio::test]
 async fn edit_unchanged_result_fails() {
@@ -333,6 +387,7 @@ async fn skill_tool_returns_directory_and_content() {
         path: "skill://effect/SKILL.md".into(),
         content: "Body".into(),
         files: vec![("references/a.md".into(), "A".into())],
+        origin: None,
     };
     host.skills.lock().push(skill.clone());
     let ok = run(&tools::skill::SkillTool, json!({"id": "effect"}), ctx).await.unwrap();
@@ -340,6 +395,28 @@ async fn skill_tool_returns_directory_and_content() {
     assert_eq!(ok.output, Some(json!({"directory": "skill://effect", "content": content})));
     assert_eq!(text(&ok), content);
     assert_eq!(ok.metadata, Some(crate::tool::meta(vec![("name", json!("Effect")), ("directory", json!("skill://effect"))])));
+}
+
+/// file-write.test.ts (2.4.5, #67091): a whole-file write waits for the file's mutation lock an edit holds.
+#[tokio::test]
+async fn write_waits_for_the_file_mutation_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let ctx = context(dir.path(), host.clone());
+    let path = dir.path().join("x.txt");
+    std::fs::write(&path, "before\n").unwrap();
+    let guard = crate::file_mutation::with_lock(std::slice::from_ref(&path)).await;
+    let tool: Arc<dyn Tool> = Arc::new(tools::write::WriteTool::new(Arc::new(Formatter::new())));
+    let write = tokio::spawn({
+        let tool = tool.clone();
+        async move { run(tool.as_ref(), json!({"path": "x.txt", "content": "after\n"}), ctx).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "before\n");
+    assert!(host.requests.lock().is_empty(), "the write asked before it held the lock");
+    drop(guard);
+    write.await.unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
 }
 
 #[tokio::test]
@@ -350,7 +427,8 @@ async fn permission_outcomes() {
     let tool = tools::write::WriteTool::new(Arc::new(Formatter::new()));
     *host.deny.lock() = Some(PermissionError::Corrected { feedback: "use a different name".into() });
     let err = run(&tool, json!({"path": "x.txt", "content": "hi"}), ctx.clone()).await.unwrap_err();
-    assert_eq!(err.message, "Unable to write x.txt");
+    // 2.4.5 (#67098): the failure carries the user's feedback, not the leaf's message.
+    assert_eq!(err.message, "use a different name");
     assert_eq!(err.to_session_error().kind, "permission.rejected");
     assert_eq!(err.model_message(), "use a different name");
     *host.deny.lock() = Some(PermissionError::Declined);
@@ -390,7 +468,7 @@ async fn external_directory_request() {
     assert_eq!(requests[1].resources, vec![path.replace('\\', "/")]);
     assert_eq!(ok.metadata.as_ref().unwrap()["truncated"], json!(false));
     // tool-read.test.ts (2.3.1, #64361): whole-file text is the `text` shape.
-    assert_eq!(ok.output, Some(json!({"type": "text", "content": "data\n", "offset": 1, "lineCount": 1})));
+    assert_eq!(ok.output, Some(json!({"type": "text", "content": "data\n", "offset": 1})));
 }
 
 // tool-read.test.ts "rejects a zero limit before reading" (2.3.1, #63808).
@@ -406,7 +484,7 @@ async fn read_rejects_a_zero_limit_before_reading() {
     // A bounded page reports itself truncated in the metadata.
     std::fs::write(dir.path().join("lines.txt"), "one\ntwo\nthree\n").unwrap();
     let ok = run(&tools::read::ReadTool, json!({"path": "lines.txt", "limit": 1}), ctx).await.unwrap();
-    assert_eq!(ok.output, Some(json!({"type": "text", "content": "one", "offset": 1, "lineCount": 1, "next": 2})));
+    assert_eq!(ok.output, Some(json!({"type": "text", "content": "one", "offset": 1, "next": 2})));
     assert_eq!(ok.metadata.unwrap()["truncated"], json!(true));
 }
 
@@ -423,6 +501,7 @@ async fn read_skill_uris() {
         path: path.into(),
         content: content.into(),
         files,
+        origin: None,
     };
     host.skills.lock().push(skill(
         "guide",
@@ -455,6 +534,8 @@ async fn read_skill_uris() {
     *host.denied_resource.lock() = Some("guide".into());
     let error = read(json!({"path": "skill://guide/SKILL.md"})).await.unwrap_err();
     assert_eq!((error.to_session_error().kind.as_str(), error.model_message().as_str()), ("permission.rejected", "Permission denied: skill"));
+    // tool-skill.test.ts (2.4.5, #67098): the failure itself carries the policy reason, not the leaf's message.
+    assert_eq!(error.message, "Permission denied: skill");
     *host.denied_resource.lock() = Some("skill://guide/SKILL.md".into());
     for path in ["skill://guide/SKILL.md", "skill://guide/SKILL.md/"] {
         let error = read(json!({"path": path})).await.unwrap_err();
@@ -499,6 +580,9 @@ async fn webfetch_drops_the_fragment_and_rejects_credentials() {
     let request = host.requests.lock()[0].clone();
     assert_eq!(request.resources, vec![format!("http://127.0.0.1:{port}/")]);
     assert_eq!(request.metadata.as_ref().unwrap()["url"], json!(url));
+    // 2.4.3 (#66000): "Allow always" saves the site, not every URL.
+    let site = format!("http://127.0.0.1:{port}");
+    assert_eq!(request.save, Some(vec![site.clone(), format!("{site}/*")]));
     // 2.3.2 (#64534): the structured output no longer repeats the `url` and `format` it was called with.
     assert_eq!(ok.output.as_ref().unwrap(), &json!({"contentType": "text/plain", "output": "ok"}));
 
@@ -775,7 +859,7 @@ async fn todo_flow() {
     assert!(err.message.starts_with("Invalid arguments for tool \"todowrite\":\n- todos[0].status: "), "{}", err.message);
     *host.deny.lock() = Some(PermissionError::Corrected { feedback: "not now".into() });
     let err = run(&tools::todo::TodoTool, json!({ "todos": [] }), ctx.clone()).await.unwrap_err();
-    assert_eq!(err.message, "Unable to update todos");
+    assert_eq!(err.message, "not now");
     assert_eq!(err.model_message(), "not now");
 }
 
@@ -804,6 +888,8 @@ async fn shell_tool_stopped_by_the_user() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     };
+    // The command names the call that started it (2.4.3, #66402); a program's would name its `execute` call.
+    assert_eq!(info.metadata.get("callID"), Some(&json!(ctx.call_id)));
     assert!(stop.trigger(), "the shell tool listens for its stop");
     let error = call.await.unwrap().unwrap_err();
     let notice = format!("[full output saved to {}]\n\nCommand interrupted by the user (shell ID: {}).", info.file, info.id);
@@ -863,6 +949,39 @@ async fn shell_tool_interrupted_stops_its_command() {
     assert_eq!(*host.cancelled_jobs.lock(), vec![info.id.clone()]);
 }
 
+// tool-shell.test.ts "appends the ripgrep directory to PATH" (2.4.5, #67392), with a stand-in rg: nothing downloads.
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_tool_appends_the_ripgrep_directory_to_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let mut ctx = context(dir.path(), host.clone());
+    ctx.config = Arc::new(ToolConfig { shell: Some("/bin/sh".into()), ..ToolConfig::default() });
+    let rg_dir = dir.path().join("rg-bin");
+    std::fs::create_dir_all(&rg_dir).unwrap();
+    std::fs::write(rg_dir.join("rg"), "").unwrap();
+    let mut ripgrep = crate::ripgrep::Ripgrep::new(dir.path().join("bin"), reqwest::Client::new());
+    ripgrep.override_path = Some(rg_dir.join("rg"));
+    let service = crate::shell::service::ShellService::new(dir.path().join(".data"), None);
+    let tool = tools::shell::ShellTool::new(service).with_ripgrep(Arc::new(ripgrep));
+    let ok = run(&tool, json!({"command": "printf %s \"$PATH\""}), ctx.clone()).await.unwrap();
+    let ToolContent::Text { text } = &ok.content[0] else { panic!("{:?}", ok.content) };
+    assert_eq!(text.rsplit(':').next(), Some(rg_dir.to_string_lossy().as_ref()));
+}
+
+#[test]
+fn append_path_finds_the_variable_whatever_its_case() {
+    let rg = std::path::Path::new("/opt/rg/rg");
+    let delimiter = if cfg!(windows) { ";" } else { ":" };
+    let mut env = std::collections::HashMap::from([("Path".to_string(), "/usr/bin".to_string())]);
+    tools::shell::append_path(&mut env, rg);
+    assert_eq!(env["Path"], format!("/usr/bin{delimiter}/opt/rg"));
+    assert!(!env.contains_key("PATH"));
+    let mut empty = std::collections::HashMap::new();
+    tools::shell::append_path(&mut empty, rg);
+    assert_eq!(empty["PATH"], "/opt/rg");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn shell_tool_flow() {
@@ -888,12 +1007,13 @@ async fn shell_tool_flow() {
     let ok = run(&tool, json!({"command": "printf started; sleep 1; printf ' done'", "timeout": 10}), ctx.clone()).await.unwrap();
     let metadata = ok.metadata.clone().unwrap();
     let id = metadata["shellID"].as_str().unwrap().to_string();
+    let moved = id.clone();
     let pid = metadata["pid"].as_u64().unwrap();
     assert_eq!((metadata["status"].clone(), metadata["truncated"].clone()), (json!("running"), json!(false)));
     assert!(metadata.get("timeout").is_none());
     let output = ok.output.clone().unwrap();
-    let file = output["outputPath"].as_str().unwrap().to_string();
-    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["shellID", "exitCode", "outputPath", "pid", "wallTimeSeconds", "output"]);
+    let file = output["fullOutputPath"].as_str().unwrap().to_string();
+    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["shellID", "exitCode", "fullOutputPath", "pid", "wallTimeSeconds", "output"]);
     assert!(output["wallTimeSeconds"].as_f64().unwrap() >= 0.01);
     assert_eq!(
         ok.content,
@@ -924,9 +1044,14 @@ async fn shell_tool_flow() {
     let pid = metadata["pid"].as_u64().unwrap();
     assert!(pid > 0);
     assert_eq!((metadata["status"].clone(), metadata["truncated"].clone()), (json!("running"), json!(false)));
+    // The command says it started in the background (2.4.5, #67039); one a timeout moved there does not.
+    let started = service.get(metadata["shellID"].as_str().unwrap()).unwrap().metadata;
+    assert_eq!(started.keys().collect::<Vec<_>>(), ["sessionID", "callID", "background"]);
+    assert_eq!(started["background"], json!(true));
+    assert_eq!(service.get(&moved).unwrap().metadata.get("background"), None);
     let output = ok.output.clone().unwrap();
-    let file = output["outputPath"].as_str().unwrap().to_string();
-    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["shellID", "exitCode", "outputPath", "pid", "wallTimeSeconds", "output"]);
+    let file = output["fullOutputPath"].as_str().unwrap().to_string();
+    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["shellID", "exitCode", "fullOutputPath", "pid", "wallTimeSeconds", "output"]);
     assert_eq!((output["exitCode"].clone(), output["pid"].clone(), output["shellID"].clone()), (json!(null), json!(pid), metadata["shellID"].clone()));
     assert_eq!(
         ok.content[0],
@@ -1035,8 +1160,9 @@ async fn registry_snapshot_and_execute() {
     let rules = vec![PermissionRule { action: "webfetch".into(), resource: "*".into(), effect: Effect::Deny }];
     let snapshot = registry.snapshot(&rules);
     let names: Vec<String> = snapshot.registered_definitions().into_iter().map(|d| d.name).collect();
-    assert_eq!(names, vec!["edit", "generate_image", "generate_video", "glob", "grep", "patch", "question", "read", "shell", "skill", "subagent", "todowrite", "websearch", "write"]);
-    assert_eq!(snapshot.codemode.len(), 8);
+    // `generate_image` and `generate_video` are Code Mode tools since 2.4.3 (#66465), `classify` since it came (2.4.6).
+    assert_eq!(names, vec!["edit", "glob", "grep", "patch", "question", "read", "shell", "skill", "subagent", "todowrite", "websearch", "write"]);
+    assert_eq!(snapshot.codemode.len(), 11);
     let claude = DefinitionContext { model_id: Some("claude-sonnet".into()), shell: Some("/bin/bash".into()), ..Default::default() };
     let defs = snapshot.definitions(&claude, None);
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
@@ -1060,6 +1186,29 @@ async fn registry_snapshot_and_execute() {
     assert!(!disabled.execute_enabled);
 }
 
+/// tool-websearch.test.ts "reports the provider message for MCP tool errors" (2.4.3).
+#[tokio::test]
+async fn websearch_reports_the_provider_message_for_mcp_tool_errors() {
+    struct Failing;
+    #[async_trait]
+    impl crate::websearch::SearchProvider for Failing {
+        fn info(&self) -> crate::websearch::ProviderInfo {
+            crate::websearch::ProviderInfo { id: "exa".into(), name: "Exa".into() }
+        }
+        async fn execute(&self, _query: &str) -> Result<Vec<crate::websearch::SearchResult>, crate::websearch::ProviderError> {
+            Err(crate::websearch::ProviderError::tool("You've hit the free MCP rate limit."))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let websearch = Arc::new(crate::websearch::WebSearch::new(Arc::new(NullStore), reqwest::Client::new()));
+    websearch.add_provider(Arc::new(Failing));
+    websearch.set_config_selection(Some(crate::websearch::Selection::Provider("exa".into())));
+    let tool = tools::websearch::WebSearchTool::new(websearch);
+    let err = run(&tool, json!({"query": "effect"}), context(dir.path(), Arc::new(MockHost::default()))).await.unwrap_err();
+    assert_eq!(err.message, "Web search failed: You've hit the free MCP rate limit.");
+    assert_eq!(err.metadata.map(Value::Object), Some(json!({"provider": "exa"})));
+}
+
 struct NullStore;
 
 #[async_trait]
@@ -1074,38 +1223,88 @@ impl crate::websearch::WebSearchStore for NullStore {
     }
 }
 
-/// tool-shell.test.ts (2.3.1, #64284/#64335): with `full_codemode`, `tools.shell` waits 10 minutes by default, takes
-/// no `background`, and a shorter timeout still moves the command to the background.
+/// tool-shell.test.ts (2.4.5): with `full_codemode`, `tools.shell` takes no `timeout` or `background` ("drops a timeout
+/// a Code Mode shell call still passes and runs the command"): the command runs until it exits. The same tool called
+/// directly (an agent without `execute`) keeps the direct input and its 2-minute default.
 #[cfg(unix)]
 #[tokio::test]
-async fn code_mode_shell_has_the_long_default_and_no_background() {
+async fn code_mode_shell_has_no_timeout_or_background() {
     let dir = tempfile::tempdir().unwrap();
     let host = Arc::new(MockHost::default());
     let mut ctx = context(dir.path(), host.clone());
     ctx.config = Arc::new(ToolConfig { shell: Some("/bin/sh".into()), ..ToolConfig::default() });
     let service = crate::shell::service::ShellService::new(dir.path().join(".data"), None);
     let shell: Arc<dyn Tool> = Arc::new(tools::shell::ShellTool::new(service.clone()));
-    let tool = tools::code_mode::variant(&shell).unwrap();
+    let tool = tools::code_mode::variant(&shell, Some("sh")).unwrap();
     let options = tool.options();
-    assert!(options.codemode && options.pinned);
-    let ok = run(tool.as_ref(), json!({"command": "printf body; exit 7"}), ctx.clone()).await.unwrap();
+    assert!(options.codemode && options.pinned && !options.idempotent);
+    // The direct definition stays the registered one; Code Mode lists its own.
+    assert_eq!(tool.definition(&DefinitionContext::default()), shell.definition(&DefinitionContext::default()));
+    let listed = tool.codemode_definition().unwrap();
+    assert!(listed.description.contains("Commands run until they exit."), "{}", listed.description);
+    let mut code_ctx = ctx.clone();
+    code_ctx.codemode = true;
+    let ok = run(tool.as_ref(), json!({"command": "printf body; exit 7"}), code_ctx.clone()).await.unwrap();
     let output = ok.output.unwrap();
     assert_eq!((output["output"].clone(), output["exitCode"].clone()), (json!("body"), json!(7)));
-    let ok = run(tool.as_ref(), json!({"command": "printf started; sleep 1; printf ' done'", "timeout": 10}), ctx.clone()).await.unwrap();
+    // A timeout the call still passes is dropped: the command finishes instead of moving to the background.
+    let ok = run(tool.as_ref(), json!({"command": "sleep 0.3; printf done", "timeout": 10}), code_ctx.clone()).await.unwrap();
     let output = ok.output.unwrap();
-    assert!(output["output"].as_str().unwrap().contains("did not finish within its timeout of 0.01 seconds"), "{output}");
-    assert!(output["shellID"].as_str().unwrap().starts_with("sh_"), "{output}");
-    assert_eq!(output["exitCode"], json!(null));
-    let ok = run(tool.as_ref(), json!({"command": "printf zero", "timeout": 0}), ctx.clone()).await.unwrap();
-    assert_eq!(ok.output.unwrap()["output"], json!("zero"));
-    assert_eq!(*host.shell_timeouts.lock(), [600_000, 10, 600_000]);
-    // A `background` key is not part of the input: the command runs in the foreground.
-    let ok = run(tool.as_ref(), json!({"command": "printf fore", "background": true}), ctx.clone()).await.unwrap();
+    assert_eq!(output["output"], json!("done"), "{output}");
+    assert!(output.get("shellID").is_none(), "{output}");
+    // A `background` key is not part of the input either: the command runs in the foreground.
+    let ok = run(tool.as_ref(), json!({"command": "printf fore", "background": true}), code_ctx.clone()).await.unwrap();
     let output = ok.output.unwrap();
     assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["exitCode", "wallTimeSeconds", "output"]);
     assert_eq!(output["output"], json!("fore"));
-    assert_eq!(host.shell_timeouts.lock().last(), Some(&600_000));
-    // Without the flag the direct tool keeps its 2-minute default.
-    run(shell.as_ref(), json!({"command": "printf direct"}), ctx.clone()).await.unwrap();
+    assert_eq!(*host.shell_timeouts.lock(), [0, 0, 0]);
+    // A Code Mode call saves no durable data.
+    assert!(host.durable.lock().is_empty());
+    // Called directly, the same tool keeps the direct 2-minute default.
+    run(tool.as_ref(), json!({"command": "printf direct"}), ctx.clone()).await.unwrap();
     assert_eq!(host.shell_timeouts.lock().last(), Some(&120_000));
+    // A direct call saves what a restarted server needs to know about its command (2.4.5).
+    let durable = host.durable.lock().clone();
+    assert_eq!(durable.len(), 1);
+    let (call, data) = &durable[0];
+    assert_eq!(call, &ctx.call_id);
+    assert!(data["shellID"].as_str().is_some_and(|id| id.starts_with("sh")), "{data}");
+    assert_eq!(
+        data,
+        &json!({
+            "shellID": data["shellID"],
+            "command": "printf direct",
+            "timeout": 120_000,
+            "background": false,
+            "automation": false,
+            "timeoutBackgrounds": true,
+        })
+    );
+}
+
+/// tool-shell.test.ts (2.4.3, #65626): "stops an automation's command at its timeout and fails the call" and "keeps
+/// an automation's command out of reach of the session's move to the background": a command started by an
+/// automation's code gets no job, and its timeout stops it and fails the call.
+#[cfg(unix)]
+#[tokio::test]
+async fn automation_shell_has_no_job_and_fails_at_its_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost { automation: true, ..MockHost::default() });
+    let mut ctx = context(dir.path(), host.clone());
+    ctx.config = Arc::new(ToolConfig { shell: Some("/bin/sh".into()), ..ToolConfig::default() });
+    ctx.codemode = true;
+    ctx.parent_call_id = Some("call_execute".into());
+    let service = crate::shell::service::ShellService::new(dir.path().join(".data"), None);
+    let shell = tools::shell::ShellTool::new(service.clone());
+    let error = run(&shell, json!({"command": "sleep 5", "timeout": 50}), ctx.clone()).await.unwrap_err();
+    assert!(
+        error.message.contains("Command timed out after 0.05 seconds. ") && error.message.contains("\nExit code: "),
+        "{}",
+        error.message
+    );
+    assert!(service.list().iter().all(|info| info.status != oc_schema::message::ShellStatus::Running));
+    let ok = run(&shell, json!({"command": "printf done", "timeout": 10_000}), ctx.clone()).await.unwrap();
+    assert_eq!(ok.output.unwrap()["exitCode"], json!(0));
+    assert!(host.started_jobs.lock().is_empty());
+    assert!(host.durable.lock().is_empty());
 }

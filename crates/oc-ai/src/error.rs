@@ -14,6 +14,10 @@ use std::fmt;
 pub enum FailureClassification {
     ContextOverflow,
     PayloadTooLarge,
+    /// The request carries more images, PDFs, audio or video than the provider allows (2.4.6, #68824).
+    MediaLimit,
+    /// The provider rejected reasoning state sent back to it, such as a thinking signature (2.4.5, #68182).
+    InvalidReasoning,
 }
 
 impl FailureClassification {
@@ -21,6 +25,8 @@ impl FailureClassification {
         match self {
             Self::ContextOverflow => "context-overflow",
             Self::PayloadTooLarge => "payload-too-large",
+            Self::MediaLimit => "media-limit",
+            Self::InvalidReasoning => "invalid-reasoning",
         }
     }
 }
@@ -272,14 +278,22 @@ impl AIError {
         }
     }
 
+    /// `retryHint`: the provider's `x-should-retry` answer for a failed response. A successful
+    /// response's header was sent before the failure happened (a connection dropped while the body
+    /// streams), so it says nothing about it.
+    pub fn retry_hint(&self) -> Option<bool> {
+        let http = self.http.as_ref().filter(|h| h.status >= 400)?;
+        match http.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-should-retry")).map(|(_, v)| v.as_str()) {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => None,
+        }
+    }
+
     /// `isRetryable(error)` (`provider-error.ts:81-112`).
     pub fn is_retryable(&self) -> bool {
-        if let Some(http) = &self.http {
-            match http.headers.get("x-should-retry").map(String::as_str) {
-                Some("true") => return true,
-                Some("false") => return false,
-                _ => {}
-            }
+        if let Some(hint) = self.retry_hint() {
+            return hint;
         }
         match &self.kind {
             ErrorKind::RateLimit { .. } | ErrorKind::ProviderInternal { .. } => true,
@@ -335,6 +349,8 @@ static OVERFLOW_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"(?i)input is too long for (?:the )?(?:requested|selected) model",
         // OpenCode Go
         r"(?i)too large for the model'?s configured input limit",
+        // Tencent TokenHub code 400003, which OpenCode Go passes through for Hy models.
+        r"(?i)input tokens exceeds? the model'?s? context limit",
         r"(?i)exceeded this model context window limit",
         r"(?i)exceeds the context window",
         r"(?i)exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))",
@@ -366,7 +382,6 @@ static OVERFLOW_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"(?i)range of input length should be",
         r"(?i)too many tokens",
         r"(?i)token limit exceeded",
-        r"(?i)request_too_large",
     ]
     .iter()
     .map(|p| re(p))
@@ -374,14 +389,55 @@ static OVERFLOW_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
 });
 
 static PAYLOAD_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
-    [r"(?i)request entity too large", r"(?i)payload too large", r"(?i)request too large"].iter().map(|p| re(p)).collect()
+    [
+        r"(?i)request entity too large",
+        r"(?i)payload too large",
+        r"(?i)request too large",
+        r"(?i)\bdecoded body exceeds \d+ bytes\b",
+        r"(?i)\brequest bodies must be at most \d+(?:\.\d+)?\s*(?:b|bytes|kb|kib|mb|mib|gb|gib)\b",
+        r"(?i)\bmessage size \(\d+ bytes\) exceeds [\d.]+\s*mb limit\b",
+        r"(?i)\brequest body(?: is)? too large\b",
+        r"(?i)\brequest size exceeds the limit of\b",
+        r"(?i)\bexceeds the body size limit\b",
+        r"(?i)\brequest exceeds the maximum (?:size|number of bytes)\b",
+    ]
+    .iter()
+    .map(|p| re(p))
+    .collect()
 });
+
+const MEDIA_LIMIT_CODES: &[&str] = &["too_many_images", "too_many_videos", "too_many_pdfs", "too_many_audios"];
+
+/// `mediaLimitPatterns`; some use look-ahead, so they run on `fancy-regex`.
+static MEDIA_LIMIT_PATTERNS: Lazy<Vec<fancy_regex::Regex>> = Lazy::new(|| {
+    [
+        r"(?i)\btoo many (?:images?|pdfs?|videos?|audios?|media files?)\b(?!\s*(?:pages?|tokens?|pixels?|px|bytes?))",
+        r"(?i)\btoo much media\b",
+        r"(?i)\b(?:image|pdf|video|audio) count exceeds (?:the )?(?:max(?:imum)?|limit)\b",
+        r"(?i)\brequest contains \d+ (?:images?|pdfs?|videos?|audios?),?\s*exceeding (?:the )?(?:max(?:imum)?|limit)\b",
+        r"(?i)\b(?:total )?number of (?:the )?(?:input )?(?:images?|pdfs?|videos?|audios?)\b(?!\s*(?:pages?|tokens?|pixels?|px|bytes?)).{0,20}\bexceeds?\b.{0,25}\b(?:max(?:imum)?|limit)\b",
+        r"(?i)\bexceed(?:s|ed|ing) (?:the )?max(?:imum)? (?:allowed )?(?:number|count) of (?:images?|pdfs?|videos?|audios?)\b(?!\s*(?:pages?|tokens?|pixels?|px|bytes?))",
+        r"(?i)\bat most \d+ (?:new )?(?:image|pdf|video|audio)(?:s|\(s\))?\b(?!\s*(?:pixels?|px|mb|mib|kb|kib|gb|gib|bytes?|pages?|tokens?))",
+        r"(?i)\b(?:images?|pdfs?|videos?|audios?) exceed(?:s|ed)? the api limit\b",
+        r"(?i)\ba request may include (?:one|\d+) (?:images?|pdfs?|videos?|audios?)\b",
+    ]
+    .iter()
+    .map(|p| fancy_regex::Regex::new(p).expect("valid regex"))
+    .collect()
+});
+
+pub fn is_media_limit(message: &str) -> bool {
+    MEDIA_LIMIT_PATTERNS.iter().any(|p| p.is_match(message).unwrap_or(false))
+}
 
 static EXCLUSIONS: Lazy<Vec<Regex>> = Lazy::new(|| {
     [
         r"(?i)^(throttling error|service unavailable):",
         r"(?i)rate limit",
         r"(?i)too many requests",
+        // Request-body byte caps such as Z.ai's and Console's 64 MiB 413 are payload-too-large, not token overflow.
+        r"(?i)\brequest size exceeds the limit of\b",
+        r"(?i)\brequest bodies must be at most\b",
         r"(?i)max[_ ]tokens must be less than",
         // Bedrock phrases throttling as "Too many tokens[, per day], please wait..."; it is a 429 to retry.
         r"(?i)too many tokens(?: per day)?, please wait",
@@ -444,6 +500,8 @@ const CONTENT_POLICY_CODES: &[&str] = &[
     "blocklist",
     "image_safety",
     "content_blocked",
+    // NewAPI-based proxies report their word filter as HTTP 500 with this `error.code`.
+    "sensitive_words_detected",
 ];
 
 static GATEWAY_CODE_LABEL: Lazy<Regex> = Lazy::new(|| re(r"^[^:\n]+: \[([A-Za-z0-9_.-]+)\]"));
@@ -472,6 +530,8 @@ fn quota_text(text: &str) -> bool {
 static CONTENT_POLICY_TEXT: Lazy<Regex> = Lazy::new(|| {
     re(r"(?i)violating our usage policy|blocked by content filtering policy|content[-_\s]?policy|rejected (?:as a result of our|by the) safety system|detected potentially unsafe or sensitive content|rejected in accordance with our terms of use")
 });
+// Anthropic: "messages.1.content.0: Invalid `signature` in `thinking` block".
+static THINKING_SIGNATURE_TEXT: Lazy<Regex> = Lazy::new(|| re(r"(?i)invalid \W?signature\W? in \W?thinking\W? block"));
 static SERVER_ERROR_TEXT: Lazy<Regex> = Lazy::new(|| {
     re(r"(?i)\b(?:try again|(?:please |you can )?retry (?:the |this |your )?request|try (?:the |this |your )?request again|(?:currently |temporarily )?at capacity|overloaded|temporarily unavailable|service[-_\s]?unavailable|(?:server|internal)[-_\s]?error|server (?:is )?busy|provider returned (?:an )?error|resource[-_\s]?exhausted|upstream (?:connect|connection|request)|request buffer limit while retrying upstream)\b")
 });
@@ -592,21 +652,42 @@ pub fn classify_provider_failure(input: ProviderFailure) -> AIError {
         cause: input.cause.clone(),
     };
 
+    let throttling = codes.iter().any(|c| c == "throttlingexception");
+    let media_status = matches!(status, None | Some(400) | Some(413) | Some(422));
+    if media_status && !throttling && (has(MEDIA_LIMIT_CODES) || is_media_limit(&text)) {
+        return make(ErrorKind::InvalidRequest { parameter: None, classification: Some(FailureClassification::MediaLimit) });
+    }
+    // Explicit byte-size failures come before context-overflow so gateways that wrap a body cap in
+    // context_length_exceeded (Console's 64 MiB 413) or request_too_large (Anthropic's 32 MB 413) trim inline media
+    // before falling back to compaction. A bare 413 stays below so Workers AI token 413s still classify as
+    // context-overflow.
+    if status != Some(429) && !throttling && (codes.iter().any(|c| c == "request_too_large") || is_payload_too_large(&text)) {
+        return make(ErrorKind::InvalidRequest {
+            parameter: None,
+            classification: Some(FailureClassification::PayloadTooLarge),
+        });
+    }
     if client_scoped
-        && (codes.iter().any(|c| c == "context_length_exceeded" || c == "model_context_window_exceeded" || c == "request_too_large")
+        && (codes.iter().any(|c| c == "context_length_exceeded" || c == "model_context_window_exceeded")
             // 429 bodies are throttles even when their wording matches an overflow phrase (Cerebras's
             // "too many tokens processed"); text matching stays on for 4xx and statusless stream errors.
-            || (status != Some(429) && !codes.iter().any(|c| c == "throttlingexception") && is_context_overflow(&text)))
+            || (status != Some(429) && !throttling && is_context_overflow(&text)))
     {
         return make(ErrorKind::InvalidRequest {
             parameter: None,
             classification: Some(FailureClassification::ContextOverflow),
         });
     }
-    if status == Some(413) || is_payload_too_large(&text) {
+    if status == Some(413) {
         return make(ErrorKind::InvalidRequest {
             parameter: None,
             classification: Some(FailureClassification::PayloadTooLarge),
+        });
+    }
+    if client_scoped && status != Some(429) && THINKING_SIGNATURE_TEXT.is_match(&input.message) {
+        return make(ErrorKind::InvalidRequest {
+            parameter: None,
+            classification: Some(FailureClassification::InvalidReasoning),
         });
     }
     if has(CONTENT_POLICY_CODES) || (client_scoped && CONTENT_POLICY_TEXT.is_match(&input.message)) {
@@ -747,15 +828,24 @@ pub fn rate_limit_details(headers: &IndexMap<String, String>, retry_after: Optio
 const MAX_BODY_CHARS: usize = 2000;
 static HTML_START: Lazy<Regex> = Lazy::new(|| re(r"(?i)^<(?:!doctype|html)"));
 
-/// `providerMessage(status, body)` for HTTP error responses.
-pub fn http_status_message(status: u16, body: Option<&str>) -> String {
+/// `requestTarget(url)`: the origin and path of a request URL, without its query or fragment.
+pub fn request_target(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(parsed) if parsed.origin().is_tuple() => format!("{}{}", parsed.origin().ascii_serialization(), parsed.path()),
+        _ => url.split(['?', '#']).next().unwrap_or("").to_string(),
+    }
+}
+
+/// `providerMessage(request, status, body)` for HTTP error responses. An empty body or an HTML
+/// error page names the request (`POST https://host/path`) in place of the body.
+pub fn http_status_message(method: &str, url: &str, status: u16, body: Option<&str>) -> String {
     let fallback = format!("Provider request failed with HTTP {status}");
     let text = body.map(str::trim).unwrap_or("");
     if let Some(message) = provider_error_message(text) {
         return message;
     }
     if text.is_empty() || HTML_START.is_match(text) {
-        return fallback;
+        return format!("{fallback} ({method} {})", request_target(url));
     }
     let chars: Vec<char> = text.chars().collect();
     // JS `slice` counts UTF-16 units; char count is a close approximation.
@@ -840,8 +930,21 @@ mod tests {
     #[test]
     fn error_messages() {
         assert_eq!(provider_error_message(r#"{"error":{"message":"boom"}}"#).as_deref(), Some("boom"));
-        assert_eq!(http_status_message(500, Some("<html>bad</html>")), "Provider request failed with HTTP 500");
-        assert_eq!(http_status_message(500, Some("plain")), "Provider request failed with HTTP 500: plain");
+        let url = "https://provider.test/v1/chat";
+        assert_eq!(
+            http_status_message("POST", url, 502, Some("<!DOCTYPE html><html><body>Bad Gateway</body></html>")),
+            "Provider request failed with HTTP 502 (POST https://provider.test/v1/chat)"
+        );
+        assert_eq!(http_status_message("POST", url, 500, Some("plain")), "Provider request failed with HTTP 500: plain");
+        // executor.test.ts: an empty body names the method and URL without its query.
+        let message = http_status_message("POST", "https://host.test/path?key=secret#fragment", 404, Some(""));
+        assert_eq!(message, "Provider request failed with HTTP 404 (POST https://host.test/path)");
+        assert!(!message.contains("secret"));
+        assert_eq!(
+            http_status_message("POST", url, 404, Some(r#"{"code":"not_found"}"#)),
+            r#"Provider request failed with HTTP 404: {"code":"not_found"}"#
+        );
+        assert_eq!(request_target("http://127.0.0.1:8080/v1?x=1"), "http://127.0.0.1:8080/v1");
     }
 
     #[test]
@@ -860,10 +963,20 @@ mod tests {
             "Prompt exceeds max length",
             "The input is too long for the selected model.",
             "This text request is too large for the model's configured input limit.",
+            "[400003] Input tokens exceed the model context limit.",
+            "The number of input tokens exceeds the model's context limit.",
             "input is too long for requested model",
         ] {
             assert!(is_context_overflow(message), "{message}");
         }
+    }
+
+    #[test]
+    fn tencent_400003_through_opencode_go_is_context_overflow() {
+        let body = r#"{"error":{"type":"server_error","message":"Upstream request failed: [400003] Input tokens exceed the model context limit."}}"#;
+        let error = classify("Upstream request failed: [400003] Input tokens exceed the model context limit.", Some(400), Some(body));
+        assert!(matches!(error.kind, ErrorKind::InvalidRequest { .. }));
+        assert!(error.is_context_overflow());
     }
 
     #[test]

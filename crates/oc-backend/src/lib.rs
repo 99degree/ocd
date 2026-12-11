@@ -3,6 +3,8 @@
 
 pub mod automations;
 pub mod backend;
+pub mod blobs;
+mod browser_tunnel;
 pub mod catalog;
 mod client_mcp;
 pub mod engine;
@@ -10,11 +12,14 @@ pub mod file_watch;
 pub mod fs;
 pub mod fuzzy;
 pub mod locations;
+pub mod machines;
 pub mod notify;
 pub mod persistent;
 pub mod plugins;
+pub mod pty_handoff;
 pub mod sessions;
 pub mod shells;
+pub mod spaces;
 pub mod stats;
 pub mod store;
 pub mod util;
@@ -72,13 +77,14 @@ pub async fn start(
     start_v1_import(&engine);
     start_models_refresh(&engine);
     start_project_sweep(&engine);
-    automations::start_blob_cleanup(&engine);
     // Durable video jobs: every server checks them, and the one holding the lease polls the running ones.
     if let Some(runner) = &engine.runner {
         runner.videos.run();
     }
     // Automations run from any server process (`service`, `serve` or `--standalone`); the table holds their state.
     automations::start(&engine);
+    // Likewise the one-time session search build, once a location has `sqlite_fts` on.
+    tokio::spawn(engine.app.search_build.clone().run());
     Ok((server, engine))
 }
 

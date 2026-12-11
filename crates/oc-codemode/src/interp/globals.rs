@@ -1,6 +1,7 @@
 //! The global table, error constructors and normalization, and `Function`/`Symbol`. Port of
 //! `interpreter/globals.ts` and `interpreter/errors.ts`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::coerce::{coerce_to_integer, coerce_to_string, to_primitive_string};
@@ -44,32 +45,55 @@ pub fn error_to_string(value: &Obj) -> String {
     super::coerce::error_text(&shown_name, &shown_message)
 }
 
+/// A failure as plain data (upstream `normalizeError`, psychoscript 0.6.0). Its message is what Node prints for an
+/// uncaught error: `name: message` and the program's stack where it was thrown, or for a value that is not an Error,
+/// `Uncaught <value>` and the stack of the throw. `location` is the stack's innermost frame.
 pub fn normalize_error(error: &Thrown) -> Diagnostic {
     match error {
-        Thrown::Pending(p) => {
-            let node = *p.node.borrow();
-            Diagnostic {
-                kind: p.kind,
-                message: format!("{}: {}{}", p.error_type.name(), p.message, format_location(node)),
-                location: node.map(source_location),
-                suggestions: p.suggestions.clone(),
-            }
+        // A session's host call cancelled when its cell ended reads as the host failure it is upstream.
+        Thrown::Pending(p) if p.unlocated && p.message == crate::session::CANCELLED_CALL => {
+            Diagnostic { kind: p.kind, message: p.message.clone(), location: None, suggestions: None }
         }
-        Thrown::ToolRuntime(e) => Diagnostic {
-            kind: e.kind,
-            message: e.message.clone(),
-            location: None,
-            suggestions: if e.suggestions.is_empty() { None } else { Some(e.suggestions.clone()) },
-        },
-        Thrown::ToolFailure(m) => Diagnostic::new(DiagnosticKind::ToolFailure, m.to_string()),
-        Thrown::Value(value) => {
+        Thrown::Pending(p) => traced(
+            p.kind,
+            format!("{}: {}", p.error_type.name(), p.message),
+            *p.node.borrow(),
+            p.trace.borrow().as_deref(),
+            p.suggestions.clone(),
+        ),
+        Thrown::ToolRuntime(e) => {
+            let header = if e.message.is_empty() { "Error".to_string() } else { format!("Error: {}", e.message) };
+            let suggestions = if e.suggestions.is_empty() { None } else { Some(e.suggestions.clone()) };
+            traced(e.kind, header, e.node.get(), e.trace.borrow().as_deref(), suggestions)
+        }
+        Thrown::Value(thrown) => {
+            let value = &thrown.value;
             if let Value::Object(o) = value
                 && let ObjKind::Error(host, _) = o.kind()
             {
                 let host = host.borrow().clone();
-                return match host {
-                    Some(h) => normalize_error(&Thrown::Pending(h)),
-                    None => Diagnostic::new(DiagnosticKind::ExecutionFailure, error_to_string(o)),
+                if let Some(h) = host {
+                    return normalize_error(&Thrown::Pending(h));
+                }
+                let text = match crate::object::peek(o, &PropKey::str("stack")) {
+                    Value::String(s) if !s.is_empty() => s.to_rust(),
+                    _ => error_to_string(o),
+                };
+                // A `stack` the program replaced with text naming no frame still says where the error was thrown.
+                return match stack_frame_location(&text) {
+                    None => traced(
+                        DiagnosticKind::ExecutionFailure,
+                        text,
+                        thrown.node.get(),
+                        thrown.trace.borrow().as_deref(),
+                        None,
+                    ),
+                    Some(location) => Diagnostic {
+                        kind: DiagnosticKind::ExecutionFailure,
+                        message: text,
+                        location,
+                        suggestions: None,
+                    },
                 };
             }
             let message = if contains_runtime_reference(value) {
@@ -78,19 +102,75 @@ pub fn normalize_error(error: &Thrown) -> Diagnostic {
             } else if let Value::String(s) = value {
                 s.to_rust()
             } else {
-                stdlib::console::format_value(value)
+                // A text past the string limit can't be shown; it is described instead.
+                stdlib::console::format_value(value).unwrap_or_else(|_| "a value too long to show".to_string())
             };
-            Diagnostic::new(DiagnosticKind::ExecutionFailure, format!("Uncaught: {message}"))
+            traced(
+                DiagnosticKind::ExecutionFailure,
+                format!("Uncaught {message}"),
+                thrown.node.get(),
+                thrown.trace.borrow().as_deref(),
+                None,
+            )
         }
-        Thrown::GeneratorReturn(_) => Diagnostic::new(DiagnosticKind::ExecutionFailure, "Uncaught: generator return"),
+        Thrown::GeneratorReturn(_) => Diagnostic::new(DiagnosticKind::ExecutionFailure, "Uncaught generator return"),
         Thrown::Interrupt => Diagnostic::new(DiagnosticKind::ExecutionFailure, "Execution was interrupted."),
         Thrown::ShortCircuit => Diagnostic::new(DiagnosticKind::ExecutionFailure, "Optional chain short-circuited."),
     }
 }
 
-pub fn create_aggregate_error_value(rt: &Rt, errors: Vec<Value>, message: &str, proto: Option<&Obj>) -> Obj {
+/// A diagnostic whose message is `header` and the failure's stack, located at the stack's innermost frame.
+fn traced(
+    kind: DiagnosticKind,
+    header: String,
+    node: Option<crate::ast::Loc>,
+    trace: Option<&str>,
+    suggestions: Option<Vec<String>>,
+) -> Diagnostic {
+    let stack = match (trace, node) {
+        (Some(trace), _) => trace.to_string(),
+        (None, Some(node)) => super::stack::frame_line(node, None),
+        (None, None) => String::new(),
+    };
+    Diagnostic {
+        kind,
+        message: header + &stack,
+        location: node.map(source_location),
+        suggestions: suggestions.filter(|s| !s.is_empty()),
+    }
+}
+
+fn program_frame(text: &str) -> Option<(&str, &str)> {
+    let text = text.strip_prefix("<program>:")?;
+    let text = text.strip_suffix(')').unwrap_or(text);
+    let (line, column) = text.split_once(':')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(line) && digits(column)).then_some((line, column))
+}
+
+/// The location in an Error's `stack` text: its first line naming a program frame, `    at name (<program>:L:C)` or
+/// `    at <program>:L:C` (`Some(None)` when that line names a line no source has); `None` when no line does.
+pub fn stack_frame_location(text: &str) -> Option<Option<Location>> {
+    // JavaScript's `m` flag: lines end at \n, \r, U+2028 and U+2029.
+    for line in text.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        let Some(rest) = line.strip_prefix("    at ") else { continue };
+        let found = program_frame(rest).or_else(|| rest.rmatch_indices(" (").find_map(|(at, _)| program_frame(&rest[at + 2..])));
+        let Some((line, column)) = found else { continue };
+        // Text the program wrote may name a line no source has.
+        let number = |s: &str| s.parse::<f64>().ok().filter(|n| *n >= 1.0 && *n <= 9007199254740991.0);
+        return Some(match (number(line), number(column)) {
+            (Some(l), Some(c)) if l <= u32::MAX as f64 && c <= u32::MAX as f64 => {
+                Some(Location { line: l as u32, column: c as u32 })
+            }
+            _ => None,
+        });
+    }
+    None
+}
+
+pub fn create_aggregate_error_value(rt: &Rt, errors: Vec<Value>, message: Option<&str>, proto: Option<&Obj>) -> Obj {
     let proto = proto.cloned().unwrap_or_else(|| rt.builtins.error(ErrorType::AggregateError).clone());
-    let value = create_error_value(&proto, Some(message));
+    let value = create_error_value(&proto, message);
     define(&value, "errors", Value::Object(Obj::array(&rt.builtins.array, errors)), HIDDEN);
     value
 }
@@ -99,9 +179,10 @@ fn construct_error(rt: &Rt, site: Site, error_type: ErrorType, args: Vec<Value>,
     let rt = rt.clone();
     NResult::future(async move {
         let created = if error_type == ErrorType::AggregateError {
+            // 2.4.5: without a message there is no own `message`, as with the other error constructors.
             let message = match arg(&args, 1) {
-                Value::Undefined => String::new(),
-                m => to_primitive_string(&rt, &m, site).await?.to_rust(),
+                Value::Undefined => None,
+                m => Some(to_primitive_string(&rt, &m, site).await?.to_rust()),
             };
             let cursor = iteration::iterate(&rt, &arg(&args, 0), None, site).await?;
             let Some(cursor) = cursor else {
@@ -115,7 +196,7 @@ fn construct_error(rt: &Rt, site: Site, error_type: ErrorType, args: Vec<Value>,
                 }
                 errors.push(step.value);
             }
-            let created = create_aggregate_error_value(&rt, errors, &message, Some(&proto));
+            let created = create_aggregate_error_value(&rt, errors, message.as_deref(), Some(&proto));
             if let ObjKind::Error(_, trace) = created.kind() {
                 *trace.borrow_mut() = Some(super::stack::trace());
             }
@@ -196,7 +277,7 @@ fn list_from_array_like(value: &Value) -> JsResult<Vec<Value>> {
         Value::Undefined | Value::Null => Ok(Vec::new()),
         Value::Object(o) if o.is_array() => Ok(o.array_values()),
         Value::Object(o) => {
-            let length = coerce_to_integer(&get_str(o, "length")?).max(0.0);
+            let length = coerce_to_integer(&get_str(o, "length")?)?.max(0.0);
             check_array_length(length)?;
             let mut out = Vec::new();
             for i in 0..length as usize {
@@ -208,6 +289,25 @@ fn list_from_array_like(value: &Value) -> JsResult<Vec<Value>> {
     }
 }
 
+/// What `Function.prototype.toString` gives for `f`: a program function's text as written (a class's whole
+/// definition, a method's from its key or `get`, `async` or `*`), and `function name() { [native code] }` for a
+/// built-in, host or bound function.
+pub(crate) fn function_source(rt: &Rt, f: &Obj) -> crate::value::JsStr {
+    if let Some(c) = f.closure() {
+        let loc = c.text.get().or_else(|| c.class.borrow().as_ref().map(|info| info.node.loc)).unwrap_or(c.func.loc);
+        let source = super::source_text(rt, c.env.borrow().as_ref());
+        let (start, end) = (loc.start as usize, (loc.end as usize).min(source.len()));
+        if start <= end {
+            return crate::value::JsStr::from_units(source[start..end].to_vec());
+        }
+    }
+    let name = match crate::object::get_own(f, &PropKey::str("name")) {
+        Ok(Value::String(s)) => s.to_rust(),
+        _ => String::new(),
+    };
+    crate::value::JsStr::from(format!("function {name}() {{ [native code] }}").as_str())
+}
+
 // Function.prototype.constructor exists so `fn.constructor === Function` holds; dynamic code is unsupported.
 fn function_global(rt: &Rt) -> Value {
     let b = &rt.builtins;
@@ -216,6 +316,14 @@ fn function_global(rt: &Rt) -> Value {
         &b.function,
         &b.function,
         vec![
+            // 2.4.5: a program function's source text, `function name() { [native code] }` for the others.
+            method("toString", 0, move |rt, _, this, _| {
+                let f = match target(&this, "toString") {
+                    Ok(f) => f,
+                    Err(e) => return NResult::err(e),
+                };
+                NResult::ok(Value::String(function_source(rt, &f)))
+            }),
             method("call", 1, move |rt, site, this, args| {
                 let f = match target(&this, "call") {
                     Ok(f) => f,
@@ -257,22 +365,11 @@ fn function_global(rt: &Rt) -> Value {
                     _ => 0.0,
                 };
                 let this_arg = arg(&args, 0);
-                let fv = Value::Object(f);
-                let bound_fn = native(
-                    &rt.builtins.function,
-                    &name,
-                    0,
-                    NativeFn {
-                        call: Rc::new(move |rt, site, _, rest| {
-                            let (rt, fv, this_arg) = (rt.clone(), fv.clone(), this_arg.clone());
-                            let mut all = bound.clone();
-                            all.extend(rest);
-                            NResult::future(async move { call_value(&rt, &fv, this_arg, all, site).await })
-                        }),
-                        construct: None,
-                        callback: true,
-                    },
-                );
+                let parts: super::BoundParts = Rc::new(RefCell::new((Value::Object(f), this_arg, bound)));
+                let bound_fn = native(&rt.builtins.function, &name, 0, super::bound_native(parts.clone()));
+                if rt.session.is_some() {
+                    rt.bound.borrow_mut().insert(bound_fn.addr(), parts);
+                }
                 define(&bound_fn, "length", Value::Number(length), crate::object::READONLY);
                 NResult::ok(Value::Object(bound_fn))
             }),
@@ -305,25 +402,53 @@ fn function_global(rt: &Rt) -> Value {
     ))
 }
 
+// psychoscript 0.3.0 (2.4.3): the four well-known symbols, and `Symbol.prototype` with `toString`, `valueOf`,
+// `description`, `[Symbol.toPrimitive]` and `[Symbol.toStringTag]`.
 fn symbol_global(rt: &Rt) -> Value {
-    let symbol = native(
-        &rt.builtins.function,
+    let b = &rt.builtins;
+    let symbol = constructor(
+        &b.function,
+        &b.symbol,
         "Symbol",
         0,
         NativeFn {
             call: Rc::new(|_, _, _, _| {
                 NResult::err(type_error(
-                    "Symbol is not callable; only Symbol.asyncIterator and Symbol.iterator are available.",
+                    "Symbol is not callable; only Symbol.asyncIterator, Symbol.iterator, Symbol.toPrimitive and Symbol.toStringTag are available.",
                 ))
             }),
             construct: None,
             callback: false,
         },
     );
-    constants(
-        &symbol,
-        vec![("asyncIterator", Value::Symbol(Sym::AsyncIterator)), ("iterator", Value::Symbol(Sym::Iterator))],
+    constants(&symbol, Sym::ALL.iter().map(|s| (s.property(), Value::Symbol(*s))).collect());
+    fn this_symbol(this: &Value, name: &str) -> JsResult<Sym> {
+        match this {
+            Value::Symbol(s) => Ok(*s),
+            _ => Err(type_error(format!("Symbol.prototype.{name} requires that 'this' be a Symbol."))),
+        }
+    }
+    methods(
+        &b.function,
+        &b.symbol,
+        vec![
+            method("toString", 0, |_, _, this, _| {
+                NResult::Ready(this_symbol(&this, "toString").map(|s| Value::str(s.description())))
+            }),
+            method("valueOf", 0, |_, _, this, _| NResult::Ready(this_symbol(&this, "valueOf").map(Value::Symbol))),
+        ],
     );
+    crate::object::define_accessor(
+        &b.symbol,
+        "description",
+        Some(Rc::new(|this: &Value| this_symbol(this, "description").map(|s| Value::str(s.label())))),
+        None,
+    );
+    let to_primitive = fn_(&b.function, "[Symbol.toPrimitive]", 1, |_, _, this, _| {
+        NResult::Ready(this_symbol(&this, "[Symbol.toPrimitive]").map(Value::Symbol))
+    });
+    define(&b.symbol, Sym::ToPrimitive, Value::Object(to_primitive), crate::object::READONLY);
+    define(&b.symbol, Sym::ToStringTag, Value::str("Symbol"), crate::object::READONLY);
     Value::Object(symbol)
 }
 
@@ -345,6 +470,7 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "Symbol",
     "Iterator",
     "Number",
+    "BigInt",
     "String",
     "Boolean",
     "parseInt",
@@ -360,6 +486,8 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "URL",
     "URLSearchParams",
     "Headers",
+    "ArrayBuffer",
+    "DataView",
     "Uint8Array",
     "Buffer",
     "TextEncoder",
@@ -394,7 +522,8 @@ fn search_global(rt: &Rt) -> Value {
                 NResult::future(async move { crate::tool_runtime::run_search(&rt, args, site).await })
             }),
             construct: None,
-            callback: false,
+            // A host function, which callback sites admit (2.4.3 shows it: `new Promise(search)`).
+            callback: true,
         },
     ))
 }
@@ -434,6 +563,7 @@ pub fn globals(rt: &Rt) -> Vec<(&'static str, Value)> {
             "Symbol" => symbol_global(rt),
             "Iterator" => stdlib::iterator::iterator_globals(rt),
             "Number" => stdlib::number::number_global(rt),
+            "BigInt" => stdlib::number::bigint_global(rt),
             "String" => stdlib::string::string_global(rt),
             "Boolean" => stdlib::number::boolean_global(rt),
             "parseInt" => stdlib::value::coercion(rt, "parseInt", 2),
@@ -449,6 +579,8 @@ pub fn globals(rt: &Rt) -> Vec<(&'static str, Value)> {
             "URL" => stdlib::url::url_global(rt),
             "URLSearchParams" => stdlib::url::url_search_params_global(rt),
             "Headers" => stdlib::headers::headers_global(rt),
+            "ArrayBuffer" => stdlib::typed_array::array_buffer_global(rt),
+            "DataView" => stdlib::typed_array::data_view_global(rt),
             "Uint8Array" => stdlib::bytes::uint8_array_global(rt),
             "Buffer" => stdlib::buffer::buffer_global(rt),
             "TextEncoder" => stdlib::bytes::text_encoder_global(rt),
@@ -464,8 +596,20 @@ pub fn globals(rt: &Rt) -> Vec<(&'static str, Value)> {
                 None => Value::Undefined,
             },
         };
+        // The intrinsics JS gives a `Symbol.toStringTag`, which psychoscript 0.3.0 reports without one (2.4.3).
+        let tag = match name {
+            "Math" => Some("Math"),
+            "JSON" => Some("JSON"),
+            "crypto" => Some("Crypto"),
+            _ => None,
+        };
+        if let (Some(tag), Value::Object(o)) = (tag, &value) {
+            rt.tags.borrow_mut().push((o.clone(), tag, true));
+        }
         out.push((name, value));
     }
+    let b = &rt.builtins;
+    rt.tags.borrow_mut().extend([(b.text_encoder.clone(), "TextEncoder", true), (b.text_decoder.clone(), "TextDecoder", true)]);
     out
 }
 

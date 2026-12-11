@@ -16,6 +16,7 @@ use crate::interp::function::{Method, NResult, NativeFn, arg, constructor, metho
 use crate::interp::globals::create_error_value;
 use crate::interp::{Rt, describe_value};
 use crate::number;
+use num_traits::ToPrimitive;
 use crate::object::{BytesData, HIDDEN, Obj, ObjKind, define, define_data, get_str, record, to_uint8};
 use crate::stdlib::bytes::encode_base64;
 use crate::value::{JsStr, Value};
@@ -58,7 +59,7 @@ fn fail(t: ErrorType, message: impl AsRef<str>, code: Option<&str>) -> Thrown {
     if let Some(code) = code {
         define_data(&value, "code", Value::str(code));
     }
-    Thrown::Value(Value::Object(value))
+    Thrown::value(Value::Object(value))
 }
 
 fn unknown_encoding(name: &str) -> Thrown {
@@ -238,6 +239,7 @@ enum Arg {
     Number(f64),
     String(JsStr),
     Symbol(String),
+    BigInt(Rc<num_bigint::BigInt>),
     Bytes(BytesData),
 }
 
@@ -249,8 +251,9 @@ fn argument(value: &Value) -> Arg {
         Value::Number(n) => Arg::Number(*n),
         Value::String(s) => Arg::String(s.clone()),
         Value::Symbol(s) => Arg::Symbol(s.description().to_string()),
+        Value::BigInt(n) => Arg::BigInt(n.clone()),
         Value::Object(o) if o.bytes().is_some() => Arg::Bytes(o.bytes().unwrap().clone()),
-        other => Arg::Number(coerce_to_number(other)),
+        other => Arg::Number(crate::interp::coerce::coerce_to_number_lossy(other)),
     }
 }
 
@@ -263,6 +266,9 @@ fn to_number(value: &Arg) -> JsResult<f64> {
         Arg::Number(n) => *n,
         Arg::String(s) => number::string_to_number(s.units()),
         Arg::Symbol(_) => return Err(type_error("Cannot convert a symbol to a number")),
+        Arg::BigInt(_) => {
+            return Err(fail(ErrorType::TypeError, "Conversion from 'BigInt' to 'number' is not allowed.", None));
+        }
         Arg::Bytes(b) => number::string_to_number(utf8_text(&b.to_vec()).units()),
     })
 }
@@ -279,6 +285,7 @@ fn specific_type(value: &Arg) -> String {
         Arg::Bool(b) => format!("type boolean ({b})"),
         Arg::Number(n) => format!("type number ({})", number::to_string(*n)),
         Arg::Symbol(d) => format!("type symbol ({d})"),
+        Arg::BigInt(n) => format!("type bigint ({n}n)"),
         Arg::Bytes(_) => "an instance of Buffer".into(),
         Arg::String(s) => {
             let mut text = s.to_rust();
@@ -290,12 +297,8 @@ fn specific_type(value: &Arg) -> String {
     }
 }
 
-/// Node's numbers in "Received ...": integers past 2^32 with `_` separators.
-fn received_number(n: f64) -> String {
-    let text = number_text(n);
-    if n.fract() != 0.0 || n.abs() <= 4_294_967_296.0 || !n.is_finite() {
-        return text;
-    }
+/// Node's `addNumericalSeparator`: digits grouped by three with `_`.
+fn numerical_separator(text: &str) -> String {
     let (sign, digits) = text.split_at(if text.starts_with('-') { 1 } else { 0 });
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -307,9 +310,29 @@ fn received_number(n: f64) -> String {
     format!("{sign}{out}")
 }
 
+/// Node's numbers in "Received ...": integers past 2^32 with `_` separators.
+fn received_number(n: f64) -> String {
+    let text = number_text(n);
+    if n.fract() != 0.0 || n.abs() <= 4_294_967_296.0 || !n.is_finite() {
+        return text;
+    }
+    numerical_separator(&text)
+}
+
+/// Node's BigInts in "Received ...": past 2^32 with `_` separators, and an `n`.
+fn received_bigint(n: &num_bigint::BigInt) -> String {
+    let text = n.to_string();
+    if *n.magnitude() > num_bigint::BigUint::from(1u64 << 32) {
+        format!("{}n", numerical_separator(&text))
+    } else {
+        format!("{text}n")
+    }
+}
+
 fn received(value: &Arg) -> String {
     match value {
         Arg::Number(n) => received_number(*n),
+        Arg::BigInt(n) => received_bigint(n),
         Arg::String(s) => format!("'{}'", s.to_rust()),
         other => specific_type(other).trim_start_matches("type ").to_string(),
     }
@@ -467,8 +490,8 @@ fn read_le(chunk: &[u8], signed: bool, float: bool) -> f64 {
 /// `readUIntLE`/`readUIntBE`/`readIntLE`/`readIntBE(offset, byteLength)`.
 fn read_variable(name: &str, bytes: &[u8], args: &[Arg]) -> JsResult<Value> {
     let (little, signed) = match name {
-        "readUIntLE" => (true, false),
-        "readUIntBE" => (false, false),
+        "readUIntLE" | "readUintLE" => (true, false),
+        "readUIntBE" | "readUintBE" => (false, false),
         "readIntLE" => (true, true),
         "readIntBE" => (false, true),
         _ => unreachable!("{name}"),
@@ -558,6 +581,58 @@ fn write_number(name: &str, buf: &BytesData, args: &[Arg]) -> JsResult<Value> {
     Ok(Value::Number((start + size) as f64))
 }
 
+/// `readBigInt64LE`/`readBigUInt64BE`/... (and the `Uint` spellings): 8 bytes at `offset` as a BigInt.
+fn read_bigint(name: &str, buf: &BytesData, args: &[Arg]) -> JsResult<Value> {
+    let bytes = view(buf);
+    let len = bytes.len();
+    let offset = offset_or_zero(args.first());
+    let n = number_arg(&offset, "offset")?;
+    let start = match (index(n, len), index(n + 7.0, len)) {
+        (Some(i), Some(_)) => i,
+        _ => return Err(bounds_error(&offset, len as f64 - 8.0, None)),
+    };
+    let mut chunk: [u8; 8] = bytes[start..start + 8].try_into().unwrap();
+    if name.ends_with("BE") {
+        chunk.reverse();
+    }
+    let value = if name.starts_with("readBigInt") {
+        num_bigint::BigInt::from(i64::from_le_bytes(chunk))
+    } else {
+        num_bigint::BigInt::from(u64::from_le_bytes(chunk))
+    };
+    Ok(Value::bigint(value))
+}
+
+/// `writeBigInt64LE`/`writeBigUInt64BE`/... (and the `Uint` spellings): a BigInt as 8 bytes at `offset`, as Bun checks
+/// them (the value's type, then its range, then the offset).
+fn write_bigint(name: &str, buf: &BytesData, args: &[Arg]) -> JsResult<Value> {
+    let signed = name.starts_with("writeBigInt");
+    let value = match arg_at(args, 0) {
+        Arg::BigInt(n) => n,
+        other => return Err(invalid_type("value", "of type bigint", &other)),
+    };
+    let bits = if signed {
+        let fits = value.to_i64();
+        if fits.is_none() {
+            return Err(out_of_range("value", ">= -(2n ** 63n) and < 2n ** 63n", &Arg::BigInt(value)));
+        }
+        fits.unwrap() as u64
+    } else {
+        match value.to_u64() {
+            Some(bits) => bits,
+            None => return Err(out_of_range("value", ">= 0n and < 2n ** 64n", &Arg::BigInt(value))),
+        }
+    };
+    let offset = offset_or_zero(args.get(1));
+    let start = check_bounds(&offset, buf.length, 7)?;
+    let mut bytes = bits.to_le_bytes();
+    if name.ends_with("BE") {
+        bytes.reverse();
+    }
+    write_bytes(buf, start, &bytes);
+    Ok(Value::Number((start + 8) as f64))
+}
+
 /// A number's low 64 bits as JS integer conversion gives them (NaN and infinities are 0).
 fn to_bits(v: f64) -> u64 {
     if !v.is_finite() {
@@ -573,8 +648,8 @@ fn to_bits(v: f64) -> u64 {
 /// `writeUIntLE`/`writeUIntBE`/`writeIntLE`/`writeIntBE(value, offset, byteLength)`.
 fn write_variable(name: &str, buf: &BytesData, args: &[Arg]) -> JsResult<Value> {
     let (little, signed) = match name {
-        "writeUIntLE" => (true, false),
-        "writeUIntBE" => (false, false),
+        "writeUIntLE" | "writeUintLE" => (true, false),
+        "writeUIntBE" | "writeUintBE" => (false, false),
         "writeIntLE" => (true, true),
         "writeIntBE" => (false, true),
         _ => unreachable!("{name}"),
@@ -1033,20 +1108,25 @@ fn host_method(name: &str, buf: &BytesData, args: &[Arg]) -> JsResult<Out> {
             swap(buf, name[4..].parse::<usize>().unwrap() / 8)?;
             return Ok(Out::This);
         }
+        n if n.starts_with("readBig") => read_bigint(n, buf, args)?,
+        n if n.starts_with("writeBig") => write_bigint(n, buf, args)?,
         n if n.starts_with("read") => read_number(n, buf, args)?,
         n => write_number(n, buf, args)?,
     }))
 }
 
-// Read and write methods that take only numbers, delegated to the host Buffer as is.
+// Read and write methods that take only numbers (or BigInts, for the 64-bit ones, 2.4.3), delegated to the host
+// Buffer as is.
 const NUMERIC: &[&str] = &[
     "readUInt8", "readUint8", "readInt8", "readUInt16LE", "readUint16LE", "readUInt16BE", "readUint16BE", "readInt16LE",
     "readInt16BE", "readUInt32LE", "readUint32LE", "readUInt32BE", "readUint32BE", "readInt32LE", "readInt32BE",
-    "readFloatLE", "readFloatBE", "readDoubleLE", "readDoubleBE", "readUIntLE", "readUIntBE", "readIntLE", "readIntBE",
+    "readFloatLE", "readFloatBE", "readDoubleLE", "readDoubleBE", "readUIntLE", "readUintLE", "readUIntBE", "readUintBE", "readIntLE", "readIntBE",
+    "readBigInt64LE", "readBigInt64BE", "readBigUInt64LE", "readBigUint64LE", "readBigUInt64BE", "readBigUint64BE",
     "writeUInt8", "writeUint8", "writeInt8", "writeUInt16LE", "writeUint16LE", "writeUInt16BE", "writeUint16BE",
     "writeInt16LE", "writeInt16BE", "writeUInt32LE", "writeUint32LE", "writeUInt32BE", "writeUint32BE", "writeInt32LE",
-    "writeInt32BE", "writeFloatLE", "writeFloatBE", "writeDoubleLE", "writeDoubleBE", "writeUIntLE", "writeUIntBE",
-    "writeIntLE", "writeIntBE", "swap16", "swap32", "swap64",
+    "writeInt32BE", "writeFloatLE", "writeFloatBE", "writeDoubleLE", "writeDoubleBE", "writeUIntLE", "writeUintLE", "writeUIntBE",
+    "writeUintBE", "writeIntLE", "writeIntBE", "writeBigInt64LE", "writeBigInt64BE", "writeBigUInt64LE",
+    "writeBigUint64LE", "writeBigUInt64BE", "writeBigUint64BE", "swap16", "swap32", "swap64",
 ];
 
 // --- The global ---
@@ -1065,27 +1145,21 @@ fn self_bytes(this: &Value, name: &str) -> JsResult<BytesData> {
     receiver(this, &format!("Buffer.prototype.{name}"), |o| o.bytes().is_some()).map(|o| o.bytes().unwrap().clone())
 }
 
-fn bytes_from(value: &Value, second: &Value, third: &Value) -> JsResult<Vec<u8>> {
+fn bytes_from(value: &Value, second: &Value, _third: &Value) -> JsResult<Vec<u8>> {
+    use crate::interp::limits::check_array_length;
     if let Value::String(s) = value {
         let enc = encoding(second)?.unwrap_or(Encoding::Utf8);
+        // 2.4.5: no longer than any built-in may be.
+        check_array_length(byte_length(s.units(), enc) as f64)?;
         return Ok(encode(s.units(), enc));
     }
     if let Value::Object(o) = value {
+        // 2.4.3: as in Node, the offset and length apply only to an ArrayBuffer, so bytes are copied whole.
         if let Some(b) = o.bytes() {
-            let bytes = b.to_vec();
-            let len = bytes.len() as f64;
-            let offset = if second.is_undefined() { 0.0 } else { num(second)? };
-            let end = if third.is_undefined() { None } else { Some(offset + num(third)?) };
-            // TypedArray.prototype.slice(offset, end).
-            let relative = |n: f64| {
-                let n = if n.is_nan() { 0.0 } else { n.trunc() };
-                if n < 0.0 { (len + n).max(0.0) } else { n.min(len) }
-            };
-            let start = relative(offset) as usize;
-            let stop = end.map(relative).unwrap_or(len) as usize;
-            return Ok(if start < stop { bytes[start..stop].to_vec() } else { Vec::new() });
+            return Ok(b.to_vec());
         }
         if let ObjKind::Array(_) = o.kind() {
+            check_array_length(o.array_len() as f64)?;
             return o.array_values().iter().map(|v| num(v).map(to_uint8)).collect();
         }
         let data = get_str(o, "data")?;
@@ -1093,11 +1167,12 @@ fn bytes_from(value: &Value, second: &Value, third: &Value) -> JsResult<Vec<u8>>
             && t.to_rust() == "Buffer"
             && d.is_array()
         {
+            check_array_length(d.array_len() as f64)?;
             return d.array_values().iter().map(|v| num(v).map(to_uint8)).collect();
         }
         if let Value::Number(length) = get_str(o, "length")? {
             let n = if length.is_finite() && length > 0.0 { length.trunc() as usize } else { 0 };
-            crate::interp::limits::check_array_length(n as f64)?;
+            check_array_length(n as f64)?;
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 out.push(to_uint8(num(&get_str(o, &i.to_string())?)?));
@@ -1115,11 +1190,59 @@ fn bytes_from(value: &Value, second: &Value, third: &Value) -> JsResult<Vec<u8>>
     ))
 }
 
+/// A Buffer made by `Buffer(...)`, `new Buffer(...)` or `Buffer.from(...)` with prototype `into` (2.4.5): over an
+/// ArrayBuffer, a view on its memory, as in Node; from anything else, a copy.
+fn make(into: Obj, args: &[Value]) -> JsResult<Value> {
+    let source = arg(args, 0);
+    let Value::Object(buffer) = &source else {
+        return bytes_from(&source, &arg(args, 1), &arg(args, 2)).map(|b| buffer_object(into, b));
+    };
+    let Some(memory) = buffer.array_buffer() else {
+        return bytes_from(&source, &arg(args, 1), &arg(args, 2)).map(|b| buffer_object(into, b));
+    };
+    let available = memory.borrow().len() as f64;
+    // `Math.trunc(Number(x)) || 0`: NaN and -0 are 0.
+    let integer = |value: &Value| -> JsResult<f64> {
+        let n = num(value)?.trunc();
+        Ok(if n.is_nan() || n == 0.0 { 0.0 } else { n })
+    };
+    let offset = if arg(args, 1).is_undefined() { 0.0 } else { integer(&arg(args, 1))? };
+    if offset < 0.0 || offset > available {
+        return Err(fail(ErrorType::RangeError, "\"offset\" is outside of buffer bounds", Some("ERR_BUFFER_OUT_OF_BOUNDS")));
+    }
+    let length = if arg(args, 2).is_undefined() { available - offset } else { integer(&arg(args, 2))? };
+    if length < 0.0 || offset + length > available {
+        return Err(fail(ErrorType::RangeError, "\"length\" is outside of buffer bounds", Some("ERR_BUFFER_OUT_OF_BOUNDS")));
+    }
+    let view = BytesData { node: true, ..BytesData::over(buffer, offset as usize, length as usize).expect("an ArrayBuffer") };
+    Ok(Value::Object(Obj::new(Some(into), ObjKind::Bytes(view))))
+}
+
+fn buffer_object(into: Obj, bytes: Vec<u8>) -> Value {
+    Value::Object(Obj::new(Some(into), ObjKind::Bytes(BytesData::node(bytes))))
+}
+
+/// `Buffer.copyBytesFrom(view, offset, length)`: Node's checks on the offset and length, then a copy of that part.
+fn copy_bytes_from(bytes: &[u8], offset: &Value, length: &Value) -> JsResult<Vec<u8>> {
+    let check = |value: &Value, name: &str| -> JsResult<Option<usize>> {
+        if value.is_undefined() {
+            return Ok(None);
+        }
+        integer_arg(&argument(value), name, 0.0, 9007199254740991.0).map(|n| Some(n as usize))
+    };
+    let start = check(offset, "offset")?.unwrap_or(0).min(bytes.len());
+    let end = match check(length, "length")? {
+        Some(n) => start.saturating_add(n).min(bytes.len()),
+        None => bytes.len(),
+    };
+    Ok(bytes[start..end].to_vec())
+}
+
 /// Upstream's `coerceToNumber`, which throws for a symbol (the host's `Number(symbol)`).
 fn num(value: &Value) -> JsResult<f64> {
     match value {
         Value::Symbol(_) => Err(type_error("Cannot convert a symbol to a number")),
-        other => Ok(coerce_to_number(other)),
+        other => coerce_to_number(other),
     }
 }
 
@@ -1134,14 +1257,14 @@ fn js_min(a: f64, b: f64) -> f64 {
 /// `size`: a non-negative integer length.
 fn size(value: &Value) -> JsResult<usize> {
     let length = num(value)?;
-    if !(length.is_finite() && length.fract() == 0.0) || length < 0.0 {
+    // 2.4.5: like any built-in, a Buffer may not be longer than MAX_ARRAY_LENGTH.
+    if !(length.is_finite() && length.fract() == 0.0) || length < 0.0 || length > crate::interp::limits::MAX_ARRAY_LENGTH as f64 {
         return Err(fail(
             ErrorType::RangeError,
             format!("The argument 'size' is invalid. Received {}", coerce_to_string(value).to_rust()),
             Some("ERR_OUT_OF_RANGE"),
         ));
     }
-    crate::interp::limits::check_array_length(length)?;
     Ok(length as usize)
 }
 
@@ -1162,26 +1285,40 @@ pub fn buffer_global(rt: &Rt) -> Value {
         "Buffer",
         2,
         NativeFn {
-            call: Rc::new(|rt, _, _, args| {
-                result(bytes_from(&arg(&args, 0), &arg(&args, 1), &arg(&args, 2)).map(|b| buffer_value(rt, b)))
-            }),
+            call: Rc::new(|rt, _, _, args| NResult::from(make(rt.builtins.buffer.clone(), &args))),
             construct: Some(Rc::new(move |_, _, args, new_target| {
-                let into = prototype_from(&new_target, &construct_proto);
-                result(bytes_from(&arg(&args, 0), &arg(&args, 1), &arg(&args, 2)).map(|b| {
-                    Value::Object(Obj::new(Some(into), ObjKind::Bytes(BytesData::node(b))))
-                }))
+                NResult::from(make(prototype_from(&new_target, &construct_proto), &args))
             })),
             callback: true,
         },
     );
-    define(&ctor, "BYTES_PER_ELEMENT", Value::Number(1.0), crate::object::FROZEN);
+    // 2.4.3: Buffer's statics inherit Uint8Array's (`fromHex`, `fromBase64`, `BYTES_PER_ELEMENT`).
+    if let Ok(Value::Object(uint8_array)) = get_str(&rt.builtins.uint8_array, "constructor") {
+        ctor.set_proto(Some(uint8_array));
+    }
     methods(
         &fp,
         &ctor,
         vec![
-            method("from", 3, |rt, _, _, args| {
-                result(bytes_from(&arg(&args, 0), &arg(&args, 1), &arg(&args, 2)).map(|b| buffer_value(rt, b)))
+            method("of", 0, |rt, _, _, args| {
+                let bytes: JsResult<Vec<u8>> = args.iter().map(|v| coerce_to_number(v).map(to_uint8)).collect();
+                NResult::from(bytes.map(|bytes| buffer_value(rt, bytes)))
             }),
+            method("copyBytesFrom", 3, |rt, _, _, args| {
+                let view = arg(&args, 0);
+                let bytes = match &view {
+                    Value::Object(o) if o.bytes().is_some() => o.bytes().unwrap().to_vec(),
+                    other => {
+                        return NResult::err(fail(
+                            ErrorType::TypeError,
+                            format!("The \"view\" argument must be an instance of TypedArray. Received {}", describe_value(other)),
+                            Some("ERR_INVALID_ARG_TYPE"),
+                        ));
+                    }
+                };
+                result(copy_bytes_from(&bytes, &arg(&args, 1), &arg(&args, 2)).map(|b| buffer_value(rt, b)))
+            }),
+            method("from", 3, |rt, _, _, args| NResult::from(make(rt.builtins.buffer.clone(), &args))),
             method("alloc", 3, |rt, _, _, args| {
                 let made = (|| -> JsResult<Value> {
                     let bytes = BytesData::node(vec![0; size(&arg(&args, 0))?]);
@@ -1211,12 +1348,14 @@ pub fn buffer_global(rt: &Rt) -> Value {
             }),
             method("byteLength", 2, |_, _, _, args| {
                 if let Value::Object(o) = arg(&args, 0)
-                    && let Some(b) = o.bytes()
+                    && let Some(b) = o.binary_bytes()
                 {
-                    return NResult::ok(Value::Number(b.length as f64));
+                    return NResult::ok(Value::Number(b.len() as f64));
                 }
                 let text = coerce_to_string(&arg(&args, 0));
-                result(encoding(&arg(&args, 1)).map(|enc| byte_length(text.units(), enc.unwrap_or(Encoding::Utf8)) as f64))
+                // 2.4.3: an unknown or empty encoding counts as UTF-8, as Node and Bun count it.
+                let enc = if is_encoding(&arg(&args, 1)) { encoding(&arg(&args, 1)).ok().flatten() } else { None };
+                NResult::ok(Value::Number(byte_length(text.units(), enc.unwrap_or(Encoding::Utf8)) as f64))
             }),
             method("concat", 2, |rt, _, _, args| {
                 let made = (|| -> JsResult<Value> {
@@ -1230,6 +1369,7 @@ pub fn buffer_global(rt: &Rt) -> Value {
                             )));
                         }
                     };
+                    crate::interp::limits::check_array_length(items.len() as f64)?;
                     let mut parts = Vec::with_capacity(items.len());
                     for item in &items {
                         match item {
@@ -1246,6 +1386,8 @@ pub fn buffer_global(rt: &Rt) -> Value {
                         Value::Undefined => parts.iter().map(Vec::len).sum(),
                         n => size(&n)?,
                     };
+                    // The same Buffer listed many times would otherwise join into one far past the limit.
+                    crate::interp::limits::check_array_length(total as f64)?;
                     let mut joined: Vec<u8> = parts.concat();
                     joined.resize(total, 0);
                     Ok(buffer_value(rt, joined))
@@ -1287,12 +1429,7 @@ pub fn buffer_global(rt: &Rt) -> Value {
                 };
                 let start = clamp(&arg(&args, 0), 0.0)? as usize;
                 let end = clamp(&arg(&args, 1), length)? as usize;
-                let sub = BytesData {
-                    buffer: bytes.buffer.clone(),
-                    offset: bytes.offset + start,
-                    length: end.saturating_sub(start),
-                    node: true,
-                };
+                let sub = BytesData { node: true, ..bytes.view(bytes.offset + start, end.saturating_sub(start)) };
                 Ok(Value::Object(Obj::new(Some(rt.builtins.buffer.clone()), ObjKind::Bytes(sub))))
             });
             NResult::from(made)

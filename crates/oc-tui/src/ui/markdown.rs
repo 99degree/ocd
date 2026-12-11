@@ -1,18 +1,22 @@
 //! Markdown → styled lines: OpenTUI 0.9.4's `<markdown>` (`renderables/Markdown.ts` over the native engine) as
-//! opencode's `TextPart` and `ReasoningBody` use it (`tableOptions: { style: "grid", cellPaddingX: 1 }`).
+//! opencode's `TextPart` and `ReasoningBody` use it (`tableOptions: { style: "grid", cellPaddingX: 1, borderColor:
+//! theme.border.base }`).
 //!
 //! Top-level blocks are separated by one blank row. A paragraph or heading keeps its line breaks and wraps by word; a
 //! setext heading keeps its underline row. A block quote is a `│` bar (the `default` style's color) with its blocks a
 //! row apart, its text in `markup.quote`. A list's items are a marker column (`-`, or numbers aligned on their right,
 //! then a task box) and a content column; a loose list puts a row between items and between an item's blocks. A
-//! table fills the width (`widthMode: "full"`, proportional fitting), with `#888888` borders, a header in the heading
+//! table fills the width (`widthMode: "full"`, proportional fitting), with `border.base` borders, a header in the heading
 //! style and each column aligned as its delimiter row says. A rule is `─` in the Markdown color. Code blocks wrap by
 //! word and never show their fences.
 //!
 //! `conceal` hides the syntax markers (`session.markdown = "rendered"`); without it each leaf shows its source.
 
 use super::highlight::{highlight, token_style};
+use super::markdown_blocks::{self, fence_filetype};
+pub use super::markdown_blocks::Blocks;
 use super::mdoc::{self, Align, Block, Item, Row, Scope, Span};
+use super::find::FindPaint;
 use super::text::{Click, SLine, Seg, Wrap, wrap};
 use crate::mini::cell::{Color as CellColor, StyledChunk};
 use crate::mini::text::{WrapMode, layout};
@@ -33,6 +37,8 @@ pub struct MdOpts<'a> {
     pub streaming: bool,
     /// Show session IDs as links (`useSessionLinks`).
     pub links: Option<&'a SessionLinks<'a>>,
+    /// The plugin renderers: math and diagrams (`renderBlock`, the math extension).
+    pub blocks: Blocks,
 }
 
 /// `useSessionLinks` (`ui/session-link.ts`): session IDs in prose show as links titled after their
@@ -65,14 +71,13 @@ impl<'a> SessionLinks<'a> {
     }
 }
 
-/// The table border color when the syntax has no `conceal` group (`resolveTableRenderableOptions`).
-const TABLE_BORDER: Rgba = Rgba::rgb(0x88, 0x88, 0x88);
-
 type Rows = Vec<Vec<Seg>>;
 
 struct Lay<'a> {
     o: &'a MdOpts<'a>,
     table: TableOpts,
+    /// Find in session: paints the part's matches into what it shows (`useFindHighlight`).
+    find: Option<&'a FindPaint<'a>>,
 }
 
 /// The table options (`MarkdownTableOptions`): `full` fills the width (`widthMode: "full"`, else `"content"`), `pad`
@@ -149,6 +154,16 @@ impl<'a> Lay<'a> {
         let mut out = Vec::new();
         for s in spans {
             let style = self.scope(base, &s.scope);
+            // Inline math draws through the inline renderer while markers are concealed; TeX that does not render,
+            // and all math with markers shown, keeps its source and delimiters.
+            let rendered;
+            let s = match &s.math {
+                Some(tex) if self.o.conceal => {
+                    rendered = Span { text: oc_latex::inline_latex_text(tex).unwrap_or_else(|| s.text.clone()), math: None, ..s.clone() };
+                    &rendered
+                }
+                _ => s,
+            };
             match self.o.links.filter(|_| prose) {
                 Some(links) => self.link_ids(&mut out, s, style, links),
                 None => out.push(Seg::new(s.text.clone(), style)),
@@ -207,9 +222,9 @@ impl<'a> Lay<'a> {
     fn block(&self, b: &Block, width: usize, base: Base) -> Rows {
         let width = width.max(1);
         match b {
-            Block::Paragraph(spans) | Block::Heading { spans, .. } => word(&self.segs(spans, base, true), width),
-            Block::Html(text) => word(&[Seg::new(text.clone(), base.style)], width),
-            Block::Code { lang, text } => self.code(lang, text, width),
+            Block::Paragraph(spans) | Block::Heading { spans, .. } => word(&self.found(self.segs(spans, base, true)), width),
+            Block::Html(text) => word(&self.found(vec![Seg::new(text.clone(), base.style)]), width),
+            Block::Code { lang, text, closed } => self.code_block(lang, text, *closed, width),
             Block::Rule => vec![vec![Seg::new("─".repeat(width), Style::default().fg(self.o.fg.tui()))]],
             Block::Table { aligns, rows } => self.table(aligns, rows, width),
             Block::Quote(children) => {
@@ -232,6 +247,16 @@ impl<'a> Lay<'a> {
         }
     }
 
+    /// A code block, or what a plugin draws for it (`renderBlock`).
+    fn code_block(&self, lang: &str, text: &str, closed: bool, width: usize) -> Rows {
+        let drawn = match fence_filetype(lang) {
+            Some("latex" | "math") if self.o.blocks.latex => markdown_blocks::latex(text, closed, self.o.streaming, width, self.o.theme),
+            Some("mermaid") if self.o.blocks.mermaid => markdown_blocks::mermaid(text, closed, self.o.streaming, width, self.o.blocks.screen as usize, self.o.theme),
+            _ => None,
+        };
+        drawn.unwrap_or_else(|| self.code(lang, text, width))
+    }
+
     /// A code block (`CodeRenderable`, word wrap): highlighted, its plain text in the Markdown color.
     fn code(&self, lang: &str, text: &str, width: usize) -> Rows {
         let plain = Style::default().fg(self.o.fg.tui());
@@ -246,9 +271,17 @@ impl<'a> Lay<'a> {
         };
         let mut out = Vec::new();
         for l in lines {
-            out.extend(word(&l, width));
+            out.extend(word(&self.found(l), width));
         }
         out
+    }
+
+    /// A piece of shown text with its Find matches painted.
+    fn found(&self, segs: Vec<Seg>) -> Vec<Seg> {
+        match self.find {
+            Some(f) => f.paint(&segs),
+            None => segs,
+        }
     }
 
     /// `updateList`: markers are `-` or numbers aligned on their right, then the task box; a loose list puts a row
@@ -326,7 +359,7 @@ impl<'a> Lay<'a> {
                                 s.style = st;
                             }
                         }
-                        if segs.is_empty() { vec![Seg::new(" ", base.style)] } else { segs }
+                        if segs.is_empty() { vec![Seg::new(" ", base.style)] } else { self.found(segs) }
                     })
                     .collect()
             })
@@ -353,7 +386,8 @@ impl<'a> Lay<'a> {
         } else {
             allocate_proportional(&intrinsic, max_content, 1 + pad)
         };
-        let border = Style::default().fg(TABLE_BORDER.tui());
+        // `tableOptions.borderColor` (2.4.3): the theme's `border.base`.
+        let border = Style::default().fg(self.o.theme.border.tui());
         let rule = |l: &str, m: &str, r: &str| -> Vec<Seg> {
             let mut s = l.to_string();
             for (i, w) in widths.iter().enumerate() {
@@ -516,13 +550,23 @@ pub fn render(text: &str, width: usize, o: &MdOpts) -> Vec<SLine> {
 /// Markdown shown as its source in a code view (`<code filetype="markdown" conceal={false}>`, reasoning in source
 /// mode): the text as written, highlighted, its plain text in `o.fg`, wrapped by word.
 pub fn source(text: &str, width: usize, o: &MdOpts) -> Vec<SLine> {
-    Lay { o, table: TableOpts { full: true, pad: 1 } }.code("markdown", text, width.max(1)).into_iter().map(SLine::new).collect()
+    Lay { o, table: TableOpts { full: true, pad: 1 }, find: None }.code("markdown", text, width.max(1)).into_iter().map(SLine::new).collect()
 }
 
 /// [`render`] with other table options.
 pub fn render_with(text: &str, width: usize, o: &MdOpts, table: TableOpts) -> Vec<SLine> {
-    let doc = mdoc::parse(text, o.conceal, o.streaming);
-    let lay = Lay { o, table };
+    lay_out(text, width, o, table, None)
+}
+
+/// [`render`] painting the part's Find matches (`useFindHighlight`): paragraphs, headings, table cells and code
+/// lines, counted in the order they show; drawn math and diagrams have none.
+pub fn render_found(text: &str, width: usize, o: &MdOpts, find: &FindPaint) -> Vec<SLine> {
+    lay_out(text, width, o, TableOpts { full: true, pad: 1 }, Some(find))
+}
+
+fn lay_out(text: &str, width: usize, o: &MdOpts, table: TableOpts, find: Option<&FindPaint>) -> Vec<SLine> {
+    let doc = mdoc::parse_with(text, o.conceal, o.streaming, o.blocks.math);
+    let lay = Lay { o, table, find };
     lay.blocks(&doc, width.max(1), lay.root(), 1).into_iter().map(SLine::new).collect()
 }
 

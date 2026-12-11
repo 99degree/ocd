@@ -43,6 +43,15 @@ pub struct App {
     pub project_activity: crate::project::Activity,
     /// MCP connections shared across this process's Locations (`McpPool`, servers with `pool: true`).
     pub mcp_pool: oc_mcp::McpPool,
+    /// `ServerHandoff`: raised while this server hands its Code Mode scripts to the next one (2.4.5); only
+    /// `full_codemode` reads it.
+    pub server_handoff: Arc<crate::handoff::ServerHandoff>,
+    /// `SessionSearchBuild`: the session search build, which a location with `sqlite_fts` on lets go.
+    pub search_build: Arc<crate::session_search::build::SearchBuild>,
+    /// The `home_memory` maintenance tick.
+    pub home_memory: crate::home_memory::HomeMemory,
+    /// The machines this server works on (2.4.5 `Machines.Service`, behind the `machines` flag), made on first use.
+    machines: OnceLock<Arc<oc_machine::Machines>>,
 }
 
 /// Moves a session to an absolute directory; the error is the move's failure message.
@@ -121,10 +130,14 @@ impl PermissionContext for PermCtx {
             if plugins.builtin_enabled(&key, crate::browser::PLUGIN_ID) {
                 plugins.browsers.evaluate(&mut out);
             }
-            // opencode.config.policy registers its hook last (a `post` plugin): policies deny last.
-            crate::policy::evaluate(&plugins.policies_at(&key), &mut out);
             out
         })
+    }
+
+    fn policies(&self, session_id: &str) -> Vec<oc_config::policy::Statement> {
+        // `ManagedPolicy.statements(config.entries())`: the location's config, whichever plugins run.
+        let key = self.plugins.session_key(session_id);
+        key.and_then(|key| self.plugins.entries(&key)).map(|entries| crate::policy::statements(&entries)).unwrap_or_default()
     }
 
     fn publish(&self, kind: &str, data: Value) {
@@ -138,9 +151,24 @@ impl PermissionContext for PermCtx {
             }
         }
     }
+
+    fn publish_at(&self, kind: &str, data: Value, location: Option<oc_schema::types::LocationRef>) {
+        self.bus.publish(kind, data, location);
+    }
 }
 
 impl App {
+    /// The machines service: known names read from the `machine` table on first use, and the home key under the
+    /// state directory, made only when a link or an invite first needs it.
+    pub fn machines(&self) -> Arc<oc_machine::Machines> {
+        self.machines
+            .get_or_init(|| {
+                let identity = Arc::new(oc_machine::identity::Identity::new(&self.global.state));
+                oc_machine::Machines::new(self.db.clone(), identity).expect("the machine table is readable")
+            })
+            .clone()
+    }
+
     pub fn new(global: Global, db: Database, version: impl Into<String>) -> Arc<App> {
         let version = version.into();
         let bus = Bus::new(db.clone());
@@ -157,6 +185,14 @@ impl App {
                 Some(crate::browser::configured_rules(rules, session.permissions.as_deref().unwrap_or(&[])))
             }));
         }
+        {
+            // `Flag.enabled("browser_stream_tunnel")` at the attachment's location: off in a release build unless named.
+            let weak = Arc::downgrade(&plugins);
+            plugins.browsers.set_stream_flag(Arc::new(move |key: &str| {
+                let entries = weak.upgrade().and_then(|plugins| plugins.entries(key)).unwrap_or_default();
+                oc_config::flag::enabled(&entries, "browser_stream_tunnel")
+            }));
+        }
         let permissions = Arc::new(Permissions::new(Arc::new(PermCtx {
             db: db.clone(),
             bus: bus.clone(),
@@ -167,14 +203,19 @@ impl App {
         let updates = bus.clone();
         let sessions = db.clone();
         jobs.on_updated(Arc::new(move |listed, located| {
-            // Published where the change happened: the job's session's location, or none for a global request.
-            let location = located
+            // Published where the change happened: the job's session's location, or none for a global request. A
+            // subagent's job runs in the global context (`SubagentJob.start`), so 2.4.3 publishes its updates with
+            // no location.
+            let location = (located && listed.kind() != "subagent")
                 .then(|| sessions.session_get(listed.session_id()).ok().flatten())
                 .flatten()
                 .map(|s| oc_schema::types::LocationRef { directory: s.location.directory, workspace_id: s.location.workspace_id });
             updates.publish("experimental.job.updated", serde_json::json!({ "info": listed.to_value() }), location);
         }));
+        let search_build = crate::session_search::build::SearchBuild::new(db.clone());
         Arc::new(App {
+            search_build,
+            home_memory: Default::default(),
             plugins,
             global,
             sessions: Sessions::new(bus.clone(), version.clone()),
@@ -193,10 +234,43 @@ impl App {
             session_mover: OnceLock::new(),
             project_activity: Default::default(),
             mcp_pool: oc_mcp::McpPool::new(),
+            server_handoff: Arc::default(),
+            machines: OnceLock::new(),
         })
     }
 
     pub fn coordinator(&self) -> &Coordinator {
         self.coordinator.get().expect("coordinator installed")
+    }
+
+    /// `SessionExecution.stop` (2.4.5, #63416, #68079): stops a running execution as `reason`, retiring the session's
+    /// restart wakes with it; notices admitted afterwards get fresh ones. False when nothing runs or the execution is
+    /// already being stopped.
+    pub async fn stop_execution(&self, session_id: &str, reason: crate::coordinator::Reason) -> bool {
+        let Some(c) = self.coordinator.get() else { return false };
+        if !c.is_active(session_id) || c.interruption(session_id).is_some() {
+            return false;
+        }
+        if let Err(error) = self.db.with(|conn| crate::inbox::retire_wakes(conn, session_id, None)) {
+            tracing::error!(sessionID = session_id, %error, "failed to retire session wakes");
+        }
+        c.interrupt(session_id, Some(reason), false).await
+    }
+
+    /// `InteractionSettlement.settle` (2.4.5, #68080): cancels the session's pending forms and rejects its pending
+    /// permission requests, as a location's close does, when the session is deleted or moves away from `location`.
+    pub fn settle_interactions(&self, session_id: &str, location: Option<oc_schema::types::LocationRef>) {
+        self.forms.cancel_where(|s| s == session_id);
+        self.permissions.reject_session(session_id, location);
+    }
+
+    /// After `session.moved`: the source location settles what the session left behind there, unless the move
+    /// stayed in that location (`LocationLifecycle`'s `session.moved` subscriber).
+    pub fn settle_moved(&self, session_id: &str, from: &oc_schema::types::LocationRef, to: &oc_schema::types::LocationRef) {
+        let same = crate::location::canonical_directory(&from.directory) == crate::location::canonical_directory(&to.directory)
+            && from.workspace_id == to.workspace_id;
+        if !same {
+            self.settle_interactions(session_id, Some(from.clone()));
+        }
     }
 }

@@ -2,7 +2,7 @@
 // VM and `codemode/fetch.ts`) against a local server, and writes each program's `execute` output for
 // tests/fetch_stream.rs, which serves the same routes. The server's origin is written as `http://BASE`.
 //
-//   bun run fetch-cases.ts <opencode> crates/oc-codemode/tests/fixtures/fetch-2.3.1.json
+//   bun run fetch-cases.ts <opencode> crates/oc-codemode/tests/fixtures/fetch-2.4.5.json
 //
 // Every route also has to be served the same way by tests/fetch_stream.rs: keep them in sync.
 const [root, file] = process.argv.slice(2)
@@ -77,6 +77,9 @@ const server = Bun.serve({
         return text(Uint8Array.of(0xef, 0xbb, 0xbf, 0x68, 0x69, 0xff))
       case "/bad-json":
         return text("not json")
+      case "/echo":
+        // What was sent: the method, the content type and the body.
+        return req.text().then((body) => text(`${req.method} ${req.headers.get("content-type") ?? ""} ${body}`))
       default:
         return text("unknown route", { status: 500 })
     }
@@ -85,9 +88,11 @@ const server = Bun.serve({
 const base = `http://127.0.0.1:${server.port}`
 
 const allowAll = permissionService({ assert: () => Effect.void, assertNotDenied: () => Effect.void })
+// 2.4.5's signature: the inventory, the mode (a release build runs plain Code Mode), the tool runner, permissions.
 const codeMode = CodeModeTool.create(
   { tools: new Map() },
-  (_: unknown, tool: any, input: unknown, context: any) => execute(tool, input, context),
+  CodeModeTool.plain,
+  (_: string, tool: any, input: unknown, context: any) => execute(tool, input, context),
   allowAll,
 )
 const context = {
@@ -164,6 +169,63 @@ const programs: Array<string> = [
   `${fetchAt("/text")} console.log(await res.text())`,
   `${fetchAt("/text")} console.log(res.status); return null`,
   `${fetchAt("/missing")} console.log(res.status); return res.status`,
+  // 2.4.3 (psychoscript 0.3.0): `type`, `clone()`, the reader's `closed`, and what the runtime refuses.
+  `${fetchAt("/json")} return [res.type, typeof res.clone, res.clone.length, res.blob.name, Object.keys(res).slice(-3)]`,
+  `${fetchAt("/redirect")} return [res.type, res.redirected, res.clone().redirected, res.clone().type]`,
+  `${fetchAt("/json")} const c = res.clone(); return [c.status, c.ok, c.url === BASE + "/json", c.headers.get("content-type"), c.bodyUsed, Object.keys(c), c === res, await c.json(), await res.text(), c.bodyUsed, res.bodyUsed]`,
+  `${fetchAt("/chunks")} const c = res.clone(); const [a, b] = await Promise.all([res.text(), c.text()]); return [a, b]`,
+  `${fetchAt("/chunks")} const c = res.clone(); const r = c.body.getReader(); const first = await r.read(); return [new TextDecoder().decode(first.value), await res.text(), await c.text().catch((e) => [e.name, e.message])]`,
+  `${fetchAt("/json")} const c = res.clone().clone(); return [await c.text(), await res.json()]`,
+  `${fetchAt("/json")} await res.text(); try { res.clone(); return "cloned" } catch (e) { return [e.name, e.message] }`,
+  `${fetchAt("/json")} res.body.getReader(); try { res.clone(); return "cloned" } catch (e) { return [e.name, e.message] }`,
+  `${fetchAt("/nocontent")} const c = res.clone(); return [c.status, c.body, await c.text(), await res.text()]`,
+  `${fetchAt("/missing")} const c = res.clone(); return [c.status, c.statusText, await c.text()]`,
+  `${fetchAt("/json")} return [await res.blob().catch((e) => [e.name, e.message]), await res.formData().catch((e) => [e.name, e.message]), res.bodyUsed, await res.text()]`,
+  `${fetchAt("/json")} const p = res.blob(); return [p instanceof Promise, await p.catch(() => "rejected")]`,
+  `${fetchAt("/json")} try { res.body.tee(); return "teed" } catch (e) { return [e.name, e.message, res.body.locked] }`,
+  `${fetchAt("/json")} try { res.body.pipeThrough({}); return "piped" } catch (e) { return [e.name, e.message] }`,
+  `${fetchAt("/json")} const p = res.body.pipeTo({}); return [p instanceof Promise, await p.catch((e) => [e.name, e.message]), res.body.locked, await res.text()]`,
+  `${fetchAt("/json")} return [typeof res.body.tee, res.body.tee.name, res.body.pipeTo.name, res.body.pipeThrough.name]`,
+  `${fetchAt("/chunks")} const r = res.body.getReader(); const closed = r.closed; const out = []; for (;;) { const { value, done } = await r.read(); if (done) break; out.push(value.length) } return [out, await closed, r.closed === closed, closed instanceof Promise]`,
+  `${fetchAt("/json")} const r = res.body.getReader(); await r.cancel(); return [await r.closed, typeof r.closed]`,
+  `${fetchAt("/json")} const r = res.body.getReader(); const c = r.closed; r.releaseLock(); return [await c.catch((e) => [e.name, e.message]), res.body.locked]`,
+  `${fetchAt("/json")} const r = res.body.getReader(); r.releaseLock(); return await r.closed.catch((e) => [e.name, e.message])`,
+  `${fetchAt("/json")} const r = res.body.getReader(); return [Object.keys(r), "closed" in r, Object.getOwnPropertyNames(r)]`,
+  `${fetchAt("/json")} for await (const c of res.body) { try { res.body.getReader() } catch (e) { return [e.name, e.message] } } return "none"`,
+  `${fetchAt("/open")} const r = res.body.getReader(); await r.read(); const c = r.closed; await r.cancel(); return await c`,
+  // 2.4.3 (#65917): a body that is an object other than a Uint8Array or URLSearchParams is refused before the URL is
+  // looked at; anything else is sent.
+  ...[
+    `"text"`,
+    `42`,
+    `true`,
+    `null`,
+    `undefined`,
+    `new Uint8Array([104, 105])`,
+    `Buffer.from("hi")`,
+    `new URLSearchParams({ a: "1", b: "x y" })`,
+    `{ a: 1 }`,
+    `[1, 2]`,
+    `{}`,
+    `new Date(0)`,
+    `new Map([["a", 1]])`,
+    `new Set([1])`,
+    `new URL("http://example.com/x")`,
+    `new Headers({ a: "1" })`,
+    `/re/g`,
+    `new Error("boom")`,
+    `(await fetch(BASE + "/text"))`,
+    `(await fetch(BASE + "/text")).body`,
+    `new TextEncoder().encode("hi").buffer`,
+    `Promise.resolve("promised")`,
+    `() => 1`,
+  ].map(
+    (body) =>
+      `try { const res = await fetch(BASE + "/echo", { method: "POST", body: ${body} }); return await res.text() } catch (e) { return [e.name, e.message] }`,
+  ),
+  `try { await fetch("file:///etc/hosts", { method: "POST", body: { a: 1 } }); return "sent" } catch (e) { return [e.name, e.message] }`,
+  `try { await fetch("opencode:///api/session", { method: "POST", body: { a: 1 } }); return "sent" } catch (e) { return [e.name, e.message] }`,
+  `try { await fetch(BASE + "/echo", [{ body: { a: 1 } }]); return "sent" } catch (e) { return [e.name, e.message] }`,
 ]
 
 const cases = []

@@ -7,6 +7,10 @@
 //! Shell commands that survived the restart in the process daemon are taken back: a running shell job is watched
 //! again (`ShellTool.reattach`), and a foreground shell call the previous server left unsettled is settled as moved
 //! to the background (`settleBackgroundedCalls`). A shell job whose command is gone is reported cancelled.
+//!
+//! Code Mode (2.4.5): no restart resumes a script here, since ocd keeps no interpreter snapshots. A script job, or with
+//! `full_codemode` a running execute call with a saved run, is reported interrupted, its saved run discarded and its
+//! running call failed with "Interrupted by server restart."; the commands such a call started are stopped.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -16,6 +20,7 @@ use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 
 use oc_schema::event::SessionEvent;
+use oc_schema::message::{AssistantContent, ToolState};
 use oc_schema::types::SessionError;
 use oc_tools::host::{JobRecovery, JobStatus};
 
@@ -27,6 +32,41 @@ pub const DEFAULT_MAX_ATTEMPTS: i64 = 10;
 pub const RESTART_TEXT: &str =
     "The server restarted while you were working. Continue from where you left off without repeating completed work.";
 const RESUME_EXHAUSTED: &str = "Execution was interrupted repeatedly and will not be resumed automatically.";
+
+const CODEMODE_INTERRUPTED: &str = "Interrupted by server restart.";
+
+/// An execute call (`codeModeCall`): running with the run it saved, or completed with the job it moved to.
+struct CodeModeCall {
+    message_id: String,
+    call_id: String,
+    executed: bool,
+    running: bool,
+    run_id: String,
+}
+
+fn code_mode_call(message_id: &str, part: &AssistantContent) -> Option<CodeModeCall> {
+    let AssistantContent::Tool { id, name, executed, state, .. } = part else { return None };
+    if name != oc_codemode::execute_tool::NAME {
+        return None;
+    }
+    let (running, run_id) = match state {
+        ToolState::Running { data, .. } => (true, data.as_ref()?.get("runID")?.as_str()?),
+        ToolState::Completed { metadata, .. } => (false, metadata.as_ref()?.get("jobID")?.as_str()?),
+        _ => return None,
+    };
+    Some(CodeModeCall {
+        message_id: message_id.to_string(),
+        call_id: id.clone(),
+        executed: executed == &Some(true),
+        running,
+        run_id: run_id.to_string(),
+    })
+}
+
+/// The execute calls in `messages`, in order.
+fn code_mode_calls<'a>(messages: impl IntoIterator<Item = &'a oc_schema::message::Assistant>) -> Vec<CodeModeCall> {
+    messages.into_iter().flat_map(|a| a.content.iter().filter_map(|part| code_mode_call(&a.id, part))).collect()
+}
 
 /// A persisted `job.background/*` record.
 struct Background {
@@ -75,7 +115,7 @@ impl Engine {
             self.app.bus.commit_with(
                 vec![SessionEvent::ExecutionFailed { session_id: session.clone(), error: SessionError::new("aborted", RESUME_EXHAUSTED) }
                     .into()],
-                |c, _, _| Ok(crate::session::Sessions::release(c, &session)?),
+                |c, _, seq| Ok(crate::session::Sessions::release_through(c, &session, Some(seq))?),
             )?;
             return Ok(false);
         }
@@ -333,18 +373,184 @@ impl Engine {
         self.app.jobs.complete_background(&bg.notification_id);
     }
 
-    /// `recoverToolJob` for a Code Mode script (`CodeModeJob.notice`): one still running was interrupted by the
-    /// restart; a settled one replays its result.
-    async fn recover_codemode(&self, bg: &Background) {
-        let JobRecovery::Codemode { session_id, .. } = &bg.recovery else { return };
+    /// `recoverCodeModeJob` (2.4.5): no boot resumes a script here, so its saved run is discarded through the execute
+    /// call's cancel and the job reported (`CodeModeJob.notice`): one still running as interrupted by the restart, a
+    /// settled one with its result. Once the notice is in, a call still running is failed, so a second crash cannot
+    /// report it again. Returns the call it settled.
+    async fn recover_codemode(&self, bg: &Background) -> Option<String> {
+        let JobRecovery::Codemode { session_id, .. } = &bg.recovery else { return None };
+        let found = match self.app.sessions.get(session_id) {
+            Ok(_) => self.code_mode_call_for_run(session_id, &bg.id),
+            Err(_) => None,
+        };
+        // A run left in this process can't be; the snapshot goes when its header names this run and session.
+        crate::codemode_runs::cancel(&self.app.global.cache, &bg.id, session_id);
         let (description, text, metadata) = crate::codemode_job::notice(&bg.id, bg.status, bg.output.as_deref(), bg.error.as_deref());
         // Restart notices must not revive idle owners of background tools.
-        let _ = self
+        let admitted = self
             .app
             .sessions
             .synthetic(session_id, Some(bg.notification_id.clone()), text, Some(description), Some(metadata), None)
             .await;
+        match admitted {
+            // A deleted owner is owed nothing: the row is acknowledged.
+            Ok(_) | Err(Admission::NotFound(_)) => {}
+            // Another item owns the ID, or the admission failed: the row stays for the next boot.
+            Err(error) => {
+                tracing::warn!(notificationID = %bg.notification_id, sessionID = %session_id, error = %error, "failed to admit a recovered Code Mode notice");
+                return None;
+            }
+        }
         self.app.jobs.complete_background(&bg.notification_id);
+        let call = found?;
+        if call.running {
+            self.fail_code_mode_call(session_id, &call);
+        }
+        Some(call.call_id)
+    }
+
+    /// `codeModeCallForRun`: the execute call of a run, by the run its running part saved or the job its completed
+    /// part moved to, including one a compaction has hidden.
+    fn code_mode_call_for_run(&self, session_id: &str, run_id: &str) -> Option<CodeModeCall> {
+        let messages = self.app.db.session_messages(session_id).ok()?;
+        let assistants = messages.iter().filter_map(|(_, m)| match m {
+            oc_schema::Message::Assistant(a) => Some(a.as_ref()),
+            _ => None,
+        });
+        code_mode_calls(assistants).into_iter().find(|call| call.run_id == run_id)
+    }
+
+    /// `failCodeModeCall`: settles a running execute part whose run no boot will wait on again.
+    fn fail_code_mode_call(&self, session_id: &str, call: &CodeModeCall) {
+        let failed = self.app.bus.commit_one(SessionEvent::ToolFailed {
+            session_id: session_id.into(),
+            assistant_message_id: call.message_id.clone(),
+            id: call.call_id.clone(),
+            error: SessionError::new("aborted", CODEMODE_INTERRUPTED),
+            content: None,
+            metadata: None,
+            executed: call.executed,
+            native: None,
+        });
+        if let Err(error) = failed {
+            tracing::warn!(sessionID = session_id, callID = %call.call_id, error = %error, "failed to settle an interrupted Code Mode call");
+        }
+    }
+
+    /// Whether `full_codemode` is on at a session's location.
+    async fn full_codemode_for(&self, session_id: &str) -> bool {
+        let Ok(session) = self.app.sessions.get(session_id) else { return false };
+        if session.location.workspace_id.is_some() {
+            return false;
+        }
+        match self.location(&session.location.directory).await {
+            Ok(location) => crate::runner::full_codemode(&location.entries),
+            Err(_) => false,
+        }
+    }
+
+    /// `recoverCodeModeCalls` (2.4.5): a running execute call whose run has no job row (a foreground script, or one a
+    /// handoff settled before its row was written) still names its run. No boot resumes it here: the run is
+    /// discarded, and with `full_codemode` on the session is told and the call failed. With the flag off it is
+    /// discarded silently, as a restart did before. Returns the calls it settled.
+    async fn recover_code_mode_calls(&self, session_id: &str, notices: &Notices, pending: &HashSet<String>) -> anyhow::Result<Vec<String>> {
+        if self.app.sessions.get(session_id).is_err() {
+            return Ok(Vec::new());
+        }
+        let messages = self.app.db.session_messages(session_id)?;
+        let incomplete = messages.iter().filter_map(|(_, m)| match m {
+            oc_schema::Message::Assistant(a) if a.time.completed.is_none() => Some(a.as_ref()),
+            _ => None,
+        });
+        // A turn can run several execute calls at once; each running call is a script to report.
+        let mut calls: indexmap::IndexMap<String, CodeModeCall> = indexmap::IndexMap::new();
+        for call in code_mode_calls(incomplete).into_iter().filter(|c| c.running && !pending.contains(&c.run_id)) {
+            calls.insert(call.run_id.clone(), call);
+        }
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let full = self.full_codemode_for(session_id).await;
+        let mut settled = Vec::new();
+        for call in calls.into_values() {
+            if self.app.jobs.get(&call.run_id).is_some_and(|j| j.status == JobStatus::Running) {
+                continue;
+            }
+            crate::codemode_runs::cancel(&self.app.global.cache, &call.run_id, session_id);
+            if !full {
+                continue;
+            }
+            // The notice ID is the run's own, so a later boot that still sees the part cannot admit a second one.
+            let (description, text, metadata) = crate::codemode_job::notice(&call.run_id, JobStatus::Running, None, None);
+            let notice = SubagentNotice {
+                id: Some(crate::codemode_job::notice_id(&call.run_id)),
+                session_id: session_id.to_string(),
+                text,
+                description,
+                metadata,
+            };
+            let delivered = match notices.synthetic(&self.app, notice).await {
+                Ok(()) | Err(Admission::NotFound(_)) | Err(Admission::PromptConflict(_)) => true,
+                Err(error) => {
+                    tracing::warn!(sessionID = session_id, runID = %call.run_id, error = %error, "failed to deliver a Code Mode interruption notice");
+                    false
+                }
+            };
+            // A failed notice leaves the running part for the next boot to retry.
+            if delivered {
+                self.fail_code_mode_call(session_id, &call);
+                settled.push(call.call_id);
+            }
+        }
+        Ok(settled)
+    }
+
+    /// `settleCodeModeShells` (2.4.5, `full_codemode` only): running commands a Code Mode script started record the
+    /// execute call as `metadata.callID`. When that call will not resume (its part is no longer running, or this boot
+    /// settled it), nobody waits on the command: it is stopped. A plain shell call records its own ID, which no
+    /// execute part has, so it is left to shell recovery.
+    async fn settle_code_mode_shells(&self, session_id: &str, settled: &HashSet<String>) -> anyhow::Result<()> {
+        if !self.full_codemode_for(session_id).await || self.shell_of(session_id).await.is_none() {
+            return Ok(());
+        }
+        let running: Vec<(String, String)> = self
+            .shell
+            .list()
+            .into_iter()
+            .filter(|info| info.metadata.get("sessionID").and_then(Value::as_str) == Some(session_id))
+            .filter_map(|info| Some((info.id.clone(), info.metadata.get("callID")?.as_str()?.to_string())))
+            .collect();
+        if running.is_empty() {
+            return Ok(());
+        }
+        let messages = self.app.db.session_messages(session_id)?;
+        let calls: std::collections::HashMap<String, bool> = messages
+            .iter()
+            .filter_map(|(_, m)| match m {
+                oc_schema::Message::Assistant(a) => Some(a),
+                _ => None,
+            })
+            .flat_map(|a| {
+                a.content.iter().filter_map(|part| match part {
+                    AssistantContent::Tool { id, name, state, .. } if name == oc_codemode::execute_tool::NAME => {
+                        Some((id.clone(), matches!(state, ToolState::Running { .. })))
+                    }
+                    _ => None,
+                })
+            })
+            .collect();
+        for (shell_id, call_id) in running {
+            match calls.get(&call_id) {
+                // No execute part: a plain shell call, or one whose part is gone.
+                None => continue,
+                // A running part may still be waited on, unless this boot settled it.
+                Some(true) if !settled.contains(&call_id) => continue,
+                Some(_) => {
+                    let _ = self.shell.stop(&shell_id, oc_schema::message::ShellStatus::Killed);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `deliverSubagentSafe`: replay a formatted report. A deleted parent acknowledges the row; a conflicting
@@ -353,7 +559,7 @@ impl Engine {
         let JobRecovery::Subagent { parent_session_id, child_session_id, .. } = recovery else { return };
         let Some(notice) = subagent_notice(status, output, error, Some(bg_nid.to_string()), recovery) else { return };
         match notices.synthetic(&self.app, notice).await {
-            Ok(()) => self.app.jobs.complete_background(bg_nid),
+            Ok(()) => self.app.jobs.complete_background_waking(bg_nid, Some(parent_session_id)),
             Err(Admission::NotFound(_)) => self.app.jobs.complete_background(bg_nid),
             Err(Admission::PromptConflict(_)) => tracing::warn!(
                 notificationID = bg_nid,
@@ -413,7 +619,49 @@ impl Engine {
     pub async fn resume_suspended(self: &Arc<Self>) -> anyhow::Result<usize> {
         let coordinator = self.app.coordinator();
         let active: HashSet<String> = coordinator.active().into_iter().collect();
-        let pending: Vec<Background> = self.app.jobs.pending_background().iter().filter_map(background).collect();
+        let all_pending: Vec<Background> = self.app.jobs.pending_background().iter().filter_map(background).collect();
+        // Dead Code Mode workers (closed, or unclosed with no script left to drive them) and their descendants: their
+        // jobs are dropped, the commands they left running stopped, their claims released, and orphaned workers
+        // marked closed (2.4.5). No script survives a restart here, so an agent() child is dead like a worker.
+        let mut dead = DeadWorkers::default();
+        let mut pending = Vec::new();
+        let mut dead_pending = Vec::new();
+        for bg in all_pending {
+            let (owner, child) = match &bg.recovery {
+                JobRecovery::Subagent { parent_session_id, child_session_id, .. } => (parent_session_id.clone(), Some(child_session_id.clone())),
+                other => (recovery_session(other).unwrap_or_default(), None),
+            };
+            let is_dead = dead.check(&self.app, &active, &owner) || child.is_some_and(|c| dead.check(&self.app, &active, &c));
+            if is_dead { dead_pending.push(bg) } else { pending.push(bg) }
+        }
+        // Suspended sessions in a dead worker's tree: their unsettled calls are settled below like any other, but
+        // they are never resumed.
+        let mut dead_sessions = HashSet::new();
+        for id in self.list_suspended()? {
+            if !active.contains(&id) && dead.check(&self.app, &active, &id) {
+                dead_sessions.insert(id);
+            }
+        }
+        for bg in &dead_pending {
+            match &bg.recovery {
+                JobRecovery::Shell { shell_id, .. } if bg.status == JobStatus::Running => {
+                    let _ = self.shell.stop(shell_id, oc_schema::message::ShellStatus::Killed);
+                }
+                JobRecovery::Subagent { child_session_id, .. } if !active.contains(child_session_id) => {
+                    self.app.db.with(|c| crate::session::Sessions::release(c, child_session_id))?;
+                }
+                _ => {}
+            }
+            self.app.jobs.complete_background(&bg.notification_id);
+        }
+        for session in std::mem::take(&mut dead.orphaned) {
+            let mut metadata = session.metadata.clone().unwrap_or_default();
+            metadata.insert(
+                crate::codemode_agents::METADATA_KEY.into(),
+                json!({ "childID": session.id, "structured": false, "closed": true }),
+            );
+            let _ = self.app.sessions.set_metadata(&session.id, metadata);
+        }
         let children: HashSet<String> = pending
             .iter()
             .filter_map(|b| match &b.recovery {
@@ -433,8 +681,16 @@ impl Engine {
         // Early notices wait for recovery's accounting, including sessions that exhaust their budget.
         let suspended: HashSet<String> =
             self.list_suspended()?.into_iter().chain(children.iter().cloned()).filter(|s| !active.contains(s)).collect();
-        let notices = Notices { suspended: Mutex::new(suspended), wakes: Mutex::new(Vec::new()) };
-        let result = self.sweep(&pending, &children, &notices).await;
+        // Parents whose delivered reports were acknowledged before a restart let them run (#63416).
+        let marked: Vec<String> = self
+            .app
+            .db
+            .with(crate::inbox::marked_wakes)?
+            .into_iter()
+            .filter(|id| !suspended.contains(id))
+            .collect();
+        let notices = Notices { suspended: Mutex::new(suspended), wakes: Mutex::new(marked) };
+        let result = self.sweep(&pending, &children, &dead_sessions, &notices).await;
         // Deferred wakes go out even when the sweep failed part way.
         let wakes = std::mem::take(&mut *notices.wakes.lock());
         for id in wakes {
@@ -443,28 +699,58 @@ impl Engine {
         result
     }
 
-    async fn sweep(self: &Arc<Self>, pending: &[Background], children: &HashSet<String>, notices: &Notices) -> anyhow::Result<usize> {
+    async fn sweep(
+        self: &Arc<Self>,
+        pending: &[Background],
+        children: &HashSet<String>,
+        dead: &HashSet<String>,
+        notices: &Notices,
+    ) -> anyhow::Result<usize> {
         let coordinator = self.app.coordinator();
         let recoverable = |bg: &Background| !self.app.jobs.get(&bg.id).is_some_and(|j| j.status == JobStatus::Running);
         // Shell and tool outcomes first, then calls a killed server left unsettled, and only then recovered children,
         // whose first resume would otherwise fail their own unsettled shell calls.
         let mut reattached = HashSet::new();
+        // Execute calls this boot settled, and the sessions of script jobs that did not resume, whose Code Mode
+        // commands are then stopped.
+        let mut settled_calls: HashSet<String> = HashSet::new();
+        let mut codemode_sessions: Vec<String> = Vec::new();
         for bg in pending.iter().filter(|b| !matches!(b.recovery, JobRecovery::Subagent { .. })) {
             if !recoverable(bg) {
                 continue;
             }
-            match bg.recovery {
+            match &bg.recovery {
                 JobRecovery::Shell { .. } => self.recover_shell_job(bg, notices, &mut reattached).await,
                 JobRecovery::Image { .. } => self.recover_image(bg).await,
                 JobRecovery::Video { .. } => self.recover_video(bg).await,
-                JobRecovery::Codemode { .. } => self.recover_codemode(bg).await,
+                JobRecovery::Codemode { session_id, .. } => {
+                    settled_calls.extend(self.recover_codemode(bg).await);
+                    if !codemode_sessions.contains(session_id) {
+                        codemode_sessions.push(session_id.clone());
+                    }
+                }
                 JobRecovery::Subagent { .. } => {}
             }
         }
         let suspended: Vec<String> = notices.suspended.lock().iter().cloned().collect();
-        for session in suspended {
-            if let Err(error) = self.settle_backgrounded_calls(&session, notices, &reattached).await {
+        // A foreground execute leaves no job row, so its running call is recovered from the run it saved.
+        let pending_ids: HashSet<String> = pending.iter().map(|b| b.id.clone()).collect();
+        for session in &suspended {
+            match self.recover_code_mode_calls(session, notices, &pending_ids).await {
+                Ok(calls) => settled_calls.extend(calls),
+                Err(error) => tracing::warn!(sessionID = %session, error = %error, "failed to recover Code Mode calls"),
+            }
+        }
+        for session in &suspended {
+            if let Err(error) = self.settle_backgrounded_calls(session, notices, &reattached).await {
                 tracing::warn!(sessionID = %session, error = %error, "failed to settle backgrounded shell calls");
+            }
+        }
+        // The Code Mode shell sweep sees each call's final status; a session that is not suspended can still own
+        // the commands of a script job that ended.
+        for session in suspended.iter().chain(codemode_sessions.iter().filter(|s| !suspended.contains(s))) {
+            if let Err(error) = self.settle_code_mode_shells(session, &settled_calls).await {
+                tracing::warn!(sessionID = %session, error = %error, "failed to settle orphaned Code Mode shells");
             }
         }
         let mut resumable = Vec::new();
@@ -481,6 +767,19 @@ impl Engine {
             if resumed.contains(&id) || children.contains(&id) {
                 continue;
             }
+            // A Code Mode child is never resumed here: nobody awaits a worker or an agent() child after a restart, nor
+            // anything under a dead one.
+            let marked = || {
+                self.app.sessions.get(&id).is_ok_and(|session| {
+                    crate::codemode_agents::session_marker(&session.id, session.metadata.as_ref()).is_some()
+                        && !crate::codemode_agents::is_open_worker(&session.id)
+                })
+            };
+            if dead.contains(&id) || marked() {
+                notices.suspended.lock().remove(&id);
+                self.app.db.with(|c| crate::session::Sessions::release(c, &id))?;
+                continue;
+            }
             if self.prepare_resume(&id).await? {
                 direct.push(id);
             }
@@ -489,13 +788,14 @@ impl Engine {
         for id in direct {
             notices.suspended.lock().remove(&id);
             let c = coordinator.clone();
+            // It continues the turn the restart interrupted: queued prompts wait for that turn to end (#67880).
             tokio::spawn(async move {
-                c.run(&id).await;
+                c.run_continued(&id).await;
             });
         }
         // Start children only now: their reports wake parents, whose restart budget must already be charged.
         for bg in resumable {
-            crate::job::start_subagent(&self.app, bg.recovery.clone(), Some(bg.notification_id.clone()));
+            crate::job::start_subagent(&self.app, bg.recovery.clone(), Some(bg.notification_id.clone()), true);
             if let JobRecovery::Subagent { child_session_id, .. } = &bg.recovery {
                 notices.suspended.lock().remove(child_session_id);
             }
@@ -523,6 +823,57 @@ impl Engine {
         })?;
         Ok(())
     }
+}
+
+/// `isDeadWorkerTree`: whether a session is, or sits under, a closed Code Mode worker or one no live script drives.
+/// Unclosed ones found that way are collected to be marked closed.
+#[derive(Default)]
+struct DeadWorkers {
+    cache: std::collections::HashMap<String, bool>,
+    orphaned: Vec<oc_schema::types::SessionInfo>,
+}
+
+impl DeadWorkers {
+    fn check(&mut self, app: &crate::app::App, active: &HashSet<String>, id: &str) -> bool {
+        let mut path = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = Some(id.to_string());
+        let mut dead = false;
+        while let Some(id) = current.take() {
+            if let Some(cached) = self.cache.get(&id) {
+                dead = *cached;
+                break;
+            }
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            path.push(id.clone());
+            let Ok(Some(session)) = app.db.session_get(&id) else { break };
+            if let Some(marker) = crate::codemode_agents::session_marker(&session.id, session.metadata.as_ref()) {
+                if marker.closed == Some(true) {
+                    dead = true;
+                    break;
+                }
+                if !active.contains(&session.id) && !crate::codemode_agents::is_open_worker(&session.id) {
+                    if !self.orphaned.iter().any(|s| s.id == session.id) {
+                        self.orphaned.push(session);
+                    }
+                    dead = true;
+                    break;
+                }
+            }
+            current = session.parent_id;
+        }
+        for id in path {
+            self.cache.insert(id, dead);
+        }
+        dead
+    }
+}
+
+/// The session a non-subagent job belongs to.
+fn recovery_session(recovery: &JobRecovery) -> Option<String> {
+    serde_json::to_value(recovery).ok()?.get("sessionID")?.as_str().map(String::from)
 }
 
 /// Restart notices admitted without waking; a wake is held until every suspended session counted its restart

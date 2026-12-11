@@ -53,6 +53,7 @@ pub async fn dispatch(global: &Global, inv: &Invocation) -> anyhow::Result<i32> 
         "machine add" => machine::add(global, input).await,
         "machine list" => machine::list(global, input).await,
         "machine remove" => machine::remove(global, input).await,
+        "machine update" => machine::update(global, input).await,
         "stats" => stats::run(global, input).await,
         "acp" => crate::acp::run(global, input).await,
         "upgrade" => upgrade::upgrade(global, input).await,
@@ -309,8 +310,8 @@ async fn debug_heap_dump(global: &Global, input: &Input) -> anyhow::Result<i32> 
             connection::resolve(global, args).await?.endpoint
         }
         None => {
-            let options = ServiceConfig::new(global).options(false);
-            service::discover(&options.file, None).await.ok_or_else(|| {
+            let file = ServiceConfig::new(global).registration_file_migrated();
+            service::discover(&file, None).await.ok_or_else(|| {
                 anyhow::anyhow!("No background server is running. Pass --server <url> to capture a server started another way.")
             })?
         }
@@ -597,15 +598,42 @@ async fn api(global: &Global, input: &Input) -> anyhow::Result<i32> {
     let list: Vec<(String, String)> = headers.into_values().collect();
     let response = client.raw(&method, &path, &list, body).await?;
     let status = response.status();
-    let output = response.text().await.unwrap_or_default();
-    if !output.is_empty() {
-        write_stdout(&format!("{output}{}", if output.ends_with(EOL) { "" } else { EOL }));
-    }
+    write_body(response.bytes_stream(), &mut std::io::stdout()).await;
     if !status.is_success() {
         write_stderr(&format!("HTTP {} {}{EOL}", status.as_u16(), status.canonical_reason().unwrap_or("")));
         return Ok(1);
     }
     Ok(0)
+}
+
+/// `writeBody` (2.4.5, #67856): each chunk is written as it arrives, so a streaming response such as `/api/event`
+/// shows up before it ends. A stream like that never ends on its own, so reading stops once the output closes
+/// (`| head -1`). A newline follows unless the last byte written was one.
+pub async fn write_body<S, B, E, W>(body: S, output: &mut W)
+where
+    S: futures::Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+    W: std::io::Write,
+{
+    use futures::StreamExt;
+    let mut body = std::pin::pin!(body);
+    let mut last = None;
+    while let Some(chunk) = body.next().await {
+        // A body cut off midway ends the output as `response.text()`'s rejection did not reach stdout either.
+        let Ok(chunk) = chunk else { break };
+        let chunk = chunk.as_ref();
+        if chunk.is_empty() {
+            continue;
+        }
+        if output.write_all(chunk).and_then(|()| output.flush()).is_err() {
+            // The output closed: stop reading (dropping the body cancels it) and write nothing more.
+            return;
+        }
+        last = chunk.last().copied();
+    }
+    if last.is_some_and(|b| b != b'\n') {
+        let _ = output.write_all(EOL.as_bytes()).and_then(|()| output.flush());
+    }
 }
 
 /// `uqr.renderUnicodeCompact(data, {border: 2})`: two modules per character (`▀ ▄ █`).
@@ -615,7 +643,7 @@ pub fn qr_compact(data: &str) -> String {
 
 async fn pair(global: &Global, input: &Input) -> anyhow::Result<i32> {
     let config = ServiceConfig::new(global);
-    let info = config.read();
+    let info = config.read()?;
     if info.disabled == Some(true) {
         anyhow::bail!("Pairing requires the background service; run `ocd service unset disabled` first");
     }
@@ -625,14 +653,19 @@ async fn pair(global: &Global, input: &Input) -> anyhow::Result<i32> {
         anyhow::bail!("--remote cannot be combined with --url");
     }
     if remote && info.remote.is_none() {
+        assert_remote_allowed(&config, None).await?;
         if let Consent::Refused(code) = remote_consent(&config, &info, input.flag("yes"), &TerminalPrompt)? {
             return Ok(code);
         }
         // Changing the setting restarts the service, and the ensure below starts it again with the tunnel.
         set_remote(&config, true).await?;
     }
-    let endpoint = service::ensure(&config.options(false), None).await?;
+    let endpoint = service::ensure(&config.options(false)?, None).await?;
     let client = Client::new(&endpoint);
+    // Before waiting for the tunnel URL, so a deny policy fails at once instead of timing out.
+    if remote {
+        assert_remote_allowed(&config, Some(&client)).await?;
+    }
     let urls: Vec<String> = if remote {
         vec![remote_url(&client, &config).await?]
     } else {
@@ -762,15 +795,58 @@ pub fn remote_consent(
         }
     }
     // `acceptRemote`
-    let mut next = config.read();
+    let mut next = config.read()?;
     next.remote_accepted = Some(true);
     config.write(&next)?;
     Ok(Consent::Accepted)
 }
 
+/// `assertRemoteAllowed` (2.4.6, #68919): a read-only policy check against a service that is already running (it
+/// never starts one or issues a pairing code), so a deny policy fails before the consent prompt, the tunnel, the
+/// restart or saving `remote`. With no running service there is nothing to ask, and the service refuses later.
+async fn assert_remote_allowed(config: &ServiceConfig, client: Option<&Client>) -> anyhow::Result<()> {
+    let discovered;
+    let client = match client {
+        Some(client) => client,
+        None => match service::discover(&config.registration_file_migrated(), None).await {
+            Some(endpoint) => {
+                discovered = Client::new(&endpoint);
+                &discovered
+            }
+            None => return Ok(()),
+        },
+    };
+    let directory = config.global.config.display().to_string();
+    let entries = client.call("config.get", Req::new().location(&directory)).await?;
+    if remote_policy_denies(&entries) {
+        anyhow::bail!("Blocked by configuration policy: remote access is turned off");
+    }
+    Ok(())
+}
+
+/// The policy `assertRemoteAllowed` goes by: over the document entries in reverse, the last
+/// `experimental.server.pair` statement whose resource is all stars (with at most one `?`).
+fn remote_policy_denies(entries: &Value) -> bool {
+    static STAR: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^\**[*?]\**$").expect("regex"));
+    // `toReversed().flatMap(...).findLast(...)`: the documents in their own order, each one's statements from last
+    // to first.
+    entries
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e.get("type").and_then(Value::as_str) == Some("document"))
+        .flat_map(|e| e.pointer("/info/policies").and_then(Value::as_array).into_iter().flatten().rev())
+        .find(|p| {
+            p.get("action").and_then(Value::as_str) == Some("experimental.server.pair")
+                && p.get("resource").and_then(Value::as_str).is_some_and(|r| STAR.is_match(r))
+        })
+        .is_some_and(|p| p.get("effect").and_then(Value::as_str) == Some("deny"))
+}
+
 /// The remote URL among the server's URLs: the one on `<route>.<tunnel hostname>`.
 async fn find_remote_url(client: &Client, config: &ServiceConfig) -> Option<String> {
-    let route = config.read().remote.map(|r| r.route)?;
+    let route = config.read().ok()?.remote.map(|r| r.route)?;
     let hostname = crate::remote_tunnel::hostname(&route).ok().flatten()?;
     let info = client.call("server.info", Req::new()).await.ok()?;
     info.get("urls")?.as_array()?.iter().filter_map(Value::as_str).find_map(|candidate| {
@@ -803,15 +879,17 @@ async fn remote_url(client: &Client, config: &ServiceConfig) -> anyhow::Result<S
 /// cannot be created leaves remote access off instead of a service that keeps retrying), then restarts the service
 /// with a route; turning it off forgets the route.
 async fn set_remote(config: &ServiceConfig, enabled: bool) -> anyhow::Result<()> {
+    // Read the config before creating a tunnel, so an invalid one fails first (2.4.3).
+    let stop = config.options(false)?;
     if enabled {
         crate::remote_tunnel::ensure().await?;
     }
-    stop_service(config).await?;
+    service::stop(&stop.file, Pty::Clear).await?;
     if enabled {
         config.remote()?;
         return Ok(());
     }
-    let mut info = config.read();
+    let mut info = config.read()?;
     disable_remote(&mut info);
     config.write(&info)?;
     Ok(())
@@ -829,27 +907,29 @@ fn host_display(u: &url::Url, h: &str) -> String {
 // service
 
 async fn service_start(global: &Global) -> anyhow::Result<i32> {
-    let endpoint = service::ensure(&ServiceConfig::new(global).options(false), None).await?;
+    let endpoint = service::ensure(&ServiceConfig::new(global).options(false)?, None).await?;
     write_stdout(&format!("{}{EOL}", endpoint.url));
     Ok(0)
 }
 
 async fn service_status(global: &Global) -> anyhow::Result<i32> {
-    let options = ServiceConfig::new(global).options(false);
-    let found = service::discover(&options.file, None).await;
+    // Only the registration file: status works whatever the service config holds.
+    let file = ServiceConfig::new(global).registration_file_migrated();
+    let found = service::discover(&file, None).await;
     write_stdout(&format!("{}{EOL}", found.map(|e| e.url).unwrap_or_else(|| "stopped".into())));
     Ok(0)
 }
 
 async fn service_stop(global: &Global) -> anyhow::Result<i32> {
-    let options = ServiceConfig::new(global).options(false);
-    service::shutdown_persistent_pty(&options.file).await;
-    service::stop(&options.file, Pty::Clear).await?;
+    // Only the registration file: stopping works whatever the service config holds.
+    let file = ServiceConfig::new(global).registration_file_migrated();
+    service::shutdown_persistent_pty(&file).await;
+    service::stop(&file, Pty::Clear).await?;
     Ok(0)
 }
 
 async fn service_restart(global: &Global) -> anyhow::Result<i32> {
-    let endpoint = restart_service(&ServiceConfig::new(global).options(false)).await?;
+    let endpoint = restart_service(&ServiceConfig::new(global).options(false)?).await?;
     write_stdout(&format!("{}{EOL}", endpoint.url));
     Ok(0)
 }
@@ -880,7 +960,7 @@ async fn service_get(global: &Global, input: &Input) -> anyhow::Result<i32> {
     let name = input.str("name");
     let out = match key {
         None => {
-            let mut info = config.read();
+            let mut info = config.read()?;
             info.password = None;
             let mut v = serde_json::to_value(&info)?;
             if info.remote.is_some() {
@@ -893,7 +973,7 @@ async fn service_get(global: &Global, input: &Input) -> anyhow::Result<i32> {
             if selected != "env" && name.is_some() {
                 anyhow::bail!("Usage: ocd service get {selected}");
             }
-            let info = config.read();
+            let info = config.read()?;
             match selected {
                 "disabled" => info.disabled.unwrap_or(false).to_string(),
                 "remote" => info.remote.is_some().to_string(),
@@ -916,7 +996,7 @@ async fn service_get(global: &Global, input: &Input) -> anyhow::Result<i32> {
 }
 
 async fn stop_service(config: &ServiceConfig) -> anyhow::Result<()> {
-    service::stop(&config.options(false).file, Pty::Clear).await
+    service::stop(&config.options(false)?.file, Pty::Clear).await
 }
 
 async fn service_set(global: &Global, input: &Input) -> anyhow::Result<i32> {
@@ -924,6 +1004,10 @@ async fn service_set(global: &Global, input: &Input) -> anyhow::Result<i32> {
     let key = input.str("key").unwrap_or_default();
     let value = input.str("value").unwrap_or_default();
     let nested = input.str("nestedValue");
+    // Ask the running service first, if one is up, so a deny policy refuses before the tunnel is set up.
+    if key == "remote" && value == "true" {
+        assert_remote_allowed(&config, None).await?;
+    }
     let selected = config_key(&key)?;
     if selected != "env" && nested.is_some() {
         anyhow::bail!("Usage: ocd service set {selected} <value>");
@@ -936,7 +1020,7 @@ async fn service_set(global: &Global, input: &Input) -> anyhow::Result<i32> {
             if value == "true" {
                 stop_service(&config).await?;
             }
-            let mut info = config.read();
+            let mut info = config.read()?;
             info.disabled = Some(value == "true");
             config.write(&info)?;
         }
@@ -948,7 +1032,7 @@ async fn service_set(global: &Global, input: &Input) -> anyhow::Result<i32> {
         }
         "hostname" => {
             stop_service(&config).await?;
-            let mut info = config.read();
+            let mut info = config.read()?;
             info.hostname = Some(value);
             config.write(&info)?;
         }
@@ -958,7 +1042,7 @@ async fn service_set(global: &Global, input: &Input) -> anyhow::Result<i32> {
                 anyhow::bail!("Port must be between 1 and 65535");
             }
             stop_service(&config).await?;
-            let mut info = config.read();
+            let mut info = config.read()?;
             info.port = port.map(|p| p as i64);
             config.write(&info)?;
         }
@@ -969,7 +1053,7 @@ async fn service_set(global: &Global, input: &Input) -> anyhow::Result<i32> {
         "env" => {
             let Some(nested) = nested else { anyhow::bail!("Usage: ocd service set env <key> <value>") };
             stop_service(&config).await?;
-            let mut info = config.read();
+            let mut info = config.read()?;
             info.env.get_or_insert_with(Default::default).insert(value, nested);
             config.write(&info)?;
         }
@@ -983,7 +1067,7 @@ async fn service_set(global: &Global, input: &Input) -> anyhow::Result<i32> {
                 anyhow::bail!("CORS must be a comma-separated list of HTTP(S) origins without paths or trailing slashes");
             }
             stop_service(&config).await?;
-            let mut info = config.read();
+            let mut info = config.read()?;
             info.cors = Some(cors);
             config.write(&info)?;
         }
@@ -1020,7 +1104,7 @@ async fn service_unset(global: &Global, input: &Input) -> anyhow::Result<i32> {
     if selected != "disabled" {
         stop_service(&config).await?;
     }
-    let mut info = config.read();
+    let mut info = config.read()?;
     match selected {
         "disabled" => info.disabled = None,
         "remote" => disable_remote(&mut info),
@@ -1041,6 +1125,90 @@ async fn service_unset(global: &Global, input: &Input) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `assertRemoteAllowed`'s lookup (2.4.6): only document entries, only all-star resources (one `?` allowed), and
+    /// over the documents in reverse the last statement that matches.
+    #[test]
+    fn remote_policy_lookup() {
+        let pair = |resource: &str, effect: &str| serde_json::json!({"action": "experimental.server.pair", "resource": resource, "effect": effect});
+        let doc = |policies: Vec<Value>| serde_json::json!({"type": "document", "info": {"policies": policies}});
+        let entries = |list: Vec<Value>| Value::Array(list);
+        assert!(!remote_policy_denies(&entries(vec![])));
+        assert!(remote_policy_denies(&entries(vec![doc(vec![pair("*", "deny")])])));
+        assert!(remote_policy_denies(&entries(vec![doc(vec![pair("**?*", "deny")])])));
+        assert!(!remote_policy_denies(&entries(vec![doc(vec![pair("a*", "deny")])])));
+        assert!(!remote_policy_denies(&entries(vec![doc(vec![pair("??", "deny")])])));
+        assert!(!remote_policy_denies(&entries(vec![serde_json::json!({"type": "plugin", "info": {"policies": [pair("*", "deny")]}})])));
+        // Within a document the later statement wins; across documents the first document's.
+        assert!(!remote_policy_denies(&entries(vec![doc(vec![pair("*", "deny"), pair("*", "allow")])])));
+        assert!(remote_policy_denies(&entries(vec![doc(vec![pair("*", "deny")]), doc(vec![pair("*", "allow")])])));
+        assert!(!remote_policy_denies(&entries(vec![doc(vec![]), doc(vec![pair("*", "allow")]), doc(vec![pair("*", "deny")])])));
+    }
+
+    /// An output that records what was written and can be closed after a number of writes.
+    struct Out {
+        data: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        writes_left: usize,
+    }
+    impl std::io::Write for Out {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if self.writes_left == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+            }
+            self.writes_left -= 1;
+            self.data.borrow_mut().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // api.test.ts (2.4.5): "writes streamed chunks before the response ends".
+    #[tokio::test]
+    async fn api_writes_streamed_chunks_before_the_body_ends() {
+        let data = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut out = Out { data: data.clone(), writes_left: usize::MAX };
+        let seen = data.clone();
+        let body = futures::StreamExt::chain(
+            futures::stream::iter([Ok::<_, ()>(b"data: one\n".to_vec())]),
+            futures::stream::once(async move {
+                // The first chunk is out before the body goes on.
+                assert_eq!(seen.borrow().as_slice(), b"data: one\n");
+                Ok(b"data: two".to_vec())
+            }),
+        );
+        write_body(body, &mut out).await;
+        assert_eq!(String::from_utf8(data.borrow().clone()).unwrap(), format!("data: one\ndata: two{EOL}"));
+    }
+
+    #[tokio::test]
+    async fn api_adds_no_newline_after_one_and_nothing_for_an_empty_body() {
+        let data = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut out = Out { data: data.clone(), writes_left: usize::MAX };
+        write_body(futures::stream::iter([Ok::<_, ()>(b"{}\n".to_vec())]), &mut out).await;
+        assert_eq!(data.borrow().as_slice(), b"{}\n");
+        data.borrow_mut().clear();
+        write_body(futures::stream::iter([Ok::<_, ()>(Vec::new())]), &mut out).await;
+        assert!(data.borrow().is_empty());
+    }
+
+    // api.test.ts (2.4.5): "stops reading when the output closes".
+    #[tokio::test]
+    async fn api_stops_reading_once_the_output_closes() {
+        let data = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut out = Out { data: data.clone(), writes_left: 1 };
+        let pulled = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = pulled.clone();
+        // A body that never ends on its own, like `/api/event`.
+        let body = futures::stream::repeat_with(move || {
+            count.set(count.get() + 1);
+            Ok::<_, ()>(b"x".to_vec())
+        });
+        write_body(body, &mut out).await;
+        assert_eq!(data.borrow().as_slice(), b"x");
+        assert_eq!(pulled.get(), 2);
+    }
 
     #[test]
     fn interpolates_like_api_ts() {
@@ -1107,11 +1275,11 @@ mod tests {
     }
 
     fn consent(config: &ServiceConfig, yes: bool, terminal: &Terminal) -> Consent {
-        remote_consent(config, &config.read(), yes, terminal).unwrap()
+        remote_consent(config, &config.read().unwrap(), yes, terminal).unwrap()
     }
 
     fn saved(config: &ServiceConfig) -> Value {
-        serde_json::to_value(config.read()).unwrap()
+        serde_json::to_value(config.read().unwrap()).unwrap()
     }
 
     #[test]
@@ -1152,7 +1320,7 @@ mod tests {
         assert_eq!(enabled.asked.get(), 0);
 
         // Turning remote access off forgets the address but not that it was enabled.
-        let mut info = config.read();
+        let mut info = config.read().unwrap();
         disable_remote(&mut info);
         config.write(&info).unwrap();
         assert_eq!(saved(&config), serde_json::json!({"remoteAccepted": true}));
@@ -1172,7 +1340,7 @@ mod tests {
         assert!(oc_tunnel::names::validate_routes(routes.iter().map(|(a, b)| (a, b))).is_ok());
         assert_eq!(saved(&config), serde_json::json!({"remote": {"route": route}}));
         assert_eq!(config.remote().unwrap(), route);
-        let mut info = config.read();
+        let mut info = config.read().unwrap();
         disable_remote(&mut info);
         config.write(&info).unwrap();
         assert_ne!(config.remote().unwrap(), route);

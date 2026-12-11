@@ -273,6 +273,17 @@ async fn skills_and_commands() {
             "{agent}"
         );
     }
+    // 2.4.5 dropped 2.4.3's rule that asked before a versioned skill (#66731).
+    let build = agents["data"].as_array().unwrap().iter().find(|a| a["id"] == "build").unwrap();
+    assert_eq!(
+        build["permissions"].as_array().unwrap()[..4],
+        [
+            json!({"action": "*", "resource": "*", "effect": "allow"}),
+            json!({"action": "read", "resource": "*.env", "effect": "ask"}),
+            json!({"action": "read", "resource": "*.env.*", "effect": "ask"}),
+            json!({"action": "read", "resource": "*.env.example", "effect": "allow"}),
+        ]
+    );
     let commands = h.get("/api/command").await.json();
     assert_eq!(commands["data"][0], json!({"name": "init", "description": "guided AGENTS.md setup"}));
     assert_eq!(commands["data"][1]["name"], "review");
@@ -532,9 +543,33 @@ async fn session_move() {
     assert_eq!(r.json()["message"], json!(format!("Directory does not exist: {}", missing.display())));
     let r = h.post(&format!("/api/session/{id}/move"), json!({"directory": other.display().to_string()})).await;
     assert_eq!(r.status, 204, "{:?}", String::from_utf8_lossy(&r.body));
-    let inbox = h.get(&format!("/api/session/{id}/inbox")).await.json();
-    assert_eq!(inbox["data"][0]["type"], "move");
-    assert_eq!(inbox["data"][0]["payload"]["location"]["directory"], json!(other.display().to_string()));
+    // An idle session applies the move directly; only an active execution takes it from the inbox (2.4.5, #68090).
+    let session = h.get(&format!("/api/session/{id}")).await.json();
+    assert_eq!(session["data"]["location"]["directory"], json!(other.display().to_string()));
+    assert_eq!(h.get(&format!("/api/session/{id}/inbox")).await.json()["data"], json!([]));
+}
+
+/// A coordinator whose executions run until they are stopped, standing in for the runner.
+fn hold_executions(h: &Harness) {
+    use oc_core::coordinator::{Coordinator, DrainError, Driver, Exit, Reason};
+    struct Hold;
+    #[async_trait::async_trait]
+    impl Driver for Hold {
+        async fn started(&self, _: &str) {}
+        async fn drain(
+            &self,
+            _: &str,
+            _: bool,
+            _: oc_core::inbox::Scope,
+            _: bool,
+            cancel: tokio_util::sync::CancellationToken,
+        ) -> Result<(), DrainError> {
+            cancel.cancelled().await;
+            Err(DrainError::Interrupted)
+        }
+        async fn settled(&self, _: &str, _: &Exit, _: Option<Reason>) {}
+    }
+    assert!(h.app.coordinator.set(Coordinator::new(std::sync::Arc::new(Hold))).is_ok());
 }
 
 /// The `opencode.session_move` tool moves sessions through the same `Session.move` (steer delivery, #62204).
@@ -545,6 +580,19 @@ async fn session_mover_for_tools() {
     let other = h.cwd.parent().unwrap().join("moved-by-tool");
     std::fs::create_dir_all(&other).unwrap();
     let mover = h.engine.app.session_mover.get().expect("the server installs the session mover").clone();
+    // The tool moves its own session, which is running: only an active execution takes the move from the inbox
+    // (an idle one moves directly, 2.4.5, #68090).
+    hold_executions(&h);
+    let app = h.app.clone();
+    let running = id.clone();
+    tokio::spawn(async move { app.coordinator().run(&running).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !h.app.coordinator().is_active(&id) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the execution starts");
     let missing = oc_git::paths::resolve(&h.cwd, "/definitely/missing");
     let error = mover(id.clone(), missing.display().to_string()).await.unwrap_err();
     assert_eq!(error, format!("Directory does not exist: {}", missing.display()));
@@ -886,7 +934,9 @@ async fn event_feed_sees_session_events() {
     let engine = oc_backend::Engine::new(h.app.clone());
     let ctx = RequestContext::for_test(&h.dir());
     let sub = engine.event_subscribe(&ctx, Default::default()).await.unwrap();
-    let EventSubscription::Stream(mut stream) = sub else { panic!("stream expected") };
+    // 2.4.3: the bus with the stream's own (space) events.
+    let EventSubscription::Extended { bus, .. } = sub else { panic!("extended stream expected") };
+    let EventSubscription::Stream(mut stream) = *bus else { panic!("stream expected") };
     let id = h.session().await;
     use futures::StreamExt;
     let mut types = Vec::new();
@@ -1038,6 +1088,11 @@ async fn transfer_generate_and_mcp_without_runner() {
     let r = h.post("/api/experimental/mcp/x/connect", json!({})).await;
     assert_eq!(r.status, 404);
     assert_eq!(r.json(), json!({"_tag":"McpServerNotFoundError","server":"x","message":"MCP server not found: x"}));
+    // `routes MCP server names longer than 100 characters to their handler (#53401)` (2.4.3).
+    let long = format!("t3-code-{}", "a".repeat(150));
+    let r = h.req("DELETE", &format!("/api/experimental/mcp/{long}"), None).await;
+    assert_eq!(r.status, 404);
+    assert!(String::from_utf8_lossy(&r.body).contains(&long));
 }
 
 #[tokio::test]
@@ -1227,6 +1282,63 @@ async fn worktrees() {
     assert_eq!(r.status, 204, "{:?}", String::from_utf8_lossy(&r.body));
 }
 
+// worktree.test.ts (2.4.5): "rolls back a worktree when the start command fails" (#68108), "requires force to remove a
+// worktree whose project checkout is gone" and "refresh prunes missing rows when the project checkout is gone"
+// (#67891). The start command runs in bash.
+#[cfg(unix)]
+#[tokio::test]
+async fn worktrees_roll_back_a_failed_start_and_outlive_their_checkout() {
+    if !git_available() {
+        return;
+    }
+    let h = harness();
+    git(&h.cwd, &["init", "-q"]);
+    std::fs::write(h.cwd.join("a.txt"), "one\n").unwrap();
+    git(&h.cwd, &["add", "."]);
+    git(&h.cwd, &["commit", "-qm", "init"]);
+    let loc = h.get("/api/location").await.json();
+    let pid = loc["project"]["id"].as_str().unwrap().to_string();
+    let url = format!("/api/worktree?projectID={pid}");
+    let before = h.get(&url).await.json();
+
+    h.app.db.with(|c| c.execute("UPDATE project SET commands = ? WHERE id = ?", rusqlite::params![r#"{"start":"exit 23"}"#, pid])).unwrap();
+    let parent = h.cwd.parent().unwrap().join("wt-setup-failed");
+    let r = h.post("/api/worktree", json!({"projectID": pid, "directory": parent.display().to_string(), "name": "worktree"})).await;
+    assert!(r.status.as_u16() >= 400, "{:?}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.get(&url).await.json(), before);
+    assert!(!parent.join("worktree").exists());
+    h.app.db.with(|c| c.execute("UPDATE project SET commands = NULL WHERE id = ?", [&pid])).unwrap();
+
+    let parent = h.cwd.parent().unwrap().join("wt-orphan");
+    let r = h.post("/api/worktree", json!({"projectID": pid, "directory": parent.display().to_string(), "name": "wt"})).await;
+    assert_eq!(r.status, 200, "{:?}", String::from_utf8_lossy(&r.body));
+    let dir = r.json()["directory"].as_str().unwrap().to_string();
+    std::fs::write(std::path::Path::new(&dir).join("notes.txt"), "uncommitted").unwrap();
+    let moved = h.cwd.parent().unwrap().join("checkout-moved");
+    std::fs::rename(&h.cwd, &moved).unwrap();
+    let r = h.req("DELETE", "/api/worktree", Some(json!({"projectID": pid, "directory": dir, "force": false}))).await;
+    assert_eq!(r.status, 400);
+    assert_eq!(
+        r.json()["data"],
+        json!({"message": format!("Cannot check {dir} for changes because its repository is missing"), "forceRequired": true})
+    );
+    assert!(std::path::Path::new(&dir).join("notes.txt").exists());
+    let r = h.req("DELETE", "/api/worktree", Some(json!({"projectID": pid, "directory": dir, "force": true}))).await;
+    assert_eq!(r.status, 204, "{:?}", String::from_utf8_lossy(&r.body));
+    assert!(!std::path::Path::new(&dir).exists());
+    assert!(h.get(&url).await.json().as_array().unwrap().iter().all(|w| w["directory"] != json!(dir)));
+
+    let linked = h.cwd.parent().unwrap().join("linked-gone").display().to_string();
+    h.app
+        .db
+        .with(|c| c.execute("INSERT INTO worktree (project_id, directory, strategy, time_created) VALUES (?, ?, 'git', 0)", rusqlite::params![pid, linked]))
+        .unwrap();
+    let r = h.post("/api/worktree/refresh", json!({"projectID": pid})).await;
+    assert_eq!(r.status, 204, "{:?}", String::from_utf8_lossy(&r.body));
+    assert!(h.get(&url).await.json().as_array().unwrap().iter().all(|w| w["directory"] != json!(linked)), "{}", h.get(&url).await.json());
+    std::fs::rename(&moved, &h.cwd).unwrap();
+}
+
 #[tokio::test]
 async fn persistent_pty_without_daemon() {
     let h = harness();
@@ -1337,6 +1449,22 @@ async fn shell_commands() {
     assert_eq!(h.req("DELETE", &format!("/api/shell/{id}"), None).await.status, 204);
     assert_eq!(h.get(&format!("/api/shell/{id}")).await.status, 404);
     assert_eq!(h.req("DELETE", &format!("/api/shell/{}", oc_schema::id::shell()), None).await.status, 204);
+}
+
+// shell-machine-cwd.test.ts (2.4.5, #68368, #67211): the cwd resolves like a file path, and a command that can't start
+// answers 503 instead of failing as a defect. With `machines` off, `nope:/tmp` is a folder of the location.
+#[tokio::test]
+async fn shell_create_resolves_its_cwd_and_answers_503_when_it_cannot_start() {
+    let h = harness();
+    std::fs::create_dir_all(h.cwd.join("sub")).unwrap();
+    let command = if cfg!(windows) { "exit 0" } else { "true" };
+    let r = h.post("/api/shell", json!({"command": command, "cwd": "sub"})).await;
+    assert_eq!(r.status, 200, "{:?}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["data"]["cwd"], json!(std::path::Path::new(&h.dir()).join("sub").to_string_lossy()));
+    let r = h.post("/api/shell", json!({"command": command, "cwd": "nope:/tmp"})).await;
+    assert_eq!(r.status, 503, "{:?}", String::from_utf8_lossy(&r.body));
+    let body = r.json();
+    assert_eq!((body["_tag"].as_str(), body["service"].as_str()), (Some("ServiceUnavailableError"), Some("shell")), "{body}");
 }
 
 #[tokio::test]

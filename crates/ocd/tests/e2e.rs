@@ -65,6 +65,12 @@ fn start_mock() -> (u16, Arc<Mutex<Vec<&'static str>>>) {
                     json!({"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
                 ]);
             }
+            if text.contains("ENV_TOKEN") && !has_tool_result {
+                return sse(&[
+                    json!({"id":"c","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"shell","arguments":"{\"command\":\"echo token=${OSC7577_TOKEN-unset}\"}"}}]}}]}),
+                    json!({"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                ]);
+            }
             if text.contains("USE_TOOL") && !has_tool_result {
                 return sse(&[
                     json!({"id":"c","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"hello.txt\"}"}}]}}]}),
@@ -227,7 +233,7 @@ fn service_lifecycle_debug_config_and_models() {
     assert_eq!(common::text(&start.stdout), format!("http://127.0.0.1:{port}\n"), "{}", common::text(&start.stderr));
     let registration: Value = serde_json::from_str(&std::fs::read_to_string(env.path("state/opencode/service.json")).unwrap()).unwrap();
     assert_eq!(registration["url"], format!("http://127.0.0.1:{port}"));
-    assert_eq!(registration["version"], "2.4.1");
+    assert_eq!(registration["version"], "2.4.5");
     // the generated password was persisted in the service config
     let config: Value = serde_json::from_str(&std::fs::read_to_string(env.path("config/opencode/service.json")).unwrap()).unwrap();
     assert_eq!(config["password"], registration["password"]);
@@ -247,6 +253,57 @@ fn service_lifecycle_debug_config_and_models() {
     assert_eq!(stop.status.code(), Some(0));
     assert_eq!(common::text(&env.run(&["service", "status"]).stdout), "stopped\n");
     assert!(!env.path("state/opencode/service.json").exists());
+}
+
+/// service-config.test.ts (2.4.3, #66687): an invalid service config is an error the command exits 1 with, and
+/// nothing writes over it, not `serve --service` nor `service set`/`unset`; `service status` and `service stop` read
+/// only the registration file, so they still find and stop a running service.
+#[test]
+fn an_invalid_service_config_is_refused_and_kept_while_status_and_stop_work() {
+    let env = common::Env::new();
+    let file = env.path("config").join("opencode").join("service.json");
+    let registration = env.path("state").join("opencode").join("service.json");
+    let raw = "{\"hostname\":\"127.0.0.1\",\"port\":\"4096\",\"password\":\"keep-me\",\"env\":{\"KEEP\":\"1\"}}\n";
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(registration.parent().unwrap()).unwrap();
+    std::fs::write(&file, raw).unwrap();
+    let message = format!("ServiceConfig.InvalidError: Invalid service config at {}: Expected number | undefined\n  at [\"port\"]\n", file.display());
+
+    // A free port on the command line: should the config ever be read past, nothing reaches a real service.
+    let port = free_port().to_string();
+    let serve = env.run(&["serve", "--service", "--port", &port]);
+    assert_eq!(serve.status.code(), Some(1));
+    assert_eq!(common::text(&serve.stderr), message);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), raw);
+    assert!(!registration.exists());
+
+    for args in [&["service", "get"][..], &["service", "set", "port", "4097"], &["service", "unset", "port"], &["service", "set", "remote", "true"], &["models"]] {
+        let out = env.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(common::text(&out.stderr), message, "{args:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), raw, "{args:?}");
+    }
+
+    // A running service, as far as discovery can tell: its registration and an `/api/info` that answers for it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = json!({"version": "2.4.5", "pid": 2_147_483_647u32, "urls": []}).to_string();
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    std::fs::write(&registration, json!({"id": "running", "version": "2.4.5", "url": url, "pid": 2_147_483_647u32}).to_string()).unwrap();
+
+    let status = env.run(&["service", "status"]);
+    assert_eq!((status.status.code(), common::text(&status.stdout), common::text(&status.stderr)), (Some(0), format!("{url}\n"), String::new()));
+    let stop = env.run(&["service", "stop"]);
+    assert_eq!((stop.status.code(), common::text(&stop.stdout), common::text(&stop.stderr)), (Some(0), String::new(), String::new()));
+    assert!(!registration.exists());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), raw);
 }
 
 /// `ocd models` lists the configured provider first, then OpenCode Zen's free models (enabled with the public key,
@@ -336,6 +393,44 @@ fn run_streams_text_and_tools_from_a_mock_provider() {
     assert!(common::text(&out.stderr).contains("--server and --standalone cannot be combined"));
 }
 
+/// 2.4.6 (#68676): the pane's OSC 7577 resume token is removed from the CLI's environment at startup, so no child sees
+/// it: here a shell the standalone server runs for the model.
+#[cfg(unix)]
+#[test]
+fn osc7577_token_reaches_no_child() {
+    let env = common::Env::new();
+    let (provider, _) = start_mock();
+    write_config(&env, provider);
+    let out = env.command(&["run", "--standalone", "--format", "json", "ENV_TOKEN", "now"]).env("OSC7577_TOKEN", "pane-secret").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", common::text(&out.stderr));
+    let stdout = common::text(&out.stdout);
+    let tool = stdout.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|l| l["type"] == "tool_use").expect("tool_use");
+    let output = tool["part"]["state"]["output"].as_str().unwrap();
+    assert!(output.contains("token=unset"), "{output}");
+    assert!(!stdout.contains("pane-secret"), "{stdout}");
+}
+
+/// 2.4.3 (#67047): `run` works in the process's directory, not `$PWD`, and resolves a relative `--file` there too: a
+/// parent that starts it elsewhere without updating `PWD` gets the directory it chose.
+#[test]
+fn run_uses_the_process_directory_not_pwd() {
+    let env = common::Env::new();
+    let (provider, _) = start_mock();
+    write_config(&env, provider);
+    std::fs::write(env.path("work/note.txt"), "in the work directory\n").unwrap();
+    std::fs::write(env.path("home/elsewhere.txt"), "only beside the stale PWD\n").unwrap();
+
+    let out = env.command(&["run", "--standalone", "--file", "note.txt", "say", "hi"]).env("PWD", env.path("home")).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", common::text(&out.stderr));
+    assert_eq!(common::text(&out.stdout), "Hello from mock.\n");
+
+    let out = env.command(&["run", "--standalone", "--file", "elsewhere.txt", "say", "hi"]).env("PWD", env.path("home")).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(common::text(&out.stderr).contains("File not found: elsewhere.txt"), "{}", common::text(&out.stderr));
+
+    // The project config sits in the process's directory, so the mock model answered from there, not from `PWD`.
+}
+
 /// In a git repository the steps carry snapshots; the run prints them live like anywhere else.
 #[test]
 fn run_in_a_git_repository_prints_its_steps_with_snapshots() {
@@ -408,7 +503,15 @@ fn run_stopped_by_a_signal_cancels_and_exits_at_once() {
     ];
     for (args, signal, code, ready) in cases {
         requests.lock().unwrap().clear();
-        let child = env.command(args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        // The private server's wait for open connections goes from 2 s to 8 s (under the 10 s shutdown deadline), so a
+        // run that leaves its event stream open takes 8 s or more, well apart from a slow exit on a loaded machine.
+        let child = env
+            .command(args)
+            .env("OCD_TEST_SHUTDOWN_GRACE_MS", "8000")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         while steps() < ready {
             assert!(Instant::now() < deadline, "no model request for {args:?}");
@@ -424,10 +527,93 @@ fn run_stopped_by_a_signal_cancels_and_exits_at_once() {
         let stderr = common::text(&out.stderr);
         assert_eq!(out.status.code(), Some(code), "{args:?}: {stderr}");
         assert!(!stderr.contains("shutdown did not finish"), "{stderr}");
-        assert!(elapsed < Duration::from_millis(1900), "{args:?} took {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(6), "{args:?} took {elapsed:?}");
         if ready == 2 {
             assert_eq!(common::text(&out.stdout), "Waiting for the command.\n");
             assert!(stderr.ends_with("\x1b[90mwaiting for 1 background job\x1b[0m\n"), "{stderr}");
         }
     }
+}
+
+/// A fake API server for `run --server`: `/api/info` answers with another version (so the client warns and goes on),
+/// GETs answer an empty list and anything else 404. Records each request's path.
+#[cfg(unix)]
+fn start_fake_api() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    let app = Router::new().fallback(move |request: axum::extract::Request| async move {
+        let path = request.uri().path().to_string();
+        log.lock().unwrap().push(path.clone());
+        let json = |v: Value| Response::builder().header("content-type", "application/json").body(Body::from(v.to_string())).unwrap();
+        if path == "/api/info" {
+            return json(json!({"version": "test", "pid": 0, "urls": [], "paths": {"tmp": "/tmp"}}));
+        }
+        if request.method() == axum::http::Method::GET {
+            return json(json!({"data": []}));
+        }
+        Response::builder().status(404).body(Body::empty()).unwrap()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(l, app).await.unwrap();
+        });
+    });
+    (port, requests)
+}
+
+// process.test.ts (2.4.5, #65910): a stop signal while `run` still waits on stdin ends it at once, without the
+// shutdown deadline and without sending anything. Windows has no SIGTERM/SIGINT delivery or FIFOs.
+#[cfg(unix)]
+#[test]
+fn run_cancels_an_open_stdin_read_on_sigterm_and_sigint() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+    let env = common::Env::new();
+    let (port, requests) = start_fake_api();
+    let url = format!("http://127.0.0.1:{port}");
+    let fifo = env.path("work/stdin.fifo");
+    let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    // Held open for writing (and never written to) so the run's read blocks rather than ending.
+    let writer = std::fs::OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
+    let reader = std::fs::File::open(&fifo).unwrap();
+    let mut pipe = env.command(&["run", "--server", &url]);
+    pipe.stdin(std::process::Stdio::piped());
+    let mut fed = env.command(&["run", "--server", &url, "hello"]);
+    fed.stdin(reader);
+    let cases = [(pipe, libc::SIGTERM, 143), (fed, libc::SIGINT, 130)];
+    for (mut command, signal, code) in cases {
+        let mut child = command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let _stdin = child.stdin.take();
+        // The warning about the server's version comes before stdin is read.
+        let mut stderr = child.stderr.take().unwrap();
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !String::from_utf8_lossy(&seen).contains("Continuing anyway.") {
+            let n = stderr.read(&mut chunk).unwrap();
+            assert!(n > 0, "no warning: {}", String::from_utf8_lossy(&seen));
+            seen.extend_from_slice(&chunk[..n]);
+        }
+        // Let the run reach its stdin wait.
+        std::thread::sleep(Duration::from_millis(500));
+        let sent = Instant::now();
+        // SAFETY: signals the child this test spawned and still owns.
+        unsafe { libc::kill(child.id() as i32, signal) };
+        stderr.read_to_end(&mut seen).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let elapsed = sent.elapsed();
+        let text = String::from_utf8_lossy(&seen).to_string();
+        assert_eq!(out.status.code(), Some(code), "{text}");
+        assert!(!text.contains("shutdown did not finish"), "{text}");
+        assert_eq!(common::text(&out.stdout), "");
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    }
+    assert!(!requests.lock().unwrap().iter().any(|p| p == "/api/session"), "{:?}", requests.lock().unwrap());
+    drop(writer);
 }

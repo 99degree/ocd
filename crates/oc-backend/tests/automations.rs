@@ -292,4 +292,42 @@ async fn plugins_create_list_and_delete_automations() {
     assert_eq!(api.call(call("automation.delete", json!({ "automationID": id }))).await.unwrap(), Value::Null);
     assert!(api.call(call("automation.delete", json!({ "automationID": id }))).await.is_err());
     assert_eq!(a.list("").await.1, json!({ "data": [] }));
+    // 2.4.3 (#65981) validates an Effect plugin's input against `CreateInput`; a Promise plugin's input is decoded
+    // against the endpoint first (`adaptApiMethod`), as here, so a bad shape never reaches the service.
+    let bad = api.call(call("automation.create", json!({ "directory": directory, "name": 1, "trigger": { "type": "cron" }, "action": {} }))).await;
+    assert!(bad.is_err(), "{bad:?}");
+    assert_eq!(a.list("").await.1, json!({ "data": [] }));
+}
+
+/// `automation.run` (2.4.5): runs an active timer automation once now and leaves its schedule as it was; a paused
+/// automation must be resumed first, and a missing one is a 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_an_automation_now_without_moving_its_schedule() {
+    let a = api();
+    let session = a.session_at(&a.cwd).await;
+    let code = "return { state: { ran: true } }";
+    let (status, created) =
+        a.create(json!({ "sessionID": session, "name": "now", "trigger": hourly(), "action": { "type": "code", "code": code } })).await;
+    assert_eq!(status, 200, "{created}");
+    let id = created["data"]["id"].as_str().unwrap().to_string();
+    let due = created["data"]["nextDueAt"].clone();
+    let (status, ran) = a.req("POST", &format!("/api/experimental/automation/{id}/run"), None).await;
+    assert_eq!(status, 200, "{ran}");
+    let ran = &ran["data"];
+    assert_eq!((ran["status"].as_str(), ran["runCount"].as_i64(), ran["lastOutcome"].as_str()), (Some("active"), Some(1), Some("fired")), "{ran}");
+    assert_eq!(ran["nextDueAt"], due, "{ran}");
+    assert_eq!(ran["state"], json!({ "ran": true }), "{ran}");
+
+    assert_eq!(a.req("POST", &format!("/api/experimental/automation/{id}/pause"), None).await.0, 200);
+    let (status, body) = a.req("POST", &format!("/api/experimental/automation/{id}/run"), None).await;
+    assert_eq!(
+        (status, body),
+        (400, json!({ "_tag": "InvalidRequestError", "message": "Resume the automation before running it", "kind": "automation" }))
+    );
+    let missing = "aut_0123456789abAAAAAAAAAAAAAA";
+    let (status, body) = a.req("POST", &format!("/api/experimental/automation/{missing}/run"), None).await;
+    assert_eq!(
+        (status, body),
+        (404, json!({ "_tag": "AutomationNotFoundError", "automationID": missing, "message": format!("Automation not found: {missing}") }))
+    );
 }

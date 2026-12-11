@@ -67,7 +67,7 @@ pub fn scan_program(code: &str, globals: &[&str], forwarding: &[&str]) -> Result
     }
     let code = code.to_string();
     let worker = std::thread::Builder::new().name("codemode-scan".into()).stack_size(STACK_SIZE).spawn(move || {
-        let program = crate::codemode::parse_program(&code)?;
+        let program = crate::codemode::parse_source(&code)?;
         Ok::<Value, Diagnostic>(crate::parser::to_estree_full(&program))
     });
     let tree = match worker.map(|w| w.join()) {
@@ -77,6 +77,7 @@ pub fn scan_program(code: &str, globals: &[&str], forwarding: &[&str]) -> Result
     let mut scanner = Scanner {
         globals,
         forwarding,
+        names_only: false,
         tools: Vec::new(),
         seen: HashSet::new(),
         referenced: Vec::new(),
@@ -110,8 +111,34 @@ pub fn scan_program(code: &str, globals: &[&str], forwarding: &[&str]) -> Result
     Ok(ProgramScan { tools: scanner.tools, globals, modules: scanner.modules })
 }
 
+/// The names in `names` a session cell's program refers to without declaring them itself (references inside its
+/// functions included), in first-seen order (`codemode_repl` records each binding's last cell).
+pub(crate) fn referenced_names(program: &crate::ast::Program, names: &[&str]) -> Vec<String> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let tree = crate::parser::to_estree_full(program);
+    let mut scanner = Scanner {
+        globals: names,
+        forwarding: &[],
+        names_only: true,
+        tools: Vec::new(),
+        seen: HashSet::new(),
+        referenced: Vec::new(),
+        local_uses: std::collections::HashMap::new(),
+        modules: Vec::new(),
+        scopes: vec![(0, collect_scope(&tree, true))],
+        next_scope: 1,
+        ancestors: Vec::new(),
+    };
+    let _ = scanner.visit(&tree);
+    scanner.referenced.into_iter().map(|(name, _)| name).collect()
+}
+
 struct Scanner<'a, 'g> {
     globals: &'g [&'g str],
+    /// Only the references to `globals` are wanted: tool and module checks are skipped.
+    names_only: bool,
     forwarding: &'g [&'g str],
     tools: Vec<String>,
     seen: HashSet<String>,
@@ -146,10 +173,7 @@ fn fail(node: &Value, message: &str) -> Diagnostic {
         node.get("loc").and_then(|loc| Some(Location { line: loc.get("line")?.as_u64()? as u32, column: loc.get("column")?.as_u64()? as u32 + 1 }));
     Diagnostic {
         kind: DiagnosticKind::UnsupportedSyntax,
-        message: match &loc {
-            Some(l) => format!("{message} (line {}, col {})", l.line, l.column),
-            None => message.to_string(),
-        },
+        message: format!("{message}{}", crate::interp::errors::format_location(loc)),
         location: loc,
         suggestions: None,
     }
@@ -218,7 +242,7 @@ impl<'a> Scanner<'a, '_> {
                 let member = result_member(node, &self.ancestors, self.ancestors.len() as isize - 1, self.forwarding);
                 self.local_uses.entry((scope, name.to_string())).or_default().push(member);
             }
-            if scope.is_none() && name == "tools" {
+            if scope.is_none() && name == "tools" && !self.names_only {
                 return match read_static_tool_call(node, &self.ancestors) {
                     Err((at, reason)) => Some(fail(at, reason)),
                     Ok(path) => {
@@ -238,7 +262,9 @@ impl<'a> Scanner<'a, '_> {
             }
         }
         // `import`/`require` of "tools" would reach tools the scan never sees.
-        if let Some(loaded) = loaded_module(node) {
+        if !self.names_only
+            && let Some(loaded) = loaded_module(node)
+        {
             let name = loaded.map(crate::interp::modules::module_name);
             match name {
                 None => return Some(fail(node, LOADED)),
@@ -581,9 +607,9 @@ mod tests {
     fn rejects_empty_syntax_dynamic_and_alias() {
         assert_eq!(scan_tools("   ").unwrap_err().message, "Code cannot be empty.");
         assert_eq!(scan_tools("const x = {").unwrap_err().kind, DiagnosticKind::ParseError);
-        assert_eq!(scan_tools("return await tools.slack[name]({})").unwrap_err().message, format!("{DYNAMIC} (line 1, col 26)"));
-        assert_eq!(scan_tools("const s = tools.slack; return await s.read_thread({})").unwrap_err().message, format!("{ALIAS} (line 1, col 11)"));
-        assert_eq!(scan_tools("return Object.keys(tools)").unwrap_err().message, format!("{ALIAS} (line 1, col 20)"));
+        assert_eq!(scan_tools("return await tools.slack[name]({})").unwrap_err().message, format!("{DYNAMIC}\n    at <program>:1:26"));
+        assert_eq!(scan_tools("const s = tools.slack; return await s.read_thread({})").unwrap_err().message, format!("{ALIAS}\n    at <program>:1:11"));
+        assert_eq!(scan_tools("return Object.keys(tools)").unwrap_err().message, format!("{ALIAS}\n    at <program>:1:20"));
         assert_eq!(scan_tools("return tools.a?.b()").unwrap(), vec!["a.b"]);
     }
 }

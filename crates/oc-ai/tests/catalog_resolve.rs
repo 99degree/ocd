@@ -148,6 +148,32 @@ fn timeouts_from_settings() {
     assert_eq!(http.chunk_timeout, Some(HttpTimeout::Disabled(false)));
 }
 
+/// "waits 10 minutes for headers from Gemini and DeepSeek models unless settings say otherwise" (2.4.5, #67243)
+#[test]
+fn waits_10_minutes_for_headers_from_gemini_and_deepseek_models() {
+    let loader = Arc::new(FakeLoader::default());
+    let timeout = |provider: &str, family: Option<&str>, settings: Value| {
+        let mut m = model(
+            "@opencode/ai/providers/openai-compatible",
+            json!({"baseURL": "https://compatible.example/v1", "apiKey": "secret"}),
+        );
+        m.provider_id = provider.into();
+        m.family = family.map(String::from);
+        m.settings.as_mut().unwrap().extend(obj(settings));
+        let lm = from_catalog_model(&m, None, &options(&loader)).unwrap();
+        lm.defaults.unwrap().http.unwrap().header_timeout
+    };
+    let ms = |v: f64| Some(HttpTimeout::Millis(v));
+    assert_eq!(timeout("google-vertex", Some("gemini"), json!({})), ms(600_000.0));
+    assert_eq!(timeout("opencode", Some("gemini-pro"), json!({})), ms(600_000.0));
+    assert_eq!(timeout("deepseek", Some("deepseek-flash"), json!({})), ms(600_000.0));
+    assert_eq!(timeout("opencode-go", Some("deepseek-pro"), json!({})), ms(600_000.0));
+    assert_eq!(timeout("opencode", Some("claude-sonnet"), json!({})), ms(300_000.0));
+    assert_eq!(timeout("opencode", None, json!({})), ms(300_000.0));
+    assert_eq!(timeout("google-vertex", Some("gemini"), json!({"headerTimeout": 120_000})), ms(120_000.0));
+    assert_eq!(timeout("deepseek", Some("deepseek-flash"), json!({"headerTimeout": false})), Some(HttpTimeout::Disabled(false)));
+}
+
 #[tokio::test]
 async fn treats_empty_api_key_as_omitted() {
     let loader = Arc::new(FakeLoader::default());
@@ -440,4 +466,113 @@ fn resolves_snapshot_models_with_variants() {
     let catalog = Catalog::build(&mut plugins, &Access::new().integration("openai", vec![]));
     assert!(catalog.is_available("openai"));
     assert!(catalog.provider_models("openai").iter().all(|m| m.package.as_deref().is_some()));
+}
+
+// ---- Default gzip for OpenCode endpoints (2.4.3 #67053) ----
+
+fn gzip_options(loader: &Arc<FakeLoader>, disable: Option<&'static str>) -> ResolveOptions {
+    ResolveOptions {
+        env: Some(Arc::new(move |name: &str| (name == "OPENCODE_DISABLE_GZIP").then(|| disable.map(String::from)).flatten())),
+        ..options(loader)
+    }
+}
+
+fn hosted(provider: &str, canonical: Option<&str>, settings: Value) -> ModelInfo {
+    let mut m = model("@opencode/ai/providers/openai-compatible", settings);
+    m.provider_id = provider.into();
+    m.canonical = canonical.map(String::from);
+    m
+}
+
+fn encoding_of(m: &ModelInfo, options: &ResolveOptions) -> Option<oc_ai::types::RequestEncoding> {
+    from_catalog_model(m, None, options).unwrap().defaults.and_then(|d| d.http).and_then(|h| h.encoding)
+}
+
+/// "defaults opencode and opencode-go models on https opencode.ai hosts to gzip"
+#[test]
+fn defaults_opencode_models_on_opencode_hosts_to_gzip() {
+    use oc_ai::types::RequestEncoding::Gzip;
+    let loader = Arc::new(FakeLoader::default());
+    let options = gzip_options(&loader, None);
+    let zen = hosted("opencode", None, json!({"baseURL": "https://opencode.ai/inference/openai/v1", "apiKey": "secret"}));
+    let go = hosted("opencode-go", None, json!({"baseURL": "https://dev.opencode.ai/inference/go/openai/v1", "apiKey": "secret"}));
+    assert_eq!(encoding_of(&zen, &options), Some(Gzip));
+    assert_eq!(encoding_of(&go, &options), Some(Gzip));
+}
+
+/// "skips default gzip for non-opencode hosts, variant proxies, and other providers"
+#[test]
+fn skips_default_gzip_elsewhere() {
+    use oc_ai::types::RequestEncoding::Gzip;
+    let loader = Arc::new(FakeLoader::default());
+    let options = gzip_options(&loader, None);
+    let local = hosted("opencode", None, json!({"baseURL": "http://127.0.0.1:8080/v1", "apiKey": "secret"}));
+    let insecure = hosted("opencode", None, json!({"baseURL": "http://opencode.ai/inference/openai/v1", "apiKey": "secret"}));
+    let mut proxied = hosted("opencode", None, json!({"baseURL": "https://opencode.ai/inference/openai/v1", "apiKey": "secret"}));
+    proxied.variants = vec![Variant { id: "local".into(), settings: Some(obj(json!({"baseURL": "http://127.0.0.1:9090/v1"}))), headers: None, body: None }];
+    let variant_proxy = resolve_model(None, &proxied, Some("local"), None, &options).unwrap();
+    let canonical = hosted("my-zen", Some("opencode"), json!({"baseURL": "https://opencode.ai/inference/openai/v1", "apiKey": "secret"}));
+    let canonical_proxy = hosted("my-zen", Some("opencode"), json!({"baseURL": "https://proxy.internal/v1", "apiKey": "secret"}));
+    let mut other = model("@opencode/ai/providers/openai", json!({"baseURL": "https://api.openai.com/v1", "apiKey": "secret"}));
+    other.provider_id = "openai".into();
+    assert_eq!(encoding_of(&local, &options), None);
+    assert_eq!(encoding_of(&insecure, &options), None);
+    assert_eq!(variant_proxy.language_model.defaults.and_then(|d| d.http).and_then(|h| h.encoding), None);
+    assert_eq!(encoding_of(&canonical, &options), Some(Gzip));
+    assert_eq!(encoding_of(&canonical_proxy, &options), None);
+    assert_eq!(encoding_of(&other, &options), None);
+}
+
+/// "respects explicit encoding overrides and OPENCODE_DISABLE_GZIP"
+#[test]
+fn respects_explicit_encoding_and_the_disable_variable() {
+    use oc_ai::types::RequestEncoding::{Gzip, None as Plain};
+    let loader = Arc::new(FakeLoader::default());
+    let options = gzip_options(&loader, None);
+    let disabled = hosted("opencode", None, json!({"baseURL": "https://opencode.ai/inference/openai/v1", "encoding": "none", "apiKey": "secret"}));
+    assert_eq!(encoding_of(&disabled, &options), Some(Plain));
+    let mut plain = hosted("opencode", None, json!({"baseURL": "https://opencode.ai/inference/openai/v1", "apiKey": "secret"}));
+    plain.variants = vec![Variant { id: "plain".into(), settings: Some(obj(json!({"encoding": "none"}))), headers: None, body: None }];
+    let variant = resolve_model(None, &plain, Some("plain"), None, &options).unwrap();
+    assert_eq!(variant.language_model.defaults.and_then(|d| d.http).and_then(|h| h.encoding), Some(Plain));
+
+    for value in ["1", "TRUE"] {
+        let options = gzip_options(&loader, Some(value));
+        let zen = hosted("opencode", None, json!({"baseURL": "https://opencode.ai/inference/openai/v1", "apiKey": "secret"}));
+        assert_eq!(encoding_of(&zen, &options), None);
+        let explicit = hosted("opencode", None, json!({"baseURL": "https://opencode.ai/inference/openai/v1", "encoding": "gzip", "apiKey": "secret"}));
+        assert_eq!(encoding_of(&explicit, &options), Some(Gzip));
+    }
+}
+
+/// model-resolver.test.ts "gives the AI model the catalog's freeform formats, and none when the catalog lists none"
+/// (2.4.3).
+#[test]
+fn gives_the_ai_model_the_catalogs_freeform_formats() {
+    use oc_ai::FreeformFormat::{Lark, Text};
+    let loader = Arc::new(FakeLoader::default());
+    let formats = |freeform: Option<Vec<oc_ai::FreeformFormat>>| {
+        let mut m = model("@opencode/ai/providers/openai", json!({"apiKey": "secret"}));
+        m.capabilities.freeform = freeform;
+        from_catalog_model(&m, None, &options(&loader)).unwrap().freeform
+    };
+    assert_eq!(formats(Some(vec![Text, Lark])), vec![Text, Lark]);
+    assert_eq!(formats(None), vec![]);
+}
+
+/// model-resolver.test.ts "gives the AI model the effort and system update flags, and leaves them unset otherwise".
+#[test]
+fn gives_the_ai_model_the_effort_and_system_update_flags() {
+    let loader = Arc::new(FakeLoader::default());
+    let flags = |compatibility: Option<oc_ai::types::Compatibility>| {
+        let mut m = model("@opencode/ai/providers/anthropic", json!({"apiKey": "secret"}));
+        m.compatibility = compatibility;
+        let c = from_catalog_model(&m, None, &options(&loader)).unwrap().compatibility.unwrap_or_default();
+        (c.supports_effort_updates, c.supports_system_updates)
+    };
+    let both = oc_ai::types::Compatibility { supports_effort_updates: Some(true), supports_system_updates: Some(true), ..Default::default() };
+    assert_eq!(flags(Some(both)), (Some(true), Some(true)));
+    let system = oc_ai::types::Compatibility { supports_system_updates: Some(false), ..Default::default() };
+    assert_eq!(flags(Some(system)), (None, Some(false)));
+    assert_eq!(flags(None), (None, None));
 }

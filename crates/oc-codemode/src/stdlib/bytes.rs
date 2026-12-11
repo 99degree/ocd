@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-use crate::interp::coerce::{coerce_to_integer, coerce_to_number, coerce_to_string};
+use crate::interp::coerce::{coerce_to_integer, coerce_to_number, coerce_to_number_lossy, coerce_to_string};
 use crate::interp::callback::{Callback, apply_collection_callback};
 use crate::interp::errors::{JsResult, range_error, syntax_error, type_error};
 use crate::interp::function::{
@@ -52,20 +52,36 @@ async fn collect_bytes(
     {
         return Ok(b.to_vec());
     }
-    let Some(cursor) = iterate(rt, source, None, site).await? else {
+    if source.is_nullish() {
         return Err(type_error(format!(
-            "{name} expects a Uint8Array, an array, or an iterable of numbers, received {}.",
+            "{name} expects a Uint8Array, an array, an iterable, or an array-like of numbers, received {}.",
             describe_value(source)
         )));
-    };
+    }
     let mut values: Vec<Value> = Vec::new();
-    loop {
-        let step = cursor.next().await?;
-        if step.done {
-            break;
+    if let Some(cursor) = iterate(rt, source, None, site).await? {
+        loop {
+            let step = cursor.next().await?;
+            if step.done {
+                break;
+            }
+            values.push(step.value);
+            check_array_length(values.len() as f64)?;
         }
-        values.push(step.value);
-        check_array_length(values.len() as f64)?;
+    } else {
+        // 2.4.3: an array-like, its length as ToLength gives it.
+        let read = |key: &str| match source {
+            Value::Object(o) => get(o, &PropKey::str(key)),
+            other => match rt.builtins.primitive_prototype(other) {
+                Some(p) => crate::object::get_with_receiver(p, &PropKey::str(key), other),
+                None => Ok(Value::Undefined),
+            },
+        };
+        let length = coerce_to_integer(&read("length")?)?.max(0.0);
+        check_array_length(length)?;
+        for index in 0..length as usize {
+            values.push(read(&index.to_string())?);
+        }
     }
     if let Some((apply, this_arg)) = mapper {
         let mut mapped = Vec::with_capacity(values.len());
@@ -74,7 +90,7 @@ async fn collect_bytes(
         }
         values = mapped;
     }
-    Ok(values.iter().map(|v| to_uint8(coerce_to_number(v))).collect())
+    values.iter().map(|v| coerce_to_number(v).map(to_uint8)).collect()
 }
 
 /// Uint8Array cannot contain NaN, so non-number search values never match a byte.
@@ -86,8 +102,8 @@ fn search_value(value: &Value) -> f64 {
 }
 
 /// An optional integer argument: `undefined` stays absent, anything else is ToIntegerOrInfinity.
-fn opt_number(value: &Value) -> Option<f64> {
-    if value.is_undefined() { None } else { Some(coerce_to_integer(value)) }
+fn opt_number(value: &Value) -> JsResult<Option<f64>> {
+    if value.is_undefined() { Ok(None) } else { coerce_to_integer(value).map(Some) }
 }
 
 /// A relative index (`slice`, `subarray`, `fill`) resolved against `len`.
@@ -255,6 +271,115 @@ fn base64_option(options: &Option<Obj>, key: &str, allowed: &[&str], name: &str)
     Err(type_error(format!("{name} requires that {key} be {}.", shown.join(" or "))))
 }
 
+/// The spec's FromBase64 with a maximum length (`setFromBase64`): the characters read, the bytes decoded, and
+/// whether the text was valid. Decoding stops before a chunk that would not fit.
+fn from_base64_into(units: &[u16], url: bool, last: LastChunk, max: usize) -> (usize, Vec<u8>, bool) {
+    let mut out = Vec::new();
+    if max == 0 {
+        return (0, out, true);
+    }
+    let mut chunk: Vec<u32> = Vec::with_capacity(4);
+    let mut read = 0;
+    let len = units.len();
+    let mut i = 0;
+    let skip = |mut i: usize| {
+        while i < len && is_ascii_whitespace(units[i]) {
+            i += 1;
+        }
+        i
+    };
+    loop {
+        i = skip(i);
+        if i == len {
+            if !chunk.is_empty() {
+                match last {
+                    LastChunk::StopBeforePartial => return (read, out, true),
+                    LastChunk::Strict => return (read, out, false),
+                    LastChunk::Loose => {
+                        if chunk.len() == 1 || decode_chunk(&chunk, &mut out, false).is_none() {
+                            return (read, out, false);
+                        }
+                    }
+                }
+            }
+            return (len, out, true);
+        }
+        let c = units[i];
+        i += 1;
+        if c == b'=' as u16 {
+            if chunk.len() < 2 {
+                return (read, out, false);
+            }
+            i = skip(i);
+            if chunk.len() == 2 {
+                if i == len {
+                    return (read, out, last == LastChunk::StopBeforePartial);
+                }
+                if units[i] == b'=' as u16 {
+                    i = skip(i + 1);
+                }
+            }
+            if i < len {
+                return (read, out, false);
+            }
+            if decode_chunk(&chunk, &mut out, last == LastChunk::Strict).is_none() {
+                return (read, out, false);
+            }
+            return (len, out, true);
+        }
+        let c = match c {
+            0x2B | 0x2F if url => return (read, out, false),
+            0x2D if url => 0x2B,
+            0x5F if url => 0x2F,
+            c => c,
+        };
+        let Some(digit) = base64_digit(c) else { return (read, out, false) };
+        let remaining = max - out.len();
+        if (remaining == 1 && chunk.len() == 2) || (remaining == 2 && chunk.len() == 3) {
+            return (read, out, true);
+        }
+        chunk.push(digit);
+        if chunk.len() == 4 {
+            decode_chunk(&chunk, &mut out, false);
+            chunk.clear();
+            read = i;
+            if out.len() == max {
+                return (read, out, true);
+            }
+        }
+    }
+}
+
+/// The spec's FromHex with a maximum length (`setFromHex`).
+fn from_hex_into(units: &[u16], max: usize) -> (usize, Vec<u8>, bool) {
+    if !units.len().is_multiple_of(2) {
+        return (0, Vec::new(), false);
+    }
+    let digit = |c: u16| char::from_u32(c as u32).and_then(|c| c.to_digit(16));
+    let mut out = Vec::new();
+    let mut read = 0;
+    while read < units.len() && out.len() < max {
+        let (Some(high), Some(low)) = (digit(units[read]), digit(units[read + 1])) else { return (read, out, false) };
+        out.push((high * 16 + low) as u8);
+        read += 2;
+    }
+    (read, out, true)
+}
+
+/// Writes what `setFromBase64`/`setFromHex` decoded, then gives `{ read, written }` or the SyntaxError.
+fn written(rt: &Rt, view: &BytesData, read: usize, bytes: &[u8], ok: bool, name: &str, format: &str) -> JsResult<Value> {
+    for (i, b) in bytes.iter().enumerate() {
+        view.set(i, *b);
+    }
+    if !ok {
+        return Err(syntax_error(format!("{name}: the string is not valid {format}.")));
+    }
+    Ok(Value::Object(crate::object::record(
+        &rt.builtins.object,
+        vec![("read", Value::Number(read as f64)), ("written", Value::Number(bytes.len() as f64))],
+    )))
+}
+
 fn from_hex(units: &[u16]) -> Option<Vec<u8>> {
     if !units.len().is_multiple_of(2) {
         return None;
@@ -292,7 +417,8 @@ fn callback_methods() -> Vec<Method> {
             length: Rc::new(|o| view_of(o).length),
             get: Rc::new(|o, index| view_of(o).get(index).map(|b| Value::Number(b as f64))),
             wrap: Rc::new(|rt, target, values| {
-                let bytes = values.iter().map(|v| to_uint8(coerce_to_number(&v.clone().unwrap_or_default()))).collect();
+                let bytes =
+                    values.iter().map(|v| to_uint8(coerce_to_number_lossy(&v.clone().unwrap_or_default()))).collect();
                 Value::Object(derive(rt, view_of(target), BytesData::new(bytes)))
             }),
         },
@@ -313,6 +439,12 @@ pub fn uint8_array_global(rt: &Rt) -> Value {
             construct: Some(Rc::new(move |rt, site, args, new_target| {
                 let into = prototype_from(&new_target, &construct_proto);
                 let source = arg(&args, 0);
+                // 2.4.5: over an ArrayBuffer, a view on its memory.
+                if let Value::Object(buffer) = &source
+                    && buffer.array_buffer().is_some()
+                {
+                    return crate::stdlib::typed_array::view_of(rt, site, buffer.clone(), args, into);
+                }
                 // Upstream tests `typeof source === "object"`, which every interpreter object (functions included)
                 // and tool reference passes.
                 if matches!(source, Value::Object(_) | Value::Tool(_)) {
@@ -322,8 +454,17 @@ pub fn uint8_array_global(rt: &Rt) -> Value {
                         Ok(Value::Object(bytes_obj(&into, bytes)))
                     });
                 }
-                let length = if source.is_undefined() { 0.0 } else { coerce_to_number(&source) };
-                if !(length.is_finite() && length.fract() == 0.0) || length < 0.0 {
+                // 2.4.3, ToIndex: fractions truncate and NaN is 0.
+                let length = if source.is_undefined() {
+                    0.0
+                } else {
+                    match coerce_to_number(&source) {
+                        Ok(n) => n.trunc(),
+                        Err(e) => return NResult::err(e),
+                    }
+                };
+                let length = if length.is_nan() || length == 0.0 { 0.0 } else { length };
+                if !length.is_finite() || length < 0.0 {
                     return NResult::err(range_error(format!(
                         "Invalid typed array length: {}",
                         coerce_to_string(&source).to_rust()
@@ -384,8 +525,8 @@ pub fn uint8_array_global(rt: &Rt) -> Value {
                 })
             }),
             method("of", 0, |rt, _, _, args| {
-                let bytes = args.iter().map(|v| to_uint8(coerce_to_number(v))).collect();
-                NResult::ok(Value::Object(bytes_obj(&rt.builtins.uint8_array, bytes)))
+                let bytes: JsResult<Vec<u8>> = args.iter().map(|v| coerce_to_number(v).map(to_uint8)).collect();
+                NResult::from(bytes.map(|bytes| Value::Object(bytes_obj(&rt.builtins.uint8_array, bytes))))
             }),
             decode("fromBase64"),
             decode("fromHex"),
@@ -395,44 +536,50 @@ pub fn uint8_array_global(rt: &Rt) -> Value {
     // 2.4.1 (#64930): one byte per element, on the constructor and its instances.
     define(&ctor, "BYTES_PER_ELEMENT", Value::Number(1.0), FROZEN);
     define(&proto, "BYTES_PER_ELEMENT", Value::Number(1.0), FROZEN);
+    // 2.4.5: the ArrayBuffer of the view's memory, the same one for every view of it.
+    let buffer: Getter = Rc::new(|this| {
+        let target = bytes_receiver(this, "buffer")?;
+        Ok(Value::Object(crate::stdlib::typed_array::buffer_of(&crate::interp::rt(), view_of(&target))))
+    });
+    define_accessor(&proto, "buffer", Some(buffer), None);
     let length: Getter = Rc::new(|this| Ok(Value::Number(view_of(&bytes_receiver(this, "length")?).length as f64)));
     define_accessor(&proto, "length", Some(length), None);
+    // 2.4.3: the view's size and place in its buffer.
+    let byte_length: Getter = Rc::new(|this| Ok(Value::Number(view_of(&bytes_receiver(this, "byteLength")?).length as f64)));
+    define_accessor(&proto, "byteLength", Some(byte_length), None);
+    let byte_offset: Getter = Rc::new(|this| Ok(Value::Number(view_of(&bytes_receiver(this, "byteOffset")?).offset as f64)));
+    define_accessor(&proto, "byteOffset", Some(byte_offset), None);
     let mut table = vec![
         method("at", 1, |_, _, this, args| {
-            NResult::from(bytes_receiver(&this, "at").map(|o| {
+            NResult::from(bytes_receiver(&this, "at").and_then(|o| {
                 let view = view_of(&o);
-                let n = opt_number(&arg(&args, 0)).unwrap_or(0.0);
+                let n = opt_number(&arg(&args, 0))?.unwrap_or(0.0);
                 let k = if n >= 0.0 { n } else { view.length as f64 + n };
-                if k < 0.0 || k >= view.length as f64 {
+                Ok(if k < 0.0 || k >= view.length as f64 {
                     Value::Undefined
                 } else {
                     view.get(k as usize).map(|b| Value::Number(b as f64)).unwrap_or_default()
-                }
+                })
             }))
         }),
         method("slice", 2, |rt, _, this, args| {
-            NResult::from(bytes_receiver(&this, "slice").map(|o| {
+            NResult::from(bytes_receiver(&this, "slice").and_then(|o| {
                 let view = view_of(&o);
-                let start = relative(opt_number(&arg(&args, 0)), view.length, 0);
-                let end = relative(opt_number(&arg(&args, 1)), view.length, view.length);
+                let start = relative(opt_number(&arg(&args, 0))?, view.length, 0);
+                let end = relative(opt_number(&arg(&args, 1))?, view.length, view.length);
                 let bytes = view.to_vec();
                 let slice = if start < end { bytes[start..end].to_vec() } else { Vec::new() };
-                Value::Object(derive(rt, view, BytesData::new(slice)))
+                Ok(Value::Object(derive(rt, view, BytesData::new(slice))))
             }))
         }),
         // A view on the same bytes, as in JS: writes through one are visible through the other.
         method("subarray", 2, |rt, _, this, args| {
-            NResult::from(bytes_receiver(&this, "subarray").map(|o| {
+            NResult::from(bytes_receiver(&this, "subarray").and_then(|o| {
                 let view = view_of(&o);
-                let start = relative(opt_number(&arg(&args, 0)), view.length, 0);
-                let end = relative(opt_number(&arg(&args, 1)), view.length, view.length);
-                let sub = BytesData {
-                    buffer: view.buffer.clone(),
-                    offset: view.offset + start,
-                    length: end.saturating_sub(start),
-                    node: false,
-                };
-                Value::Object(derive(rt, view, sub))
+                let start = relative(opt_number(&arg(&args, 0))?, view.length, 0);
+                let end = relative(opt_number(&arg(&args, 1))?, view.length, view.length);
+                let sub = view.view(view.offset + start, end.saturating_sub(start));
+                Ok(Value::Object(derive(rt, view, sub)))
             }))
         }),
         method("set", 1, |rt, site, this, args| {
@@ -440,7 +587,10 @@ pub fn uint8_array_global(rt: &Rt) -> Value {
                 Ok(t) => t,
                 Err(e) => return NResult::err(e),
             };
-            let offset = opt_number(&arg(&args, 1)).unwrap_or(0.0);
+            let offset = match opt_number(&arg(&args, 1)) {
+                Ok(offset) => offset.unwrap_or(0.0),
+                Err(e) => return NResult::err(e),
+            };
             let rt = rt.clone();
             NResult::future(async move {
                 let source = collect_bytes(&rt, &arg(&args, 0), "Uint8Array.set", site, None).await?;
@@ -455,15 +605,15 @@ pub fn uint8_array_global(rt: &Rt) -> Value {
             })
         }),
         method("fill", 1, |_, _, this, args| {
-            NResult::from(bytes_receiver(&this, "fill").map(|o| {
+            NResult::from(bytes_receiver(&this, "fill").and_then(|o| {
                 let view = view_of(&o);
-                let value = to_uint8(coerce_to_number(&arg(&args, 0)));
-                let start = relative(opt_number(&arg(&args, 1)), view.length, 0);
-                let end = relative(opt_number(&arg(&args, 2)), view.length, view.length);
+                let value = to_uint8(coerce_to_number(&arg(&args, 0))?);
+                let start = relative(opt_number(&arg(&args, 1))?, view.length, 0);
+                let end = relative(opt_number(&arg(&args, 2))?, view.length, view.length);
                 for i in start..end.max(start) {
                     view.set(i, value);
                 }
-                Value::Object(o)
+                Ok(Value::Object(o))
             }))
         }),
         method("reverse", 0, |_, _, this, _| {
@@ -500,45 +650,128 @@ pub fn uint8_array_global(rt: &Rt) -> Value {
                 let sorted = sort_array(&rt, items, &comparator, "Uint8Array.sort", site).await?;
                 let view = view_of(&target);
                 for (i, v) in sorted.iter().enumerate() {
-                    view.set(i, to_uint8(coerce_to_number(v)));
+                    view.set(i, to_uint8(coerce_to_number_lossy(v)));
                 }
                 Ok(Value::Object(target))
             })
         }),
+        // 2.4.3: the copying forms, which give a plain Uint8Array.
+        method("toSorted", 1, |rt, site, this, args| {
+            let target = match bytes_receiver(&this, "toSorted") {
+                Ok(t) => t,
+                Err(e) => return NResult::err(e),
+            };
+            let mut bytes = view_of(&target).to_vec();
+            let comparator = arg(&args, 0);
+            if comparator.is_undefined() {
+                bytes.sort_unstable();
+                return NResult::ok(Value::Object(bytes_obj(&rt.builtins.uint8_array, bytes)));
+            }
+            let rt = rt.clone();
+            NResult::future(async move {
+                let items: Vec<Value> = bytes.into_iter().map(|b| Value::Number(b as f64)).collect();
+                let sorted = sort_array(&rt, items, &comparator, "Uint8Array.toSorted", site).await?;
+                let bytes = sorted.iter().map(|v| to_uint8(coerce_to_number_lossy(v))).collect();
+                Ok(Value::Object(bytes_obj(&rt.builtins.uint8_array, bytes)))
+            })
+        }),
+        method("toReversed", 0, |rt, _, this, _| {
+            NResult::from(bytes_receiver(&this, "toReversed").map(|o| {
+                let mut bytes = view_of(&o).to_vec();
+                bytes.reverse();
+                Value::Object(bytes_obj(&rt.builtins.uint8_array, bytes))
+            }))
+        }),
+        method("with", 2, |rt, _, this, args| {
+            NResult::from(bytes_receiver(&this, "with").and_then(|o| {
+                let mut bytes = view_of(&o).to_vec();
+                let index = opt_number(&arg(&args, 0))?.unwrap_or(0.0);
+                let resolved = if index < 0.0 { bytes.len() as f64 + index } else { index };
+                // The value is converted before the index is checked, as in JS.
+                let value = to_uint8(coerce_to_number(&arg(&args, 1))?);
+                if resolved < 0.0 || resolved >= bytes.len() as f64 {
+                    return Err(range_error("Uint8Array.with index is out of range."));
+                }
+                bytes[resolved as usize] = value;
+                Ok(Value::Object(bytes_obj(&rt.builtins.uint8_array, bytes)))
+            }))
+        }),
+        method("copyWithin", 2, |_, _, this, args| {
+            NResult::from(bytes_receiver(&this, "copyWithin").and_then(|o| {
+                let view = view_of(&o);
+                let len = view.length;
+                let to = relative(Some(opt_number(&arg(&args, 0))?.unwrap_or(0.0)), len, 0);
+                let from = relative(Some(opt_number(&arg(&args, 1))?.unwrap_or(0.0)), len, 0);
+                let end = relative(opt_number(&arg(&args, 2))?, len, len);
+                let count = end.saturating_sub(from).min(len - to);
+                let bytes = view.to_vec();
+                for i in 0..count {
+                    view.set(to + i, bytes[from + i]);
+                }
+                Ok(Value::Object(o))
+            }))
+        }),
+        method("setFromBase64", 1, |rt, _, this, args| {
+            let name = "Uint8Array.prototype.setFromBase64";
+            NResult::from(bytes_receiver(&this, "setFromBase64").and_then(|o| {
+                let Value::String(text) = arg(&args, 0) else {
+                    return Err(type_error(format!("{name} expects a string.")));
+                };
+                let options = base64_options(&arg(&args, 1), name)?;
+                let url = base64_option(&options, "alphabet", &["base64", "base64url"], name)? == 1;
+                let last = base64_option(&options, "lastChunkHandling", &["loose", "strict", "stop-before-partial"], name)?;
+                let last = [LastChunk::Loose, LastChunk::Strict, LastChunk::StopBeforePartial][last];
+                let view = view_of(&o);
+                let (read, bytes, ok) = from_base64_into(text.units(), url, last, view.length);
+                written(rt, view, read, &bytes, ok, name, "base64")
+            }))
+        }),
+        method("setFromHex", 1, |rt, _, this, args| {
+            let name = "Uint8Array.prototype.setFromHex";
+            NResult::from(bytes_receiver(&this, "setFromHex").and_then(|o| {
+                let Value::String(text) = arg(&args, 0) else {
+                    return Err(type_error(format!("{name} expects a string.")));
+                };
+                let view = view_of(&o);
+                let (read, bytes, ok) = from_hex_into(text.units(), view.length);
+                written(rt, view, read, &bytes, ok, name, "hex")
+            }))
+        }),
         method("indexOf", 1, |_, _, this, args| {
-            NResult::from(bytes_receiver(&this, "indexOf").map(|o| {
+            NResult::from(bytes_receiver(&this, "indexOf").and_then(|o| {
                 let bytes = view_of(&o).to_vec();
                 let search = search_value(&arg(&args, 0));
-                Value::Number(index_of(&bytes, search, opt_number(&arg(&args, 1))).map(|i| i as f64).unwrap_or(-1.0))
+                let found = index_of(&bytes, search, opt_number(&arg(&args, 1))?);
+                Ok(Value::Number(found.map(|i| i as f64).unwrap_or(-1.0)))
             }))
         }),
         method("lastIndexOf", 1, |_, _, this, args| {
-            NResult::from(bytes_receiver(&this, "lastIndexOf").map(|o| {
+            NResult::from(bytes_receiver(&this, "lastIndexOf").and_then(|o| {
                 let bytes = view_of(&o).to_vec();
                 let search = search_value(&arg(&args, 0));
                 let len = bytes.len() as f64;
                 if bytes.is_empty() {
-                    return Value::Number(-1.0);
+                    return Ok(Value::Number(-1.0));
                 }
-                let n = if args.len() < 2 { len - 1.0 } else { coerce_to_integer(&arg(&args, 1)) };
+                let n = if args.len() < 2 { len - 1.0 } else { coerce_to_integer(&arg(&args, 1))? };
                 if n == f64::NEG_INFINITY {
-                    return Value::Number(-1.0);
+                    return Ok(Value::Number(-1.0));
                 }
                 let mut k = if n >= 0.0 { n.min(len - 1.0) } else { len + n };
                 while k >= 0.0 {
                     if bytes[k as usize] as f64 == search {
-                        return Value::Number(k);
+                        return Ok(Value::Number(k));
                     }
                     k -= 1.0;
                 }
-                Value::Number(-1.0)
+                Ok(Value::Number(-1.0))
             }))
         }),
         method("includes", 1, |_, _, this, args| {
-            NResult::from(bytes_receiver(&this, "includes").map(|o| {
+            NResult::from(bytes_receiver(&this, "includes").and_then(|o| {
                 let bytes = view_of(&o).to_vec();
                 let search = search_value(&arg(&args, 0));
-                Value::Bool(index_of(&bytes, search, opt_number(&arg(&args, 1))).is_some())
+                Ok(Value::Bool(index_of(&bytes, search, opt_number(&arg(&args, 1))?).is_some()))
             }))
         }),
         method("join", 1, |_, _, this, args| {
@@ -619,7 +852,41 @@ pub fn text_encoder_global(rt: &Rt) -> Value {
     methods(
         &fp,
         &proto,
-        vec![method("encode", 0, |rt, _, _, args| {
+        vec![
+            // 2.4.3: UTF-8 into an existing Uint8Array, whole characters only.
+            method("encodeInto", 2, |rt, _, _, args| {
+                let target = arg(&args, 1);
+                let Some(view) = target.as_object().and_then(|o| o.bytes().cloned()) else {
+                    return NResult::err(type_error(format!(
+                        "TextEncoder.encodeInto expects a Uint8Array, received {}.",
+                        describe_value(&target)
+                    )));
+                };
+                let units = coerce_to_string(&arg(&args, 0));
+                let units = units.units();
+                let (mut read, mut written) = (0, 0);
+                while read < units.len() {
+                    let (c, width) = match char::decode_utf16(units[read..].iter().copied()).next() {
+                        Some(Ok(c)) => (c, c.len_utf16()),
+                        _ => ('\u{FFFD}', 1),
+                    };
+                    let mut buf = [0u8; 4];
+                    let encoded = c.encode_utf8(&mut buf).as_bytes();
+                    if written + encoded.len() > view.length {
+                        break;
+                    }
+                    for b in encoded {
+                        view.set(written, *b);
+                        written += 1;
+                    }
+                    read += width;
+                }
+                NResult::ok(Value::Object(crate::object::record(
+                    &rt.builtins.object,
+                    vec![("read", Value::Number(read as f64)), ("written", Value::Number(written as f64))],
+                )))
+            }),
+            method("encode", 0, |rt, _, _, args| {
             let input = match arg(&args, 0) {
                 // Only undefined is empty; null encodes as "null" (#57639).
                 Value::Undefined => JsStr::empty(),
@@ -627,7 +894,8 @@ pub fn text_encoder_global(rt: &Rt) -> Value {
             };
             let bytes = String::from_utf16_lossy(input.units()).into_bytes();
             NResult::ok(Value::Object(bytes_obj(&rt.builtins.uint8_array, bytes)))
-        })],
+        }),
+        ],
     );
     let construct_proto = proto.clone();
     Value::Object(constructor(
@@ -789,10 +1057,10 @@ pub fn text_decoder_global(rt: &Rt) -> Value {
                 let input = arg(&args, 0);
                 let bytes = match &input {
                     Value::Undefined => Vec::new(),
-                    Value::Object(o) if o.bytes().is_some() => view_of(o).to_vec(),
+                    Value::Object(o) if o.binary_bytes().is_some() => o.binary_bytes().unwrap_or_default(),
                     other => {
                         return Err(type_error(format!(
-                            "TextDecoder.decode expects a Uint8Array, received {}.",
+                            "TextDecoder.decode expects an ArrayBuffer or a Uint8Array, received {}.",
                             describe_value(other)
                         )));
                     }

@@ -12,7 +12,7 @@ import { Tool } from "@opencode/schema/tool"
 import { OpenCodeEvent } from "@opencode/protocol/groups/event"
 import { Cause, Deferred, Effect, Exit, Logger, PubSub, Schema, Scope, Stream } from "effect"
 import { execute as executeTool } from "@upstream-core/tool/runtime"
-import { fromWire, Handles, toWire, type Remote } from "./codec.js"
+import { fromWire, Handles, stub, toWire, type Remote } from "./codec.js"
 import { makeContext } from "./context.js"
 import { decodeTool, SPECS, type Codec, type Domain } from "./domains.js"
 import { log, RemoteError } from "./peer.js"
@@ -56,6 +56,9 @@ type HookEntry = {
 type TransformEntry = { readonly owner: Slot; readonly callback: (editor: unknown) => void }
 
 const decodeEvent = Schema.decodeUnknownEffect(OpenCodeEvent as unknown as Schema.Codec<unknown, unknown>)
+
+/** The Rust function behind `context.tool.call` (`TOOL_CALL_HANDLE` in oc-core's plugins.rs). */
+const TOOL_CALL = "rs:tool-call"
 
 export class LocationRuntime {
   readonly location: unknown
@@ -436,6 +439,11 @@ export class LocationRuntime {
       ...(cancel ? { cancel } : {}),
       // A call from inside Code Mode (2.4.1) decodes its input and encodes its output with `options.codemode`'s schemas.
       ...(context.codemode === true ? { codemode: true } : {}),
+      // `context.tool.call` (2.4.3): Rust runs another tool the request offers as a call nested in this one, with its
+      // checks, hooks and permission rules. It fails with that tool's `Tool.Error`; a decline dies as it would here.
+      tool: {
+        call: (name: string, input: unknown) => stub(TOOL_CALL, this.remote)(context.id, name, input),
+      },
     }
     try {
       const exit = await Effect.runPromiseExit(executeTool(tool, input, toolContext as Tool.Context), { signal })
@@ -648,7 +656,8 @@ async function hydrateEvent(key: string, wire: unknown, runtime: LocationRuntime
   }
   if (key === "session.http.request" || key === "session.http.response") {
     if (event?.request) event.request = toRequest(event.request)
-    if (key === "session.http.response" && event?.response) event.response = toResponse(event.response)
+    // A `session.http.request` hook may answer with `response` (2.4.5, #67635); Rust sends none in.
+    if (event?.response) event.response = toResponse(event.response)
   }
   // `info` (2.4.1): the called tool's registration. A plugin's own tool is its original Tool.Info.
   if ((key === "tool.execute.before" || key === "tool.execute.after") && event?.info && typeof event.info === "object")
@@ -665,16 +674,21 @@ async function dehydrateEvent(key: string, event: any, runtime: LocationRuntime)
   if (key === "session.http.request" || key === "session.http.response") {
     const out = { ...event }
     if (event.request instanceof Request) out.request = await fromRequest(event.request)
-    if (key === "session.http.response" && event.response instanceof Response) out.response = await fromResponse(event.response)
+    if (event.response instanceof Response) out.response = await fromResponse(event.response)
     return toWire(out, undefined)
   }
-  if (key === "tool.execute.after" && event?.status === "error" && isToolError(event.error)) {
+  if (key === "tool.execute.after" && event?.status === "error" && event.error !== undefined) {
+    // `normalizeToolError` (2.4.5, #67223): a hook can replace event.error with a plain Error or an object spread.
+    const error = event.error
+    const record = typeof error === "object" && error !== null
+    const message = record && typeof error.message === "string" ? error.message : error instanceof Error ? error.message : String(error)
+    const metadata = record && (isToolError(error) || typeof error.message === "string") ? error.metadata : undefined
     return toWire(
       {
         ...event,
         error: {
-          message: event.error.message,
-          ...(event.error.metadata === undefined ? {} : { metadata: event.error.metadata }),
+          message,
+          ...(metadata !== null && typeof metadata === "object" ? { metadata } : {}),
         },
       },
       undefined,

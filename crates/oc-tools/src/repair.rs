@@ -34,6 +34,18 @@ pub fn repair_input(input: &Value, schema: &Value) -> Value {
     repair(input, schema, schema, 0)
 }
 
+/// `renameCwd` (2.4.5, #68184): models pass `cwd` for shell's `workdir`, which the closed-object repair would otherwise
+/// drop, running the command in the wrong directory. Renamed unless the call passed `workdir` too.
+pub fn rename_cwd(input: &mut Value) {
+    let Some(map) = input.as_object_mut() else { return };
+    if !map.contains_key("cwd") || map.contains_key("workdir") {
+        return;
+    }
+    if let Some(cwd) = map.remove("cwd") {
+        map.insert("workdir".into(), cwd);
+    }
+}
+
 /// `Predicate.isObject`: a non-null, non-array object.
 fn object(value: &Value) -> Option<&Map<String, Value>> {
     value.as_object()
@@ -158,6 +170,8 @@ fn repair_object(value: &Value, schema: &Map<String, Value>, root: &Value, depth
     let patterned = schema.get("patternProperties").is_some_and(Value::is_object);
     let composed = COMPOSITIONS.iter().any(|keyword| schema.get(*keyword).is_some_and(Value::is_array));
     let closed = schema.get("additionalProperties") == Some(&Value::Bool(false));
+    // 2.4.3 (#66504): with a required key missing, undeclared keys stay, so the error shows the keys the model sent.
+    let missing = required.iter().filter_map(Value::as_str).any(|key| !parsed.contains_key(key));
 
     let mut result = Map::new();
     for (key, current) in parsed {
@@ -170,7 +184,7 @@ fn repair_object(value: &Value, schema: &Map<String, Value>, root: &Value, depth
             None
         };
 
-        if !declared && closed && !patterned && !composed {
+        if !declared && closed && !patterned && !composed && !missing {
             continue;
         }
         let Some((property_schema, property)) = property.and_then(|p| object(p).map(|map| (p, map))) else {
@@ -376,6 +390,38 @@ mod tests {
         assert_eq!(repair_input(&json!("{broken"), &schema), json!("{broken"));
         assert_eq!(repair_input(&json!("[]"), &schema), json!("[]"));
         assert_eq!(repair_input(&Value::Null, &schema), Value::Null);
+    }
+
+    /// tool-input-repair-integration.test.ts "keeps undeclared keys when a required key is missing so the error
+    /// shows them" (2.4.3, #66504).
+    #[test]
+    fn keeps_undeclared_keys_when_a_required_key_is_missing() {
+        let schema = with(
+            object(
+                json!({ "path": { "type": "string" }, "oldString": { "type": "string" }, "newString": { "type": "string" } }),
+                Some(json!(["path", "oldString", "newString"])),
+            ),
+            json!({ "additionalProperties": false }),
+        );
+        let wrong = json!({ "path": "a.ts", "old_string": "a", "new_string": "b" });
+        assert_eq!(repair_input(&wrong, &schema), wrong);
+        assert_eq!(
+            repair_input(&json!({ "path": "a.ts", "oldString": "a", "newString": "b", "extra": true }), &schema),
+            json!({ "path": "a.ts", "oldString": "a", "newString": "b" })
+        );
+    }
+
+    /// tool-input-repair.test.ts (2.4.5, #68184): only shell keeps a `cwd` as its `workdir`.
+    #[test]
+    fn renames_a_shell_cwd_to_workdir() {
+        let shell = with(object(json!({"command": {"type": "string"}, "workdir": {"type": "string"}}), None), json!({"additionalProperties": false}));
+        let mut input = json!({"command": "pwd", "cwd": "/w"});
+        rename_cwd(&mut input);
+        assert_eq!(repair_input(&input, &shell), json!({"command": "pwd", "workdir": "/w"}));
+        assert_eq!(repair_input(&json!({"command": "pwd", "cwd": "/w"}), &shell), json!({"command": "pwd"}));
+        let mut both = json!({"command": "pwd", "cwd": "/w", "workdir": "/x"});
+        rename_cwd(&mut both);
+        assert_eq!(both, json!({"command": "pwd", "cwd": "/w", "workdir": "/x"}));
     }
 
     #[test]
